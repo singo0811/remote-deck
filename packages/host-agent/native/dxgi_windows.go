@@ -4,6 +4,8 @@ package main
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -315,8 +317,40 @@ func (d *dxgiCapturer) captureToBuffer(disp displayInfo, dst []byte, outW, outH 
 	return true, true, nil
 }
 
+func scaleRowsParallel(dstW, dstH int, work func(y0, y1 int)) {
+	workers := runtime.NumCPU()
+	if workers > 6 {
+		workers = 6
+	}
+	if workers <= 1 || dstW*dstH < 640*360 || dstH < 120 {
+		work(0, dstH)
+		return
+	}
+	rowsPerWorker := (dstH + workers - 1) / workers
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		y0 := i * rowsPerWorker
+		y1 := y0 + rowsPerWorker
+		if y1 > dstH {
+			y1 = dstH
+		}
+		if y0 >= y1 {
+			break
+		}
+		wg.Add(1)
+		go func(startY, endY int) {
+			defer wg.Done()
+			work(startY, endY)
+		}(y0, y1)
+	}
+	wg.Wait()
+}
+
 func bgraScaleCopy(src []byte, srcPitch, srcW, srcH int, dst []byte, dstW, dstH int) {
 	dstStride := dstW * 4
+	if dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0 {
+		return
+	}
 	if srcW == dstW && srcH == dstH {
 		for y := 0; y < dstH; y++ {
 			sOff := y * srcPitch
@@ -325,29 +359,149 @@ func bgraScaleCopy(src []byte, srcPitch, srcW, srcH int, dst []byte, dstW, dstH 
 		}
 		return
 	}
-	// Fixed-point 16.16 nearest/box sampling for fast CPU downscale
-	stepX := (srcW << 16) / dstW
-	stepY := (srcH << 16) / dstH
-	for y := 0; y < dstH; y++ {
-		sy := (y * stepY) >> 16
-		if sy >= srcH {
-			sy = srcH - 1
-		}
-		sRow := sy * srcPitch
-		dRow := y * dstStride
-		sxAcc := 0
+
+	// Area-average (box filter) downscaling for >= 1.5x reduction prevents
+	// single-pixel text stroke drop-outs and jagged aliasing.
+	if srcW*2 >= dstW*3 || srcH*2 >= dstH*3 {
+		x0s := make([]int, dstW)
+		x1s := make([]int, dstW)
 		for x := 0; x < dstW; x++ {
-			sx := sxAcc >> 16
-			if sx >= srcW {
-				sx = srcW - 1
+			x0 := int((int64(x) * int64(srcW)) / int64(dstW))
+			x1 := int((int64(x+1) * int64(srcW)) / int64(dstW))
+			if x1 <= x0 {
+				x1 = x0 + 1
 			}
-			si := sRow + sx*4
-			di := dRow + x*4
-			dst[di+0] = src[si+0]
-			dst[di+1] = src[si+1]
-			dst[di+2] = src[si+2]
-			dst[di+3] = 255
-			sxAcc += stepX
+			if x1 > srcW {
+				x1 = srcW
+			}
+			if x0 >= srcW {
+				x0 = srcW - 1
+			}
+			x0s[x] = x0
+			x1s[x] = x1
 		}
+
+		scaleRowsParallel(dstW, dstH, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				sy0 := int((int64(y) * int64(srcH)) / int64(dstH))
+				sy1 := int((int64(y+1) * int64(srcH)) / int64(dstH))
+				if sy1 <= sy0 {
+					sy1 = sy0 + 1
+				}
+				if sy1 > srcH {
+					sy1 = srcH
+				}
+				if sy0 >= srcH {
+					sy0 = srcH - 1
+				}
+				dRow := y * dstStride
+				ny := sy1 - sy0
+				for x := 0; x < dstW; x++ {
+					sx0 := x0s[x]
+					sx1 := x1s[x]
+					count := ny * (sx1 - sx0)
+					var sumB, sumG, sumR int
+					for sy := sy0; sy < sy1; sy++ {
+						sRow := sy * srcPitch
+						for sx := sx0; sx < sx1; sx++ {
+							si := sRow + sx*4
+							sumB += int(src[si+0])
+							sumG += int(src[si+1])
+							sumR += int(src[si+2])
+						}
+					}
+					half := count >> 1
+					di := dRow + x*4
+					dst[di+0] = byte((sumB + half) / count)
+					dst[di+1] = byte((sumG + half) / count)
+					dst[di+2] = byte((sumR + half) / count)
+					dst[di+3] = 255
+				}
+			}
+		})
+		return
 	}
+
+	// Center-aligned 8-bit fixed-point bilinear interpolation for < 1.5x downscale or upscale.
+	sx0s := make([]int, dstW)
+	sx1s := make([]int, dstW)
+	wxs := make([]int, dstW)
+	iwxs := make([]int, dstW)
+	for x := 0; x < dstW; x++ {
+		u := ((float64(x)+0.5)*float64(srcW)/float64(dstW)) - 0.5
+		if u < 0 {
+			u = 0
+		}
+		x0 := int(u)
+		if x0 >= srcW-1 {
+			x0 = srcW - 1
+			sx0s[x] = x0 * 4
+			sx1s[x] = x0 * 4
+			wxs[x] = 0
+			iwxs[x] = 256
+			continue
+		}
+		wx := int((u-float64(x0))*256.0 + 0.5)
+		if wx < 0 {
+			wx = 0
+		} else if wx > 256 {
+			wx = 256
+		}
+		sx0s[x] = x0 * 4
+		sx1s[x] = (x0 + 1) * 4
+		wxs[x] = wx
+		iwxs[x] = 256 - wx
+	}
+
+	scaleRowsParallel(dstW, dstH, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			v := ((float64(y)+0.5)*float64(srcH)/float64(dstH)) - 0.5
+			if v < 0 {
+				v = 0
+			}
+			sy0 := int(v)
+			var sy1, wy int
+			if sy0 >= srcH-1 {
+				sy0 = srcH - 1
+				sy1 = sy0
+				wy = 0
+			} else {
+				sy1 = sy0 + 1
+				wy = int((v-float64(sy0))*256.0 + 0.5)
+				if wy < 0 {
+					wy = 0
+				} else if wy > 256 {
+					wy = 256
+				}
+			}
+			iwy := 256 - wy
+			row0 := sy0 * srcPitch
+			row1 := sy1 * srcPitch
+			dRow := y * dstStride
+			for x := 0; x < dstW; x++ {
+				o0 := sx0s[x]
+				o1 := sx1s[x]
+				wx := wxs[x]
+				iwx := iwxs[x]
+
+				p00 := row0 + o0
+				p10 := row0 + o1
+				p01 := row1 + o0
+				p11 := row1 + o1
+
+				topB := int(src[p00+0])*iwx + int(src[p10+0])*wx
+				botB := int(src[p01+0])*iwx + int(src[p11+0])*wx
+				topG := int(src[p00+1])*iwx + int(src[p10+1])*wx
+				botG := int(src[p01+1])*iwx + int(src[p11+1])*wx
+				topR := int(src[p00+2])*iwx + int(src[p10+2])*wx
+				botR := int(src[p01+2])*iwx + int(src[p11+2])*wx
+
+				di := dRow + x*4
+				dst[di+0] = byte((topB*iwy + botB*wy + 32768) >> 16)
+				dst[di+1] = byte((topG*iwy + botG*wy + 32768) >> 16)
+				dst[di+2] = byte((topR*iwy + botR*wy + 32768) >> 16)
+				dst[di+3] = 255
+			}
+		}
+	})
 }

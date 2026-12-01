@@ -57,36 +57,37 @@ function drawFallbackIcon(size = 32) {
         continue;
       }
 
-      // Background dark navy
-      let R = 15;
-      let G = 23;
-      let B = 42;
+      // Royal Cobalt Blue gradient plate (#2870FF -> #0E44C8)
+      const t = (x + y) / (2 * size);
+      let R = Math.round(40 * (1 - t) + 14 * t);
+      let G = Math.round(112 * (1 - t) + 68 * t);
+      let B = Math.round(255 * (1 - t) + 200 * t);
       const A = 255;
 
-      // Cyan monitor outline
-      const inMonitorBorder =
-        x >= 5 && x <= 23 && y >= 7 && y <= 20 && (x === 5 || x === 23 || y === 7 || y === 20 || x === 6 || y === 8);
-      // Monitor stand
-      const inStand = x >= 11 && x <= 17 && y >= 22 && y <= 23;
-      // Emerald phone badge on bottom-right
-      const inPhoneBorder =
-        x >= 19 && x <= 27 && y >= 14 && y <= 26 && (x === 19 || x === 27 || y === 14 || y === 26);
-      const inPhoneFill = x > 19 && x < 27 && y > 14 && y < 26;
+      // Upper-left translucent back deck
+      const inBackDeck = x >= 6 && x <= 19 && y >= 6 && y <= 17;
+      // Lower-right crisp front control deck
+      const inFrontDeck = x >= 12 && x <= 26 && y >= 13 && y <= 26;
+      // Blue pointer diamond/arrow core inside front deck
+      const inPointer =
+        inFrontDeck &&
+        x >= 16 && x <= 22 && y >= 16 && y <= 23 &&
+        (x - 16) + (y - 16) <= 7;
 
-      if (inPhoneFill) {
-        R = 15;
-        G = 23;
-        B = 42;
+      if (inBackDeck) {
+        R = Math.round(R * 0.62 + 255 * 0.38);
+        G = Math.round(G * 0.62 + 255 * 0.38);
+        B = Math.round(B * 0.62 + 255 * 0.38);
       }
-      if (inMonitorBorder || inStand) {
-        R = 56;
-        G = 189;
-        B = 248;
+      if (inFrontDeck) {
+        R = 248;
+        G = 250;
+        B = 255;
       }
-      if (inPhoneBorder) {
-        R = 52;
-        G = 211;
-        B = 153;
+      if (inPointer) {
+        R = 22;
+        G = 93;
+        B = 255;
       }
 
       raw[pxOff + 0] = R;

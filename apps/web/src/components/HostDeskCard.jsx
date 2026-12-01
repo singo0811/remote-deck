@@ -1,7 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 
-/** Public host (domain[:port]) the host is reachable at, or '' when offline. */
+export function SwitchRow({ title, desc, checked, onChange, disabled = false }) {
+  return (
+    <div className="settings-row">
+      <div>
+        <div className="settings-row-title">{title}</div>
+        {desc ? <div className="settings-row-desc">{desc}</div> : null}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={Boolean(checked)}
+        disabled={disabled}
+        className={`rd-switch ${checked ? 'on' : ''}`}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="rd-switch-thumb" />
+      </button>
+    </div>
+  );
+}
+
+function formatGroupedId(id) {
+  return String(id || '').trim();
+}
+
 export function publicAddressOf(hostStatus) {
   const raw = hostStatus?.tunnelUrl || hostStatus?.relayUrl || '';
   if (!raw) return '';
@@ -16,7 +40,7 @@ export function publicAddressOf(hostStatus) {
 export function useHostDesk(desktopApi) {
   const [hostStatus, setHostStatus] = useState(null);
   const [showPin, setShowPin] = useState(true);
-  const [qrTarget, setQrTarget] = useState('lan'); // 'lan' | 'mesh' | 'wan'
+  const [qrTarget, setQrTarget] = useState('lan');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [adminAuto, setAdminAuto] = useState(false);
@@ -44,12 +68,8 @@ export function useHostDesk(desktopApi) {
         setQrTarget('mesh');
       }
     });
-    desktopApi.getAutoLaunch?.().then((val) => {
-      if (mounted) setAutoLaunch(Boolean(val));
-    });
-    desktopApi.getAdminAutostart?.().then((val) => {
-      if (mounted) setAdminAuto(Boolean(val));
-    });
+    desktopApi.getAutoLaunch?.().then((val) => { if (mounted) setAutoLaunch(Boolean(val)); });
+    desktopApi.getAdminAutostart?.().then((val) => { if (mounted) setAdminAuto(Boolean(val)); });
     desktopApi.getTunnelConfig?.().then((cfg) => {
       if (!mounted || !cfg) return;
       setTunnelToken(cfg.token || '');
@@ -60,9 +80,8 @@ export function useHostDesk(desktopApi) {
       setRelayUrl(cfg.relayUrl || '');
       setRelaySecret(cfg.relaySecret || '');
     });
-    desktopApi.getServiceStatus?.().then((st) => {
-      if (mounted) setSvcStatus(st);
-    });
+    desktopApi.getServiceStatus?.().then((st) => { if (mounted) setSvcStatus(st); });
+
     const unsub = desktopApi.onHostStatus((st) => {
       if (!mounted) return;
       setHostStatus(st);
@@ -83,14 +102,8 @@ export function useHostDesk(desktopApi) {
   const pinSuffix = showPin && hostStatus?.pin ? `&pin=${encodeURIComponent(hostStatus.pin)}` : '';
 
   const primaryLanUrl = useMemo(() => {
-    const eps = hostStatus?.shareEndpoints?.length
-      ? hostStatus.shareEndpoints
-      : hostStatus?.lanEndpoints || [];
-    const lan =
-      eps.find((e) => !e.virtual && e.kind === 'lan') ||
-      eps.find((e) => !e.virtual) ||
-      eps.find((e) => e.kind === 'lan') ||
-      eps[0];
+    const eps = hostStatus?.shareEndpoints?.length ? hostStatus.shareEndpoints : hostStatus?.lanEndpoints || [];
+    const lan = eps.find((e) => !e.virtual && e.kind === 'lan') || eps.find((e) => !e.virtual) || eps[0];
     if (!lan) return `http://127.0.0.1:${hostStatus?.lanPort || 9601}`;
     return `${lan.httpUrl}/?mode=direct&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
   }, [hostStatus, pinSuffix]);
@@ -106,47 +119,25 @@ export function useHostDesk(desktopApi) {
       return `${hostStatus.tunnelUrl}/?mode=direct&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
     }
     if (hostStatus?.relayUrl && hostStatus.relayConnected) {
-      const httpRelay = hostStatus.relayUrl
-        .replace(/^ws:/i, 'http:')
-        .replace(/^wss:/i, 'https:')
-        .replace(/\/ws$/i, '');
+      const httpRelay = hostStatus.relayUrl.replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:').replace(/\/ws$/i, '');
       return `${httpRelay}/?mode=relay&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
     }
     return '';
   }, [hostStatus, pinSuffix]);
 
-  const activeQrUrl =
-    qrTarget === 'wan' && wanShareUrl
-      ? wanShareUrl
-      : qrTarget === 'mesh' && meshShareUrl
-        ? meshShareUrl
-        : primaryLanUrl;
+  const activeQrUrl = wanShareUrl || meshShareUrl || primaryLanUrl;
 
   useEffect(() => {
-    if (!activeQrUrl) {
-      setQrDataUrl('');
-      return;
-    }
-    QRCode.toDataURL(activeQrUrl, {
-      width: 176,
-      margin: 1,
-      color: { dark: '#0f172a', light: '#ffffff' },
-    })
+    if (!activeQrUrl) { setQrDataUrl(''); return; }
+    QRCode.toDataURL(activeQrUrl, { width: 168, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
       .then(setQrDataUrl)
       .catch(() => setQrDataUrl(''));
   }, [activeQrUrl]);
 
   useEffect(() => {
     const url = hostStatus?.tsnet?.authUrl;
-    if (!url) {
-      setTsAuthQrUrl('');
-      return;
-    }
-    QRCode.toDataURL(url, {
-      width: 132,
-      margin: 1,
-      color: { dark: '#0f172a', light: '#ffffff' },
-    })
+    if (!url) { setTsAuthQrUrl(''); return; }
+    QRCode.toDataURL(url, { width: 132, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
       .then(setTsAuthQrUrl)
       .catch(() => setTsAuthQrUrl(''));
   }, [hostStatus?.tsnet?.authUrl]);
@@ -158,13 +149,7 @@ export function useHostDesk(desktopApi) {
         mcpServers: {
           remotedeck: {
             command: 'node',
-            args: [
-              'packages/mcp-server/src/index.mjs',
-              '--url',
-              `ws://127.0.0.1:${hostStatus.lanPort || 9601}/ws`,
-              '--pin',
-              hostStatus.pin || '',
-            ],
+            args: ['packages/mcp-server/src/index.mjs', '--url', `ws://127.0.0.1:${hostStatus.lanPort || 9601}/ws`, '--pin', hostStatus.pin || ''],
           },
         },
       },
@@ -185,10 +170,7 @@ export function useHostDesk(desktopApi) {
 
   const handleTogglePerm = (key) => {
     if (!hostStatus) return;
-    desktopApi?.setPermissions({
-      ...hostStatus.permissions,
-      [key]: !hostStatus.permissions?.[key],
-    });
+    desktopApi?.setPermissions({ ...hostStatus.permissions, [key]: !hostStatus.permissions?.[key] });
   };
 
   const refreshSvc = async () => {
@@ -198,24 +180,16 @@ export function useHostDesk(desktopApi) {
   };
 
   const installSvc = async (mode) => {
-    setSvcMsg('正在安装开机服务（需要管理员权限）...');
+    setSvcMsg('正在安装开机服务...');
     const res = await desktopApi?.installService?.(mode);
-    if (res?.ok) {
-      setSvcMsg(
-        mode === 'system'
-          ? '已安装 SYSTEM 会话服务（锁屏增强为实验特性）'
-          : '已安装开机服务：开机后自动拉起被控端',
-      );
-    } else {
-      setSvcMsg(`安装失败：${res?.error || '需要以管理员身份运行本程序'}（可先点「管理员重启」）`);
-    }
+    setSvcMsg(res?.ok ? '已安装开机服务' : `安装失败: ${res?.error || '需要管理员权限'}`);
     await refreshSvc();
-    setTimeout(() => setSvcMsg(''), 6000);
+    setTimeout(() => setSvcMsg(''), 5000);
   };
 
   const uninstallSvc = async () => {
     const res = await desktopApi?.uninstallService?.();
-    setSvcMsg(res?.ok ? '已卸载开机服务' : `卸载失败：${res?.error || '未知错误'}`);
+    setSvcMsg(res?.ok ? '已卸载开机服务' : `卸载失败: ${res?.error || '未知错误'}`);
     await refreshSvc();
     setTimeout(() => setSvcMsg(''), 4000);
   };
@@ -257,7 +231,7 @@ export function useHostDesk(desktopApi) {
   };
 }
 
-export function HostHeroPanel({ desktopApi, state, onOpenSection }) {
+export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
   const {
     hostStatus,
     showPin,
@@ -266,200 +240,302 @@ export function HostHeroPanel({ desktopApi, state, onOpenSection }) {
     setQrTarget,
     qrDataUrl,
     copiedMsg,
-    flashMsg,
     copyText,
     meshShareUrl,
     wanShareUrl,
     activeQrUrl,
+    handleTogglePerm,
   } = state;
+
+  const [qrOpen, setQrOpen] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
+  const [pwModalOpen, setPwModalOpen] = useState(false);
+  const [permPwDraft, setPermPwDraft] = useState('');
+  const [pwModeDraft, setPwModeDraft] = useState('both');
 
   if (!desktopApi || !hostStatus) return null;
 
-  const eps = hostStatus.shareEndpoints?.length ? hostStatus.shareEndpoints : hostStatus.lanEndpoints || [];
-  const primaryLanIp = eps.find((e) => !e.virtual && e.kind === 'lan' && e.family === 4)?.ip || eps[0]?.ip || '';
-  const ipv6Count = eps.filter((e) => e.family === 6 && !e.virtual).length;
+  const modeLabel =
+    hostStatus.passwordMode === 'permanent'
+      ? '仅固定密码'
+      : hostStatus.passwordMode === 'temp'
+        ? '仅临时密码'
+        : '允许双密码';
+
+  const isWanReady = Boolean(hostStatus.relayConnected || hostStatus.tunnelUrl || hostStatus.tsnet?.tailscaleIp);
+  const netLabel = isWanReady ? '内外网就绪' : '局域网就绪';
 
   return (
-    <section className="rd-card rd-host-hero">
-      <div className="rd-card-head">
-        <div className="rd-title-group">
-          <span className="dot online" />
-          <div>
-            <h2>本机</h2>
-          </div>
-        </div>
-        <div className="rd-head-actions">
-          {copiedMsg && <span className="copied-pill">{copiedMsg}</span>}
-          {hostStatus.activeSessions > 0 && (
-            <span className="status-pill">{hostStatus.activeSessions} 路控制中</span>
-          )}
-          {!hostStatus.elevated && desktopApi.relaunchAdmin && (
+    <section className="host-desk-card">
+      <div className="host-head-row">
+        <div className="host-name-edit">
+          <span className="status-dot ok" />
+          {editingName ? (
+            <form
+              style={{ display: 'flex', gap: '4px', flex: 1 }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (nameDraft.trim()) await desktopApi.setDeviceName?.(nameDraft.trim());
+                setEditingName(false);
+              }}
+            >
+              <input
+                type="text"
+                className="input-control"
+                style={{ height: '26px', fontSize: '12.5px' }}
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                autoFocus
+                onBlur={() => setEditingName(false)}
+              />
+            </form>
+          ) : (
             <button
               type="button"
-              className="btn-secondary btn-xs"
-              onClick={() => desktopApi.relaunchAdmin()}
-              title="以管理员身份重启后，可远程操作 UAC 弹窗与任务管理器"
+              className="host-name-btn"
+              title="点击修改本机名称"
+              onClick={() => {
+                setNameDraft(hostStatus.deviceName || '');
+                setEditingName(true);
+              }}
             >
-              管理员重启
+              <span>{hostStatus.deviceName || '此设备'}</span>
             </button>
           )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          {hostStatus.elevated ? (
+            <span className="badge-pill ok">管理员</span>
+          ) : desktopApi.relaunchAdmin ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: '0 6px', height: '24px', fontSize: '11px' }}
+              onClick={() => desktopApi.relaunchAdmin()}
+              title="以管理员身份重启以支持 UAC 操作"
+            >
+              提权
+            </button>
+          ) : null}
+
+          <div className="qr-popover-wrap">
+            <button
+              type="button"
+              className={`btn-secondary btn-xs ${qrOpen ? 'btn-active-pill' : ''}`}
+              onClick={() => setQrOpen((v) => !v)}
+            >
+              二维码
+            </button>
+
+            <div className={`qr-popover ${qrOpen ? '' : 'collapsed'}`}>
+              <img className="qr-img" src={qrDataUrl || './icon.svg'} alt="连接二维码" />
+              <button type="button" className="btn-secondary btn-xs" style={{ width: '100%' }} onClick={() => copyText(activeQrUrl, '分享链接')}>
+                复制分享链接
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div className="rd-hero-split">
-        <div className="rd-cred-stack">
-          <div className="rd-cred-tile">
-            <div className="rd-cred-meta">
-              <span>本机设备代码</span>
-              <span className="rd-host-alias">{hostStatus.deviceName || 'Windows 主机'}</span>
-            </div>
-            <div className="rd-cred-row">
-              <strong className="rd-cred-number">{hostStatus.deviceId}</strong>
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                onClick={() => copyText(hostStatus.deviceId, '设备代码')}
-              >
-                复制 ID
-              </button>
-            </div>
-          </div>
-
-          <div className="rd-cred-tile">
-            <div className="rd-cred-meta">
-              <span>临时访问密码 (PIN)</span>
-              <span className="rd-cred-hint">{hostStatus.autoRotatePin ? '断开自动更新' : '本轮会话有效'}</span>
-            </div>
-            <div className="rd-cred-row">
-              <strong className="rd-cred-number rd-pin-number">
-                {showPin ? hostStatus.pin : '••••••••'}
-              </strong>
-              <div className="rd-cred-btns">
-                <button type="button" className="btn-ghost btn-xs" onClick={() => setShowPin((v) => !v)}>
-                  {showPin ? '隐藏' : '显示'}
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs"
-                  onClick={() => copyText(hostStatus.pin, '访问密码')}
-                >
-                  复制
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => desktopApi.regeneratePin()}
-                  title="更换临时访问密码"
-                >
-                  刷新
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="rd-channel-strip">
-            {primaryLanIp && <span className="link-badge badge-lan">局域网</span>}
-            <button
-              type="button"
-              className={`link-badge badge-btn ${hostStatus.tsnet?.tailscaleIp ? 'badge-lan' : 'badge-muted'}`}
-              onClick={() => onOpenSection?.('network')}
-            >
-              组网
-            </button>
-            <button
-              type="button"
-              className={`link-badge badge-btn ${hostStatus?.tunnelUrl || hostStatus?.relayConnected ? 'badge-relay' : 'badge-muted'}`}
-              onClick={() => onOpenSection?.('network')}
-            >
-              公网
-            </button>
-          </div>
-
-          <div className="rd-quick-toggles">
-            <label className="toggle-chip compact-chip" title="新设备连接时在本机弹窗确认允许/拒绝">
-              <input
-                type="checkbox"
-                checked={Boolean(hostStatus.requireApproval)}
-                onChange={(e) => desktopApi.setSecurity?.({ requireApproval: e.target.checked })}
-              />
-              <span>连接需审批</span>
-            </label>
-            <label className="toggle-chip compact-chip" title="允许远程端鼠标和键盘控制">
-              <input
-                type="checkbox"
-                checked={hostStatus.permissions?.control !== false}
-                onChange={() => state.handleTogglePerm('control')}
-              />
-              <span>允许键鼠控制</span>
-            </label>
-            {hostStatus.activeSessions > 0 && (
-              <label className="toggle-chip compact-chip" title="本机屏幕显示防窥黑屏，仅远程控制端可见">
-                <input
-                  type="checkbox"
-                  checked={Boolean(hostStatus.privacyEnabled)}
-                  onChange={async (e) => {
-                    const res = await desktopApi.setPrivacy?.(e.target.checked);
-                    if (res && !res.ok && res.error) {
-                      flashMsg(res.error, 2600);
-                    }
-                  }}
-                />
-                <span>防窥黑屏</span>
-              </label>
-            )}
-          </div>
+      <div>
+        <div className="host-field-label">
+          <span>你的设备 ID</span>
+          {copiedMsg ? <span className="badge-pill ok">{copiedMsg}</span> : null}
         </div>
-
-        <div className="rd-qr-panel">
-          <div className="qr-tabs">
-            <button
-              type="button"
-              className={`qr-tab ${qrTarget === 'lan' ? 'active' : ''}`}
-              onClick={() => setQrTarget('lan')}
-            >
-              局域网
-            </button>
-            {meshShareUrl && (
-              <button
-                type="button"
-                className={`qr-tab ${qrTarget === 'mesh' ? 'active' : ''}`}
-                onClick={() => setQrTarget('mesh')}
-              >
-                组网
-              </button>
-            )}
-            <button
-              type="button"
-              className={`qr-tab ${qrTarget === 'wan' ? 'active' : ''}`}
-              onClick={() => setQrTarget('wan')}
-              disabled={!wanShareUrl}
-            >
-              公网
-            </button>
-          </div>
-
-          {qrDataUrl ? (
-            <img className="qr-img" src={qrDataUrl} alt="连接二维码" />
-          ) : (
-            <div className="qr-placeholder">二维码</div>
-          )}
-
+        <div className="host-id-box">
+          <span className="host-id-value mono">{formatGroupedId(hostStatus.deviceId)}</span>
           <button
             type="button"
-            className="btn-secondary btn-xs rd-qr-copy"
-            onClick={() => copyText(activeQrUrl, '连接口令')}
+            className="btn-secondary btn-xs"
+            onClick={() => copyText(hostStatus.deviceId, '设备 ID')}
           >
-            复制口令
+            复制
           </button>
         </div>
       </div>
+
+      <div>
+        <div className="host-field-label">
+          <span>临时访问密码</span>
+          <span>{hostStatus.autoRotatePin ? '断开自动换码' : modeLabel}</span>
+        </div>
+        <div className="host-pin-box">
+          <span className="host-pin-value mono">{showPin ? hostStatus.pin : '••••••••'}</span>
+          <div style={{ display: 'flex', gap: '3px' }}>
+            <button type="button" className="btn-ghost" onClick={() => setShowPin((v) => !v)}>
+              {showPin ? '隐藏' : '显示'}
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => copyText(hostStatus.pin, '访问密码')}>
+              复制
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => desktopApi.regeneratePin()}>
+              刷新
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="host-perm-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
+          <span className="muted">固定密码 (无人值守)</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => {
+              setPwModeDraft(hostStatus.passwordMode || 'both');
+              setPermPwDraft('');
+              setPwModalOpen(true);
+            }}
+          >
+            {hostStatus.hasPermanentPin ? '修改' : '设置'}
+          </button>
+        </div>
+
+        <SwitchRow
+          title="连接需本机弹窗审批"
+          checked={Boolean(hostStatus.requireApproval)}
+          onChange={(val) => desktopApi.setSecurity?.({ requireApproval: val })}
+        />
+        <SwitchRow
+          title="允许远端控制键鼠"
+          checked={hostStatus.permissions?.control !== false}
+          onChange={() => handleTogglePerm('control')}
+        />
+        {hostStatus.activeSessions > 0 && (
+          <SwitchRow
+            title="本机防窥黑屏"
+            checked={Boolean(hostStatus.privacyEnabled)}
+            onChange={(val) => desktopApi.setPrivacy?.(val)}
+          />
+        )}
+      </div>
+
+      <div
+        className="host-status-strip"
+        onClick={() => onOpenSettings?.('network')}
+        title="点击查看网络状态与高级配置"
+      >
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          <span className={`status-dot ${isWanReady ? 'ok' : 'warn'}`} />
+          <span>{netLabel}</span>
+        </span>
+        {hostStatus.activeSessions > 0 ? (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span className="badge-pill ok">{hostStatus.activeSessions} 路连接</span>
+            {desktopApi?.disconnectAllSessions && (
+              <button
+                type="button"
+                className="btn-danger-ghost"
+                style={{ height: '22px', padding: '0 6px', fontSize: '11px' }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void desktopApi.disconnectAllSessions();
+                }}
+              >
+                全部断开
+              </button>
+            )}
+          </span>
+        ) : (
+          <span>连接状态</span>
+        )}
+      </div>
+
+      {pwModalOpen && (
+        <div className="modal-backdrop" onClick={() => setPwModalOpen(false)}>
+          <form
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await desktopApi.setPermanentPassword?.({
+                password: permPwDraft.trim() || undefined,
+                mode: pwModeDraft,
+              });
+              setPwModalOpen(false);
+            }}
+          >
+            <div className="modal-header">
+              <span>安全密码策略</span>
+              <button type="button" className="btn-ghost" onClick={() => setPwModalOpen(false)}>关闭</button>
+            </div>
+            <div className="form-grid">
+              <div className="form-field">
+                <label>验证方式</label>
+                <div className="seg-switch" style={{ width: '100%' }}>
+                  {[
+                    ['both', '双密码均可'],
+                    ['temp', '仅临时密码'],
+                    ['permanent', '仅固定密码'],
+                  ].map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`seg-btn ${pwModeDraft === k ? 'active' : ''}`}
+                      style={{ flex: 1 }}
+                      onClick={() => setPwModeDraft(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="form-field">
+                <label>设置无人值守固定密码 {hostStatus.hasPermanentPin ? '(已设置，留空保持不变)' : ''}</label>
+                <input
+                  type="password"
+                  className="input-control"
+                  value={permPwDraft}
+                  onChange={(e) => setPermPwDraft(e.target.value)}
+                  placeholder="输入不少于 6 位固定密码"
+                />
+              </div>
+            </div>
+            <div className="modal-foot">
+              {hostStatus.hasPermanentPin && (
+                <button
+                  type="button"
+                  className="btn-danger-ghost"
+                  onClick={async () => {
+                    await desktopApi.setPermanentPassword?.({ password: '', mode: 'temp' });
+                    setPwModalOpen(false);
+                  }}
+                >
+                  清除固定密码
+                </button>
+              )}
+              <button type="button" className="btn-secondary" onClick={() => setPwModalOpen(false)}>取消</button>
+              <button type="submit" className="btn-primary">保存设置</button>
+            </div>
+          </form>
+        </div>
+      )}
     </section>
   );
 }
 
 export function HostNetworkPanel({ desktopApi, state }) {
+  return <HostSettingsPanel desktopApi={desktopApi} state={state} initialSection="network" />;
+}
+
+export function HostSettingsPanel({
+  desktopApi,
+  state,
+  themeMode = 'light',
+  onChangeTheme,
+  layoutOverride = 'auto',
+  onChangeLayoutOverride,
+  initialSection = 'general',
+  updateState = null,
+}) {
   const {
     hostStatus,
+    autoLaunch,
+    setAutoLaunch,
+    adminAuto,
+    setAdminAuto,
     tunnelToken,
     setTunnelToken,
     tunnelHostname,
@@ -470,188 +546,6 @@ export function HostNetworkPanel({ desktopApi, state }) {
     setRelaySecret,
     tsnetAuthKey,
     setTsnetAuthKey,
-    tsAuthQrUrl,
-    copiedMsg,
-    flashMsg,
-    copyText,
-  } = state;
-
-  if (!desktopApi || !hostStatus) return null;
-  const peers = hostStatus.tsnet?.peers || [];
-
-  return (
-    <div className="rd-section-stack">
-      <div className="rd-page-head">
-        <div>
-          <h2>连接方式</h2>
-        </div>
-        {copiedMsg && <span className="copied-pill">{copiedMsg}</span>}
-      </div>
-
-      <div className="rd-three-grid">
-        <section className="rd-card rd-feature-card">
-          <div className="rd-card-head">
-            <div className="rd-title-group">
-              <span className={`dot ${hostStatus.tsnet?.tailscaleIp ? 'online' : ''}`} />
-              <div>
-                <h3>组网</h3>
-              </div>
-            </div>
-            {desktopApi.setTsnetConfig && hostStatus.tsnet?.available !== false && (
-              <label className="toggle-chip compact-chip">
-                <input
-                  type="checkbox"
-                  checked={Boolean(hostStatus.tsnet?.enabled)}
-                  onChange={(e) => desktopApi.setTsnetConfig({ enabled: e.target.checked, authKey: tsnetAuthKey })}
-                />
-                <span>{hostStatus.tsnet?.enabled ? '已开启' : '开启'}</span>
-              </label>
-            )}
-          </div>
-
-          {hostStatus.tsnet?.enabled ? (
-            <div className="svc-head">
-              <span className={`link-badge ${hostStatus.tsnet.tailscaleIp ? 'badge-lan' : 'badge-relay'}`}>
-                {hostStatus.tsnet.tailscaleIp ? '在线' : hostStatus.tsnet.authUrl ? '待授权' : '连接中'}
-              </span>
-              {hostStatus.tsnet.authUrl ? (
-                <a
-                  href={hostStatus.tsnet.authUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn-primary btn-xs"
-                  style={{ textDecoration: 'none' }}
-                >
-                  登录
-                </a>
-              ) : hostStatus.tsnet.tailscaleIp ? (
-                <button type="button" className="btn-ghost btn-xs" onClick={() => desktopApi.logoutTsnet?.()}>
-                  退出
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </section>
-
-        <section className="rd-card rd-feature-card">
-          <div className="rd-card-head">
-            <div className="rd-title-group">
-              <span className={`dot ${hostStatus.tunnelState === 'ready' ? 'online' : ''}`} />
-              <div>
-                <h3>临时隧道</h3>
-              </div>
-            </div>
-            <label className="toggle-chip compact-chip">
-              <input
-                type="checkbox"
-                checked={Boolean(hostStatus.quickTunnelEnabled)}
-                onChange={(e) => desktopApi.setQuickTunnel(e.target.checked)}
-              />
-              <span>{hostStatus.quickTunnelEnabled ? '已开启' : '开启'}</span>
-            </label>
-          </div>
-
-          {hostStatus.quickTunnelEnabled ? (
-            <div className="tunnel-cfg-box">
-              <div className="svc-head">
-                <small className="rd-break-url">{hostStatus.tunnelUrl || `状态：${hostStatus.tunnelState}`}</small>
-                {hostStatus.tunnelUrl && (
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    onClick={() => copyText(hostStatus.tunnelUrl, '隧道地址')}
-                  >
-                    复制
-                  </button>
-                )}
-              </div>
-              {desktopApi.setTunnelConfig && (
-                <>
-                  <div className="tunnel-cfg-inputs">
-                    <input
-                      type="password"
-                      value={tunnelToken}
-                      onChange={(e) => setTunnelToken(e.target.value)}
-                      placeholder="Tunnel Token（可选）"
-                    />
-                    <input
-                      type="text"
-                      value={tunnelHostname}
-                      onChange={(e) => setTunnelHostname(e.target.value)}
-                      placeholder="固定域名，如 rd.example.com"
-                    />
-                  </div>
-                  <div className="tunnel-cfg-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      onClick={async () => {
-                        await desktopApi.setTunnelConfig({ token: tunnelToken, hostname: tunnelHostname });
-                        flashMsg('固定域名配置已保存');
-                      }}
-                    >
-                      保存并重启隧道
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() => {
-                        setTunnelToken('');
-                        setTunnelHostname('');
-                        desktopApi.setTunnelConfig({ token: '', hostname: '' });
-                      }}
-                    >
-                      恢复随机域名
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          ) : (
-            <p className="rd-muted-note">未开启</p>
-          )}
-        </section>
-
-        {desktopApi.setRelayConfig && (
-          <section className="rd-card rd-feature-card">
-            <div className="rd-card-head">
-              <div className="rd-title-group">
-                <span className={`dot ${hostStatus.relayConnected ? 'online' : ''}`} />
-                <div>
-                  <h3>公网</h3>
-                </div>
-              </div>
-              <span className={`link-badge ${hostStatus.relayConnected ? 'badge-lan' : 'badge-err'}`}>
-                {hostStatus.relayConnected ? '已连接' : '未连接'}
-              </span>
-            </div>
-
-            <div className="svc-head">
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                onClick={async () => {
-                  await desktopApi.setRelayConfig({ relayUrl, relaySecret });
-                  flashMsg('已保存');
-                }}
-              >
-                {hostStatus.relayConnected ? '重新连接' : '连接'}
-              </button>
-            </div>
-          </section>
-        )}
-      </div>
-    </div>
-  );
-}
-
-export function HostSettingsPanel({ desktopApi, state }) {
-  const {
-    hostStatus,
-    autoLaunch,
-    setAutoLaunch,
-    adminAuto,
-    setAdminAuto,
     svcStatus,
     svcMsg,
     copiedMsg,
@@ -661,155 +555,427 @@ export function HostSettingsPanel({ desktopApi, state }) {
     installSvc,
     uninstallSvc,
     mcpSnippet,
-  } = state;
+  } = state || {};
 
-  if (!desktopApi || !hostStatus) return null;
+  const [section, setSection] = useState(initialSection);
+  const [permPwDraft, setPermPwDraft] = useState('');
+  const [advancedNetOpen, setAdvancedNetOpen] = useState(false);
+
+  const isWanReady = Boolean(hostStatus?.relayConnected || hostStatus?.tunnelUrl || hostStatus?.tsnet?.tailscaleIp);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
 
   return (
-    <div className="rd-section-stack">
-      <div className="rd-page-head">
-        <div>
-          <h2>权限、守护服务与 AI 接入</h2>
-          <p>控制远程访问权限边界、配置开机自启服务以及 AI Agent MCP / 终端 CLI</p>
-        </div>
-        {copiedMsg && <span className="copied-pill">{copiedMsg}</span>}
-      </div>
+    <div className="settings-layout">
+      <nav className="settings-nav" aria-label="设置分类">
+        <button type="button" className={`settings-nav-btn ${section === 'general' ? 'active' : ''}`} onClick={() => setSection('general')}>
+          常规与外观
+        </button>
+        {desktopApi && hostStatus && (
+          <>
+            <button type="button" className={`settings-nav-btn ${section === 'security' ? 'active' : ''}`} onClick={() => setSection('security')}>
+              安全与权限
+            </button>
+            <button type="button" className={`settings-nav-btn ${section === 'network' ? 'active' : ''}`} onClick={() => setSection('network')}>
+              网络
+            </button>
+            <button type="button" className={`settings-nav-btn ${section === 'service' ? 'active' : ''}`} onClick={() => setSection('service')}>
+              服务与 MCP
+            </button>
+          </>
+        )}
+      </nav>
 
-      <div className="rd-two-grid">
-        <section className="rd-card rd-feature-card">
-          <h3>权限与安全策略</h3>
-          <div className="perm-row">
-            {[
-              ['view', '观看画面'],
-              ['control', '键鼠控制'],
-              ['audio', '系统声音'],
-              ['terminal', '远程终端'],
-              ['files', '文件管理'],
-            ].map(([key, label]) => (
-              <label key={key} className="perm-check">
-                <input
-                  type="checkbox"
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', minWidth: 0 }}>
+        {copiedMsg && <div className="alert-info">{copiedMsg}</div>}
+
+        {section === 'general' && (
+          <>
+          <div className="settings-group">
+            <div className="settings-row">
+              <div>
+                <div className="settings-row-title">界面主题</div>
+                <div className="settings-row-desc">选择浅色、深色或随系统自动切换</div>
+              </div>
+              <div className="seg-switch">
+                {[
+                  ['light', '浅色'],
+                  ['dark', '深色'],
+                  ['system', '跟随系统'],
+                ].map(([m, label]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`seg-btn ${themeMode === m ? 'active' : ''}`}
+                    onClick={() => onChangeTheme?.(m)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div>
+                <div className="settings-row-title">屏幕尺寸布局</div>
+                <div className="settings-row-desc">根据当前窗口自动适配桌面、平板或手机交互</div>
+              </div>
+              <select
+                className="compact-select"
+                value={layoutOverride}
+                onChange={(e) => onChangeLayoutOverride?.(e.target.value)}
+              >
+                <option value="auto">自动探测</option>
+                <option value="desktop">桌面布局</option>
+                <option value="tablet">平板布局</option>
+                <option value="phone">手机触控布局</option>
+              </select>
+            </div>
+
+            {desktopApi && (
+              <SwitchRow
+                title="开机自启动"
+                desc="随系统登录自动启动 RemoteDeck 并驻留托盘"
+                checked={autoLaunch}
+                onChange={async (val) => {
+                  const next = await desktopApi.setAutoLaunch?.(val);
+                  setAutoLaunch?.(Boolean(next));
+                }}
+              />
+            )}
+          </div>
+          {desktopApi && (
+            <div className="settings-group">
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">
+                    软件更新 (当前 v{updateState?.currentVersion || '1.2.0'})
+                  </div>
+                  <div className="settings-row-desc">
+                    {updateState?.status === 'checking'
+                      ? '正在从 GitHub Releases 检查更新...'
+                      : updateState?.status === 'downloading'
+                        ? `正在下载 v${updateState.latestVersion} (${updateState.progress || 0}%)`
+                        : updateState?.status === 'ready'
+                          ? `v${updateState.latestVersion} 已下载并通过 SHA-256 校验，重启即可完成升级`
+                          : updateState?.status === 'available'
+                            ? `发现新版本 v${updateState.latestVersion}`
+                            : updateState?.status === 'up-to-date'
+                              ? `已是最新版本 (v${updateState.latestVersion || updateState.currentVersion})`
+                              : updateState?.status === 'installing'
+                                ? '正在应用更新并准备重启...'
+                                : updateState?.status === 'error'
+                                  ? `更新检查失败: ${updateState.error || '网络异常'}`
+                                  : `发布源: github.com/${updateState?.repo || 'singo0811/remote-deck'}`}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={updateState?.status === 'checking' || updateState?.status === 'downloading' || updateState?.status === 'installing'}
+                    onClick={() => desktopApi.checkForUpdates?.()}
+                  >
+                    {updateState?.status === 'checking' ? '检查中...' : '检查更新'}
+                  </button>
+                  {updateState?.status === 'available' && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={() => desktopApi.downloadUpdate?.()}
+                    >
+                      下载更新
+                    </button>
+                  )}
+                  {updateState?.status === 'ready' && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={async () => {
+                        const res = await desktopApi.installUpdate?.();
+                        if (res && res.ok === false && res.error) {
+                          flashMsg?.(res.error);
+                        }
+                      }}
+                    >
+                      立即重启升级
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => desktopApi.openUpdateRelease?.()}
+                  >
+                    GitHub 发布页
+                  </button>
+                </div>
+              </div>
+
+              {updateState?.status === 'downloading' && (
+                <div className="rd-update-progress" aria-label="下载进度">
+                  <span style={{ width: `${Math.max(3, Math.min(100, updateState.progress || 0))}%` }} />
+                </div>
+              )}
+
+              {updateState?.releaseNotes && (updateState.status === 'available' || updateState.status === 'downloading' || updateState.status === 'ready') && (
+                <pre className="mcp-code-preview" style={{ maxHeight: '110px', whiteSpace: 'pre-wrap' }}>
+                  {updateState.releaseNotes.slice(0, 600)}
+                </pre>
+              )}
+
+              <SwitchRow
+                title="自动检查并后台下载更新"
+                desc="启动后及定期检查 GitHub Releases，发现新版自动下载校验"
+                checked={updateState?.autoUpdate !== false}
+                onChange={(val) => desktopApi.setAutoUpdate?.(val)}
+              />
+            </div>
+          )}
+        </>
+        )}
+
+        {section === 'security' && desktopApi && hostStatus && (
+          <>
+            <div className="settings-group">
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">访问验证模式</div>
+                  <div className="settings-row-desc">同时允许临时验证码与固定密码，或单独限定一种</div>
+                </div>
+                <div className="seg-switch">
+                  {[
+                    ['both', '双密码'],
+                    ['temp', '仅临时'],
+                    ['permanent', '仅固定'],
+                  ].map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`seg-btn ${hostStatus.passwordMode === k ? 'active' : ''}`}
+                      onClick={() => desktopApi.setPermanentPassword?.({ mode: k })}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">设置固定密码</div>
+                  <div className="settings-row-desc">{hostStatus.hasPermanentPin ? '当前已设置固定访问密码' : '尚未设置固定密码'}</div>
+                </div>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <input
+                    type="password"
+                    className="input-control"
+                    style={{ width: '170px', height: '30px' }}
+                    value={permPwDraft}
+                    onChange={(e) => setPermPwDraft(e.target.value)}
+                    placeholder="输入固定密码"
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    onClick={async () => {
+                      if (!permPwDraft.trim()) return;
+                      await desktopApi.setPermanentPassword?.({ password: permPwDraft.trim() });
+                      setPermPwDraft('');
+                      flashMsg?.('已更新固定密码');
+                    }}
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+
+              <SwitchRow
+                title="新设备连接需本机审批"
+                desc="新会话接入前弹出确认窗口"
+                checked={Boolean(hostStatus.requireApproval)}
+                onChange={(val) => desktopApi.setSecurity?.({ requireApproval: val })}
+              />
+              <SwitchRow
+                title="断开后自动更换临时密码"
+                desc="所有远端退出后立即刷新 8 位临时访问密码"
+                checked={Boolean(hostStatus.autoRotatePin)}
+                onChange={(val) => desktopApi.setSecurity?.({ autoRotatePin: val })}
+              />
+            </div>
+
+            <div className="settings-group">
+              {[
+                ['view', '允许观看屏幕画面', '关闭后远端无法拉取桌面图像'],
+                ['control', '允许鼠标与键盘输入', '关闭后远端仅可只读观看'],
+                ['audio', '允许系统音频转发', '将扬声器声音实时传输到控制端'],
+                ['files', '允许远程文件管理', '读写本地驱动器并上传下载文件'],
+                ['terminal', '允许打开远程终端', '启用远程 PowerShell / Shell 会话'],
+              ].map(([key, title, desc]) => (
+                <SwitchRow
+                  key={key}
+                  title={title}
+                  desc={desc}
                   checked={hostStatus.permissions?.[key] !== false}
                   onChange={() => handleTogglePerm(key)}
                 />
-                <span>{label}</span>
-              </label>
-            ))}
-          </div>
+              ))}
+            </div>
+          </>
+        )}
 
-          <div className="host-switches">
-            <label className="toggle-chip" title="新设备连接时在本机弹窗确认允许/拒绝">
-              <input
-                type="checkbox"
-                checked={Boolean(hostStatus.requireApproval)}
-                onChange={(e) => desktopApi.setSecurity?.({ requireApproval: e.target.checked })}
-              />
-              <span>新连接需本机审批</span>
-            </label>
-            <label className="toggle-chip" title="全部断开后自动更换新密码">
-              <input
-                type="checkbox"
-                checked={Boolean(hostStatus.autoRotatePin)}
-                onChange={(e) => desktopApi.setSecurity?.({ autoRotatePin: e.target.checked })}
-              />
-              <span>断开自动换新码</span>
-            </label>
-            <label className="toggle-chip">
-              <input
-                type="checkbox"
-                checked={autoLaunch}
-                onChange={async (e) => {
-                  const next = await desktopApi.setAutoLaunch(e.target.checked);
-                  setAutoLaunch(Boolean(next));
-                }}
-              />
-              <span>开机自启动</span>
-            </label>
-            {desktopApi.setAdminAutostart && (
-              <label className="toggle-chip" title="以管理员权限随登录自启，可远程操作 UAC 弹窗">
-                <input
-                  type="checkbox"
-                  checked={adminAuto}
-                  onChange={async (e) => {
-                    const next = await desktopApi.setAdminAutostart(e.target.checked);
-                    setAdminAuto(Boolean(next));
-                    if (Boolean(next) !== Boolean(e.target.checked)) {
-                      flashMsg('需要先点「管理员重启」以管理员权限运行，才能创建高权限计划任务', 3400);
-                    }
-                  }}
-                />
-                <span>管理员权限自启</span>
-              </label>
-            )}
-          </div>
-
-          {desktopApi.getServiceStatus && (
-            <div className="svc-box">
-              <div className="svc-head">
-                <strong>Windows 开机看护服务</strong>
-                <span
-                  className={`link-badge ${
-                    svcStatus?.running ? 'badge-lan' : svcStatus?.installed ? 'badge-relay' : 'badge-err'
-                  }`}
-                >
-                  {svcStatus?.running
-                    ? '看护中'
-                    : svcStatus?.installed
-                      ? `已安装 · ${svcStatus.mode === 'system' ? 'SYSTEM 会话' : '用户会话'}`
-                      : '未安装'}
+        {section === 'network' && desktopApi && hostStatus && (
+          <>
+            <div className="settings-group">
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">智能连接</div>
+                  <div className="settings-row-desc">输入对方识别码即可连接，同网自动局域网直连，跨网自动 P2P 或中继转发，无需手动切换</div>
+                </div>
+                <span className={`badge-pill ${isWanReady ? 'ok' : ''}`}>
+                  {isWanReady ? '内外网就绪' : '仅局域网'}
                 </span>
               </div>
-              <small>开机时由守护进程自动拉起被控端并在意外退出时自动重启。</small>
-              <div className="svc-actions">
-                <button type="button" className="btn-secondary btn-xs" onClick={() => installSvc('user')}>
-                  安装（用户会话）
+
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">高级网络设置</div>
+                  <div className="settings-row-desc">自建中继服务器、外网隧道与虚拟组网（普通用户无需配置）</div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={() => setAdvancedNetOpen((v) => !v)}
+                >
+                  {advancedNetOpen ? '收起' : '展开'}
                 </button>
-                <button type="button" className="btn-ghost btn-xs" onClick={() => installSvc('system')}>
-                  安装（SYSTEM 会话）
-                </button>
-                {svcStatus?.installed && (
-                  <button type="button" className="btn-danger-ghost btn-xs" onClick={uninstallSvc}>
-                    卸载服务
-                  </button>
+              </div>
+            </div>
+
+            {advancedNetOpen && (
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div>
+                    <div className="settings-row-title">公网中继服务器</div>
+                    <div className="settings-row-desc">状态: {hostStatus.relayConnected ? '已连接中继' : '未连接'}</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <input
+                      type="text"
+                      className="input-control"
+                      style={{ width: '210px', height: '30px' }}
+                      value={relayUrl}
+                      onChange={(e) => setRelayUrl(e.target.value)}
+                      placeholder="wss://relay.example.com/ws"
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={async () => {
+                        await desktopApi.setRelayConfig?.({ relayUrl, relaySecret });
+                        flashMsg?.('中继配置已保存');
+                      }}
+                    >
+                      应用
+                    </button>
+                  </div>
+                </div>
+
+                <SwitchRow
+                  title="Cloudflare 外网临时隧道"
+                  desc={hostStatus.tunnelUrl || `状态: ${hostStatus.tunnelState || 'idle'}`}
+                  checked={Boolean(hostStatus.quickTunnelEnabled)}
+                  onChange={(val) => desktopApi.setQuickTunnel?.(val)}
+                />
+
+                {hostStatus.quickTunnelEnabled && (
+                  <div className="settings-row" style={{ flexWrap: 'wrap' }}>
+                    <input
+                      type="password"
+                      className="input-control"
+                      style={{ flex: 1, minWidth: '160px', height: '30px' }}
+                      value={tunnelToken}
+                      onChange={(e) => setTunnelToken(e.target.value)}
+                      placeholder="Tunnel Token (可选)"
+                    />
+                    <input
+                      type="text"
+                      className="input-control"
+                      style={{ flex: 1, minWidth: '160px', height: '30px' }}
+                      value={tunnelHostname}
+                      onChange={(e) => setTunnelHostname(e.target.value)}
+                      placeholder="固定域名 (可选)"
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      onClick={async () => {
+                        await desktopApi.setTunnelConfig?.({ token: tunnelToken, hostname: tunnelHostname });
+                        flashMsg?.('隧道配置已保存');
+                      }}
+                    >
+                      保存
+                    </button>
+                  </div>
+                )}
+
+                {hostStatus.tsnet?.available !== false && (
+                  <SwitchRow
+                    title="内置组网 (Tailscale)"
+                    desc={hostStatus.tsnet?.tailscaleIp ? `节点 IP: ${hostStatus.tsnet.tailscaleIp}` : '直连 Mesh 内网穿透'}
+                    checked={Boolean(hostStatus.tsnet?.enabled)}
+                    onChange={(val) => desktopApi.setTsnetConfig?.({ enabled: val, authKey: tsnetAuthKey })}
+                  />
                 )}
               </div>
-              {svcMsg && <div className="svc-msg">{svcMsg}</div>}
-            </div>
-          )}
-        </section>
+            )}
+          </>
+        )}
 
-        <section className="rd-card rd-feature-card">
-          <div className="svc-head">
-            <h3>AI Agent (MCP) & 终端 CLI</h3>
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              onClick={() => copyText(mcpSnippet, 'MCP 配置 JSON')}
-            >
-              复制 MCP 配置
-            </button>
-          </div>
-          <p className="rd-muted-note">让支持 Model Context Protocol 的 AI 助手直接截屏看屏、点击输入、执行命令与读写文件。</p>
-          <pre className="mcp-code-preview">{mcpSnippet}</pre>
-          <div className="svc-box">
-            <div className="svc-head">
-              <strong>终端 CLI 直连（ANSI TrueColor / Kitty 像素看屏）</strong>
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                onClick={() =>
-                  copyText(
-                    `node packages/cli/src/cli.mjs ws://127.0.0.1:${hostStatus.lanPort || 9601}/ws --pin ${hostStatus.pin}`,
-                    'CLI 命令',
-                  )
-                }
-              >
-                复制 CLI 命令
-              </button>
+        {section === 'service' && desktopApi && hostStatus && (
+          <>
+            <div className="settings-group">
+              <SwitchRow
+                title="高权限计划任务自启"
+                desc="以最高可用权限登录自启，可远程点击 UAC 与任务管理器"
+                checked={adminAuto}
+                onChange={async (val) => {
+                  const next = await desktopApi.setAdminAutostart?.(val);
+                  setAdminAuto?.(Boolean(next));
+                  if (Boolean(next) !== val) flashMsg?.('需要以管理员身份运行后才可创建计划任务');
+                }}
+              />
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">Windows 开机看护服务</div>
+                  <div className="settings-row-desc">
+                    状态: {svcStatus?.running ? '运行中' : svcStatus?.installed ? '已安装' : '未安装'}
+                    {svcMsg ? ` (${svcMsg})` : ''}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button type="button" className="btn-secondary btn-sm" onClick={() => installSvc('user')}>用户服务</button>
+                  <button type="button" className="btn-ghost" onClick={() => installSvc('system')}>SYSTEM</button>
+                  {svcStatus?.installed && <button type="button" className="btn-danger-ghost" onClick={uninstallSvc}>卸载</button>}
+                </div>
+              </div>
             </div>
-            <small>支持无桌面环境 SSH 终端里直接看屏、键鼠交互与 `doctor --json` 自检。</small>
-          </div>
-        </section>
+
+            <div className="settings-group">
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">AI Agent (MCP) 配置</div>
+                  <div className="settings-row-desc">供 Claude / Cursor / Codex 等 AI 客户端直接操控本机</div>
+                </div>
+                <button type="button" className="btn-secondary btn-sm" onClick={() => copyText(mcpSnippet, 'MCP 配置')}>
+                  复制 JSON
+                </button>
+              </div>
+              <pre className="mcp-code-preview">{mcpSnippet}</pre>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

@@ -176,6 +176,10 @@ func ffmpegSupportsPipewire() bool {
 }
 
 func startVideoEncoder(w, h, fps, quality int) error {
+	return startVideoEncoderWithOpts(w, h, fps, quality, "h264", false)
+}
+
+func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 bool) error {
 	videoMu.Lock()
 	defer videoMu.Unlock()
 	if videoRunning.Load() {

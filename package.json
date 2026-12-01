@@ -1,6 +1,6 @@
 {
   "name": "remote-deck",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "RemoteDeck: LAN + WAN remote desktop, terminal & file workspace with adaptive PC/Tablet/Phone UI.",
@@ -14,6 +14,7 @@
     "build:native": "npm --workspace @remote-deck/host-agent run build:native",
     "build:tsnet": "npm --workspace @remote-deck/host-agent run build:tsnet",
     "package:win": "npm run build:native && npm run build && npm --workspace @remote-deck/desktop run package",
+    "release": "node scripts/release.mjs",
     "start:app": "npm --workspace @remote-deck/desktop run start",
     "start:relay": "node packages/relay-server/src/cli.mjs",
     "start:agent": "node packages/host-agent/src/cli.mjs",

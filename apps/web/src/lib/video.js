@@ -1,13 +1,13 @@
 /**
- * WebCodecs H.264 player: decodes Annex-B access units produced by the host's
- * ffmpeg pipeline straight onto the remote canvas. Any failure falls back to the
- * JPEG stream (the caller switches codec back to 'jpeg').
+ * WebCodecs H.264 / HEVC player: decodes Annex-B access units produced by the
+ * host's ffmpeg pipeline straight onto the remote canvas. Any failure falls
+ * back gracefully (4:4:4 -> 4:2:0 -> H.264 -> JPEG).
  */
 function avcCodecFromKeyframe(bytes) {
   for (let i = 0; i + 6 < bytes.length; i += 1) {
     if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1 && (bytes[i + 3] & 31) === 7) {
       const profile = bytes.subarray(i + 4, i + 7);
-      return `avc1.${Array.from(profile, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+      return `avc1.${Array.from(profile, (byte) => byte.toString(16).padStart(2, '0').toUpperCase()).join('')}`;
     }
   }
   return 'avc1.42E01E';
@@ -19,23 +19,49 @@ export class H264Player {
     this.canvas = null;
     this.ctx = null;
     this.onError = null;
+    this.onCanvasResize = null;
     this.decoded = 0;
     this.configKey = '';
     this.pendingMetas = [];
     this.waitingForKey = true;
+    this.hevcCodec = 'hev1.1.6.L120.90';
+    this.hevc444Codec = 'hev1.4.10.L120.90';
+  }
+
+  static async capabilities() {
+    if (typeof VideoDecoder === 'undefined') {
+      return { h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '', hevc444Codec: '' };
+    }
+    const probe = async (cfg) => {
+      try {
+        const res = await VideoDecoder.isConfigSupported(cfg);
+        return Boolean(res?.supported);
+      } catch {
+        return false;
+      }
+    };
+    const [h264, h264_444_hi, h264_444_lo, hev1, hvc1, hev1_444, hvc1_444] = await Promise.all([
+      probe({ codec: 'avc1.42E01E', avc: { format: 'annexb' } }),
+      probe({ codec: 'avc1.F40033', avc: { format: 'annexb' } }),
+      probe({ codec: 'avc1.F40028', avc: { format: 'annexb' } }),
+      probe({ codec: 'hev1.1.6.L120.90', hevc: { format: 'annexb' } }),
+      probe({ codec: 'hvc1.1.6.L120.90', hevc: { format: 'annexb' } }),
+      probe({ codec: 'hev1.4.10.L120.90', hevc: { format: 'annexb' } }),
+      probe({ codec: 'hvc1.4.10.L120.90', hevc: { format: 'annexb' } }),
+    ]);
+    return {
+      h264,
+      h264_444: h264_444_hi || h264_444_lo,
+      hevc: hev1 || hvc1,
+      hevc_444: hev1_444 || hvc1_444,
+      hevcCodec: hev1 ? 'hev1.1.6.L120.90' : hvc1 ? 'hvc1.1.6.L120.90' : '',
+      hevc444Codec: hev1_444 ? 'hev1.4.10.L120.90' : hvc1_444 ? 'hvc1.4.10.L120.90' : '',
+    };
   }
 
   static async supported() {
-    if (typeof VideoDecoder === 'undefined') return false;
-    try {
-      const res = await VideoDecoder.isConfigSupported({
-        codec: 'avc1.42E01E',
-        avc: { format: 'annexb' },
-      });
-      return Boolean(res?.supported);
-    } catch {
-      return false;
-    }
+    const caps = await H264Player.capabilities();
+    return Boolean(caps.h264);
   }
 
   attach(canvas) {
@@ -55,8 +81,8 @@ export class H264Player {
     this.waitingForKey = true;
   }
 
-  configure(width, height, codec) {
-    const key = `${width}x${height}:${codec}`;
+  configure(width, height, codec, streamCodec = 'h264') {
+    const key = `${streamCodec}:${width}x${height}:${codec}`;
     if (this.decoder && this.configKey === key) return true;
     this.reset();
     try {
@@ -67,9 +93,12 @@ export class H264Player {
           this.onError?.(err);
         },
       });
+      const formatOpt = streamCodec === 'hevc'
+        ? { hevc: { format: 'annexb' } }
+        : { avc: { format: 'annexb' } };
       decoder.configure({
         codec,
-        avc: { format: 'annexb' },
+        ...formatOpt,
         codedWidth: width,
         codedHeight: height,
         optimizeForLatency: true,
@@ -90,9 +119,10 @@ export class H264Player {
       const canvas = this.canvas;
       const ctx = this.ctx || canvas?.getContext('2d');
       if (canvas && ctx) {
+        let resized = false;
         if (meta?.roi && meta.fullWidth > 0 && meta.fullHeight > 0) {
-          if (canvas.width !== meta.fullWidth) canvas.width = meta.fullWidth;
-          if (canvas.height !== meta.fullHeight) canvas.height = meta.fullHeight;
+          if (canvas.width !== meta.fullWidth) { canvas.width = meta.fullWidth; resized = true; }
+          if (canvas.height !== meta.fullHeight) { canvas.height = meta.fullHeight; resized = true; }
           ctx.drawImage(
             frame,
             meta.roi.x * canvas.width,
@@ -101,9 +131,12 @@ export class H264Player {
             meta.roi.h * canvas.height,
           );
         } else {
-          if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
-          if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
+          if (canvas.width !== frame.displayWidth) { canvas.width = frame.displayWidth; resized = true; }
+          if (canvas.height !== frame.displayHeight) { canvas.height = frame.displayHeight; resized = true; }
           ctx.drawImage(frame, 0, 0, frame.displayWidth, frame.displayHeight);
+        }
+        if (resized) {
+          this.onCanvasResize?.(canvas.width, canvas.height);
         }
       }
       this.decoded += 1;
@@ -117,8 +150,12 @@ export class H264Player {
     const width = Number(meta?.width) || 0;
     const height = Number(meta?.height) || 0;
     const isKey = Boolean(meta?.key);
+    const streamCodec = meta?.codec === 'hevc' ? 'hevc' : 'h264';
     if (isKey && width > 0 && height > 0) {
-      if (!this.configure(width, height, avcCodecFromKeyframe(bytes))) return false;
+      const codecStr = streamCodec === 'hevc'
+        ? (meta?.chroma444 ? (this.hevc444Codec || 'hev1.4.10.L120.90') : (this.hevcCodec || 'hev1.1.6.L120.90'))
+        : avcCodecFromKeyframe(bytes);
+      if (!this.configure(width, height, codecStr, streamCodec)) return false;
     }
     if (!this.decoder) return false;
     if (this.waitingForKey) {

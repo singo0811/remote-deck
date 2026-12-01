@@ -194,8 +194,8 @@ function DeskHubTile({
             <span className="deskhub-id">{item.deviceId}</span>
             <small>
               {status === 'connecting'
-                ? '正在建立预览通道...'
-                : errMsg || (item.online ? '在线 · 点击「连接预览」或「进入控制」' : '离线或尚未记忆 PIN')}
+                ? '连接中...'
+                : errMsg || (item.online ? '在线' : '离线')}
             </small>
           </div>
         )}
@@ -229,26 +229,26 @@ function DeskHubTile({
 
       <footer className="deskhub-tile-foot">
         {status === 'connected' ? (
-          <button type="button" className="btn-ghost" onClick={disconnectPreview}>
-            断开预览
+          <button type="button" className="btn-ghost btn-xs" onClick={disconnectPreview}>
+            断开
           </button>
         ) : (
-          <button type="button" className="btn-secondary" onClick={connectPreview} disabled={status === 'connecting'}>
-            {status === 'connecting' ? '连接中...' : '连接预览'}
+          <button type="button" className="btn-secondary btn-xs" onClick={connectPreview} disabled={status === 'connecting'}>
+            {status === 'connecting' ? '连接中...' : '预览'}
           </button>
         )}
-        <button type="button" className="btn-ghost" onClick={() => setEditing((v) => !v)}>
-          分组/备注
+        <button type="button" className="btn-ghost btn-xs" onClick={() => setEditing((v) => !v)}>
+          备注
         </button>
         <button
           type="button"
-          className="btn-primary"
+          className="btn-primary btn-xs"
           onClick={() => {
             disconnectPreview();
             onEnterFullControl(item);
           }}
         >
-          进入控制
+          连接
         </button>
       </footer>
     </article>

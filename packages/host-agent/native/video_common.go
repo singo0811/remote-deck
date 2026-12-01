@@ -34,6 +34,8 @@ var (
 	videoH           int
 	videoFPS         int
 	videoKbps        int
+	videoCodec       = "h264"
+	videoChroma444   bool
 	videoStarts      atomic.Uint64
 	videoSeq         atomic.Uint64
 	videoEncoderName string
@@ -76,7 +78,19 @@ func videoEncoderAvailable() bool {
 	return err == nil
 }
 
+func normalizeVideoCodec(codec string) string {
+	if codec == "hevc" || codec == "h265" {
+		return "hevc"
+	}
+	return "h264"
+}
+
 func startFfmpegVideoCmd(args []string, withStdin bool, w, h, fps, kbps int) error {
+	return startFfmpegVideoCmdWithOpts(args, withStdin, w, h, fps, kbps, "h264", false)
+}
+
+func startFfmpegVideoCmdWithOpts(args []string, withStdin bool, w, h, fps, kbps int, codec string, chroma444 bool) error {
+	normCodec := normalizeVideoCodec(codec)
 	cmd := exec.Command("ffmpeg", args...)
 	stderr := &boundedBuffer{}
 	cmd.Stderr = stderr
@@ -108,16 +122,18 @@ func startFfmpegVideoCmd(args []string, withStdin bool, w, h, fps, kbps int) err
 	videoH = h
 	videoFPS = fps
 	videoKbps = kbps
+	videoCodec = normCodec
+	videoChroma444 = chroma444
 	videoRunning.Store(true)
 
 	done := make(chan struct{})
 	videoDone = done
 	go func() {
-		pumpVideoPackets(stdout, func(meta, payload []byte) {
+		pumpVideoPacketsCodec(stdout, func(meta, payload []byte) {
 			if videoRunning.Load() {
 				videoEmit(meta, payload)
 			}
-		}, w, h)
+		}, w, h, normCodec, chroma444)
 		err := cmd.Wait()
 		videoRunning.Store(false)
 		close(done)
@@ -145,8 +161,8 @@ func encoderTargetKbps(w, h, fps, quality int) int {
 	if quality > 95 {
 		quality = 95
 	}
-	// bits per pixel per frame: ~0.055 (thin) .. ~0.20 (generous)
-	bpp := 0.055 + float64(quality-30)/65.0*0.145
+	// bits per pixel per frame: ~0.055 (thin) .. ~0.24 (generous high-sharpness)
+	bpp := 0.055 + float64(quality-30)/65.0*0.185
 	kbps := float64(w) * float64(h) * float64(fps) * bpp / 1000.0
 	if kbps < 1500 {
 		kbps = 1500
@@ -169,10 +185,27 @@ func encoderCrf(quality int) int {
 	return 32 - int(float64(quality-30)/65.0*16.0)
 }
 
+// encoderSharpCrf maps UI quality (30..95) onto an aggressive sharpness CRF/CQ (30..12)
+// for crisp small UI text and sharp desktop edges.
+func encoderSharpCrf(quality int) int {
+	if quality < 30 {
+		quality = 30
+	}
+	if quality > 95 {
+		quality = 95
+	}
+	return 30 - int(float64(quality-30)/65.0*18.0)
+}
+
 func startVideoEncoderIfNeeded(w, h, fps, quality int) error {
+	return startVideoEncoderIfNeededWithOpts(w, h, fps, quality, "h264", false)
+}
+
+func startVideoEncoderIfNeededWithOpts(w, h, fps, quality int, codec string, chroma444 bool) error {
+	normCodec := normalizeVideoCodec(codec)
 	videoMu.Lock()
 	target := encoderTargetKbps(w, h, fps, quality)
-	need := !videoRunning.Load() || videoW != w || videoH != h || videoFPS != fps || videoKbps != target
+	need := !videoRunning.Load() || videoW != w || videoH != h || videoFPS != fps || videoKbps != target || videoCodec != normCodec || videoChroma444 != chroma444
 	prevW, prevH, prevKbps := videoW, videoH, videoKbps
 	videoMu.Unlock()
 	if !need {
@@ -180,7 +213,7 @@ func startVideoEncoderIfNeeded(w, h, fps, quality int) error {
 	}
 	// Emit why the encoder restarted: a restart costs a keyframe, so a per-frame
 	// restart looks like a keyframe storm on the wire.
-	err := startVideoEncoder(w, h, fps, quality)
+	err := startVideoEncoderWithOpts(w, h, fps, quality, normCodec, chroma444)
 	// Report after the fact: the encoder name is only known once start runs, and
 	// knowing whether we fell back to software x264 is the first question when the
 	// stream feels heavy.
@@ -188,18 +221,20 @@ func startVideoEncoderIfNeeded(w, h, fps, quality int) error {
 	name := videoEncoderName
 	videoMu.Unlock()
 	writeJSONFrame(evtJSON, map[string]any{
-		"op":      "video_start",
-		"w":       w,
-		"h":       h,
-		"fps":     fps,
-		"kbps":    target,
-		"crf":     encoderCrf(quality),
-		"encoder": name,
-		"prevW":   prevW,
-		"prevH":   prevH,
-		"prevK":   prevKbps,
-		"seq":     videoStarts.Add(1),
-		"error":   fmt.Sprint(err),
+		"op":        "video_start",
+		"w":         w,
+		"h":         h,
+		"fps":       fps,
+		"kbps":      target,
+		"crf":       encoderSharpCrf(quality),
+		"codec":     normCodec,
+		"chroma444": chroma444,
+		"encoder":   name,
+		"prevW":     prevW,
+		"prevH":     prevH,
+		"prevK":     prevKbps,
+		"seq":       videoStarts.Add(1),
+		"error":     fmt.Sprint(err),
 	})
 	return err
 }
@@ -259,23 +294,33 @@ var videoEmit = func(metaBytes, payload []byte) {
 // pumpVideoPackets groups the Annex-B byte stream into access units and emits
 // one binary frame per AU so the client can build EncodedVideoChunks.
 func pumpVideoPackets(r io.Reader, emit func(metaBytes, payload []byte), width, height int) {
+	pumpVideoPacketsCodec(r, emit, width, height, "h264", false)
+}
+
+func pumpVideoPacketsCodec(r io.Reader, emit func(metaBytes, payload []byte), width, height int, codec string, chroma444 bool) {
+	normCodec := normalizeVideoCodec(codec)
+	isHevc := normCodec == "hevc"
+
 	buf := make([]byte, 256*1024)
 	acc := make([]byte, 0, 512*1024)
 	var au bytes.Buffer
 	auHasVCL, auHasIDR := false, false
-	var sps, pps []byte
-	var auHasSPS, auHasPPS bool
+	var vps, sps, pps []byte
+	var auHasVPS, auHasSPS, auHasPPS bool
 	flush := func() {
 		if !auHasVCL {
 			return
 		}
 		metaMap := map[string]any{
-			"codec":  "h264",
+			"codec":  normCodec,
 			"key":    auHasIDR,
 			"seq":    videoSeq.Add(1),
 			"ts":     time.Now().UnixMilli(),
 			"width":  width,
 			"height": height,
+		}
+		if chroma444 {
+			metaMap["chroma444"] = true
 		}
 		videoRoiMu.Lock()
 		roiSnap := videoRoiCur
@@ -292,7 +337,21 @@ func pumpVideoPackets(r io.Reader, emit func(metaBytes, payload []byte), width, 
 		}
 		meta, _ := json.Marshal(metaMap)
 		payload := au.Bytes()
-		if auHasIDR && (!auHasSPS || !auHasPPS) && len(sps) > 0 && len(pps) > 0 {
+		if isHevc {
+			if auHasIDR && (!auHasVPS || !auHasSPS || !auHasPPS) && len(vps) > 0 && len(sps) > 0 && len(pps) > 0 {
+				var hdr []byte
+				if !auHasVPS {
+					hdr = append(hdr, vps...)
+				}
+				if !auHasSPS {
+					hdr = append(hdr, sps...)
+				}
+				if !auHasPPS {
+					hdr = append(hdr, pps...)
+				}
+				payload = append(hdr, payload...)
+			}
+		} else if auHasIDR && (!auHasSPS || !auHasPPS) && len(sps) > 0 && len(pps) > 0 {
 			withConfig := make([]byte, 0, len(sps)+len(pps)+len(payload))
 			withConfig = append(withConfig, sps...)
 			withConfig = append(withConfig, pps...)
@@ -300,13 +359,43 @@ func pumpVideoPackets(r io.Reader, emit func(metaBytes, payload []byte), width, 
 		}
 		emit(meta, payload)
 		au.Reset()
-		auHasVCL, auHasIDR, auHasSPS, auHasPPS = false, false, false, false
+		auHasVCL, auHasIDR, auHasVPS, auHasSPS, auHasPPS = false, false, false, false, false
 	}
 	consume := func(nal []byte) {
 		header := startCodeLen(nal)
 		if header >= len(nal) {
 			return
 		}
+		if isHevc {
+			nalType := (nal[header] >> 1) & 0x3f
+			isVCL := nalType <= 31
+			if isVCL {
+				firstSlice := header+2 >= len(nal) || (nal[header+2]&0x80) != 0
+				if firstSlice {
+					flush()
+				}
+				if nalType >= 16 && nalType <= 21 {
+					auHasIDR = true
+				}
+			} else if nalType == 32 || nalType == 33 || nalType == 34 || nalType == 35 || nalType == 39 {
+				flush()
+			}
+			switch nalType {
+			case 32:
+				vps = append(vps[:0], nal...)
+				auHasVPS = true
+			case 33:
+				sps = append(sps[:0], nal...)
+				auHasSPS = true
+			case 34:
+				pps = append(pps[:0], nal...)
+				auHasPPS = true
+			}
+			au.Write(nal)
+			auHasVCL = auHasVCL || isVCL
+			return
+		}
+
 		nalType := nal[header] & 0x1f
 		isVCL := nalType >= 1 && nalType <= 5
 		if isVCL {

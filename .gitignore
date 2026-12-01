@@ -24,6 +24,7 @@ apps/harmony/.hvigor/
 apps/harmony/.cxx/
 apps/harmony/oh_modules/
 apps/harmony/entry/oh_modules/
+apps/harmony/**/oh-package-lock.json5
 apps/harmony/build/
 apps/harmony/local.properties
 apps/harmony/**/*.hap

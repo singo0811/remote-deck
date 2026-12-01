@@ -241,23 +241,25 @@ napi_value JsCloseAllTunnels(napi_env env, napi_callback_info /*info*/) {
 }
 
 napi_value JsVideoInit(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3] = {nullptr, nullptr, nullptr};
+    size_t argc = 4;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string surfaceId = argc >= 1 ? ReadStringArg(env, args[0]) : "";
     int32_t width = 0;
     int32_t height = 0;
+    bool isHevc = false;
     if (argc >= 2 && args[1] != nullptr) napi_get_value_int32(env, args[1], &width);
     if (argc >= 3 && args[2] != nullptr) napi_get_value_int32(env, args[2], &height);
-    bool ok = remotedeck::GetGlobalH264Decoder().Init(surfaceId, width, height);
+    if (argc >= 4 && args[3] != nullptr) napi_get_value_bool(env, args[3], &isHevc);
+    bool ok = remotedeck::GetGlobalH264Decoder().Init(surfaceId, width, height, isHevc);
     napi_value out = nullptr;
     napi_get_boolean(env, ok, &out);
     return out;
 }
 
 napi_value JsVideoPush(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t argc = 6;
+    napi_value args[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t resCode = 0;
     if (argc >= 1 && args[0] != nullptr) {
@@ -281,12 +283,14 @@ napi_value JsVideoPush(napi_env env, napi_callback_info info) {
         bool isKey = false;
         int32_t width = 0;
         int32_t height = 0;
+        bool isHevc = false;
         if (argc >= 2 && args[1] != nullptr) napi_get_value_int64(env, args[1], &ptsUs);
         if (argc >= 3 && args[2] != nullptr) napi_get_value_bool(env, args[2], &isKey);
         if (argc >= 4 && args[3] != nullptr) napi_get_value_int32(env, args[3], &width);
         if (argc >= 5 && args[4] != nullptr) napi_get_value_int32(env, args[4], &height);
+        if (argc >= 6 && args[5] != nullptr) napi_get_value_bool(env, args[5], &isHevc);
         resCode = remotedeck::GetGlobalH264Decoder().PushFrame(
-            static_cast<const uint8_t*>(bufData), bufLen, ptsUs, isKey, width, height);
+            static_cast<const uint8_t*>(bufData), bufLen, ptsUs, isKey, width, height, isHevc);
     }
     napi_value out = nullptr;
     napi_create_int32(env, resCode, &out);

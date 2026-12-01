@@ -1,0 +1,565 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  DEFAULT_GITHUB_REPO,
+  compareSemver,
+  parseSha256Sums,
+  pickReleaseAssets,
+} from '@remote-deck/shared';
+
+export { DEFAULT_GITHUB_REPO, compareSemver, parseSha256Sums, pickReleaseAssets };
+
+async function computeFileSha256(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fh = await fs.open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+      if (bytesRead <= 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+  } finally {
+    await fh.close();
+  }
+  return hash.digest('hex').toLowerCase();
+}
+
+function psSingleQuote(value) {
+  return String(value || '').replace(/'/g, "''");
+}
+
+function buildApplyUpdatePs1({ version, stageDir, payloadDir, zipPath, parentPid, logPath }) {
+  return `$ErrorActionPreference = 'Stop'
+$version = '${psSingleQuote(version)}'
+$stageDir = '${psSingleQuote(stageDir)}'
+$payloadDir = '${psSingleQuote(payloadDir)}'
+$zipPath = '${psSingleQuote(zipPath)}'
+$parentPid = ${Number(parentPid) || 0}
+$logPath = '${psSingleQuote(logPath)}'
+
+function Write-UpdateLog($msg) {
+  try {
+    $ts = (Get-Date).ToString('s')
+    Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8
+  } catch {}
+}
+
+Write-UpdateLog "Starting update to v$version (parentPid=$parentPid)"
+
+if ($parentPid -gt 0) {
+  for ($i = 0; $i -lt 24; $i++) {
+    $proc = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { break }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
+$dest = Join-Path $env:LOCALAPPDATA ("Programs\\RemoteDeck-" + $version)
+$newExe = Join-Path $dest 'RemoteDeck.exe'
+$newIcon = Join-Path $dest 'resources\\app\\apps\\desktop\\assets\\remotedeck.ico'
+
+# Stop old instances outside $dest so locked binaries in previous folder or user paths don't interfere
+Get-Process -Name 'RemoteDeck' -ErrorAction SilentlyContinue | ForEach-Object {
+  try {
+    $p = $_.Path
+    if (-not $p -or -not $p.StartsWith($dest, [StringComparison]::OrdinalIgnoreCase)) {
+      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+  } catch {}
+}
+Get-Process -Name 'remote-native' -ErrorAction SilentlyContinue | ForEach-Object {
+  try {
+    $p = $_.Path
+    if (-not $p -or -not $p.StartsWith($dest, [StringComparison]::OrdinalIgnoreCase)) {
+      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+  } catch {}
+}
+Start-Sleep -Milliseconds 400
+
+if (Test-Path -LiteralPath $dest) {
+  $retired = $dest + '.old-' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  try {
+    Move-Item -LiteralPath $dest -Destination $retired -Force
+    Start-Process -FilePath 'cmd.exe' -ArgumentList "/c ping 127.0.0.1 -n 3 >nul & rd /s /q \`"$retired\`"" -WindowStyle Hidden | Out-Null
+  } catch {
+    Write-UpdateLog "Retire existing dest warning: $($_.Exception.Message)"
+  }
+}
+
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+Copy-Item -Path (Join-Path $payloadDir '*') -Destination $dest -Recurse -Force
+
+$stageUninstall = Join-Path $stageDir '卸载.cmd'
+if (Test-Path -LiteralPath $stageUninstall) {
+  Copy-Item -LiteralPath $stageUninstall -Destination (Join-Path $dest '卸载.cmd') -Force -ErrorAction SilentlyContinue
+}
+
+if (-not (Test-Path -LiteralPath $newExe)) {
+  Write-UpdateLog "ABORT: RemoteDeck.exe missing in $dest"
+  exit 1
+}
+
+try {
+  $progData = if ($env:ProgramData) { $env:ProgramData } else { 'C:\\ProgramData' }
+  $svcCfgPath = Join-Path $progData 'RemoteDeck\\svc-config.json'
+  if (Test-Path -LiteralPath $svcCfgPath) {
+    $raw = [IO.File]::ReadAllText($svcCfgPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+    $j = $raw | ConvertFrom-Json
+    $j.appPath = $newExe
+    [IO.File]::WriteAllText($svcCfgPath, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+  }
+  $newSvc = Join-Path $dest 'resources\\app\\node_modules\\@remote-deck\\host-agent\\bin\\remote-deck-svc.exe'
+  $stagedSvc = Join-Path $progData 'RemoteDeck\\remote-deck-svc.exe'
+  if ((Test-Path -LiteralPath $newSvc) -and (Test-Path -LiteralPath $stagedSvc)) {
+    Copy-Item -LiteralPath $newSvc -Destination $stagedSvc -Force -ErrorAction SilentlyContinue
+  }
+} catch {
+  Write-UpdateLog "svc-config update skipped: $($_.Exception.Message)"
+}
+
+try {
+  $ws = New-Object -ComObject WScript.Shell
+  $desktop = [Environment]::GetFolderPath('Desktop')
+  $startMenu = [Environment]::GetFolderPath('Programs')
+  foreach ($lnkPath in @((Join-Path $desktop 'RemoteDeck.lnk'), (Join-Path $startMenu 'RemoteDeck.lnk'))) {
+    $s = $ws.CreateShortcut($lnkPath)
+    $s.TargetPath = $newExe
+    $s.WorkingDirectory = $dest
+    if (Test-Path -LiteralPath $newIcon) { $s.IconLocation = "$newIcon,0" }
+    $s.Description = 'RemoteDeck 远程桌面'
+    $s.Save()
+  }
+} catch {
+  Write-UpdateLog "Shortcut update warning: $($_.Exception.Message)"
+}
+
+try {
+  $uninstKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RemoteDeck'
+  New-Item -Path $uninstKey -Force | Out-Null
+  Set-ItemProperty -Path $uninstKey -Name 'DisplayName' -Value 'RemoteDeck'
+  Set-ItemProperty -Path $uninstKey -Name 'DisplayVersion' -Value $version
+  Set-ItemProperty -Path $uninstKey -Name 'Publisher' -Value 'RemoteDeck'
+  if (Test-Path -LiteralPath $newIcon) { Set-ItemProperty -Path $uninstKey -Name 'DisplayIcon' -Value "$newIcon,0" }
+  Set-ItemProperty -Path $uninstKey -Name 'InstallLocation' -Value $dest
+  Set-ItemProperty -Path $uninstKey -Name 'UninstallString' -Value ("\`"" + (Join-Path $dest '卸载.cmd') + "\`"")
+  Set-ItemProperty -Path $uninstKey -Name 'NoModify' -Value 1 -Type DWord
+  Set-ItemProperty -Path $uninstKey -Name 'NoRepair' -Value 1 -Type DWord
+} catch {
+  Write-UpdateLog "Registry update warning: $($_.Exception.Message)"
+}
+
+Write-UpdateLog "Launching updated binary: $newExe"
+Start-Process -FilePath $newExe -WorkingDirectory $dest | Out-Null
+
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+Write-UpdateLog "Update to v$version completed successfully"
+`;
+}
+
+export function createDesktopUpdater(options = {}) {
+  const repo = String(options.repo || DEFAULT_GITHUB_REPO);
+  const currentVersion = String(options.currentVersion || '0.0.0').replace(/^v/i, '');
+  const isPackaged = Boolean(options.isPackaged);
+  const tempDir = options.tempDir || os.tmpdir();
+  const updateDir = path.join(tempDir, 'RemoteDeck-Updates');
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const apiBaseUrl = String(options.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
+  const getRelayBaseUrl = options.getRelayBaseUrl;
+  const onStateChange = options.onStateChange;
+  const onBeforeQuitForUpdate = options.onBeforeQuitForUpdate;
+
+  const state = {
+    status: 'idle',
+    repo,
+    currentVersion,
+    latestVersion: '',
+    releaseNotes: '',
+    releaseUrl: `https://github.com/${repo}/releases`,
+    publishedAt: '',
+    assetName: '',
+    assetSize: 0,
+    downloadUrl: '',
+    sha256: '',
+    downloadedBytes: 0,
+    totalBytes: 0,
+    progress: 0,
+    downloadedZipPath: '',
+    error: '',
+    checkedAt: 0,
+    autoUpdate: options.autoUpdate !== false,
+  };
+
+  let checkingPromise = null;
+  let downloadingPromise = null;
+
+  function getState() {
+    return { ...state };
+  }
+
+  function setState(patch) {
+    Object.assign(state, patch);
+    try {
+      onStateChange?.(getState());
+    } catch {}
+  }
+
+  function setAutoUpdate(enabled) {
+    setState({ autoUpdate: Boolean(enabled) });
+    return getState();
+  }
+
+  async function fetchReleaseMetadata() {
+    const headers = {
+      'user-agent': `RemoteDeck/${currentVersion}`,
+      accept: 'application/vnd.github+json',
+    };
+    let primaryErr = null;
+    try {
+      const res = await fetchImpl(`${apiBaseUrl}/repos/${repo}/releases/latest`, {
+        headers,
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        throw new Error(`GitHub HTTP ${res.status}`);
+      }
+      const raw = await res.json();
+      const picked = pickReleaseAssets(raw, repo);
+      if (picked && picked.version) return picked;
+      throw new Error('GitHub Release 响应缺少版本号');
+    } catch (err) {
+      primaryErr = err;
+    }
+
+    const relayBase = String(getRelayBaseUrl?.() || '').trim().replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(relayBase)) {
+      const res = await fetchImpl(`${relayBase}/api/updates/latest`, {
+        headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (res.ok) {
+        const raw = await res.json();
+        const picked = pickReleaseAssets(raw, repo);
+        if (picked && picked.version) return picked;
+      }
+    }
+
+    throw primaryErr || new Error('无法连接更新服务器');
+  }
+
+  async function check({ silent = false, autoDownload = false } = {}) {
+    if (checkingPromise) return await checkingPromise;
+    if (state.status === 'downloading' || state.status === 'installing') {
+      return getState();
+    }
+
+    checkingPromise = (async () => {
+      setState({ status: 'checking', error: '' });
+      try {
+        const picked = await fetchReleaseMetadata();
+        if (picked.checksumsUrl && picked.windows && !picked.windows.sha256) {
+          try {
+            const sumRes = await fetchImpl(picked.checksumsUrl, {
+              headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+              signal: AbortSignal.timeout(10000),
+            });
+            if (sumRes.ok) {
+              const sums = parseSha256Sums(await sumRes.text());
+              if (sums[picked.windows.name]) {
+                picked.windows.sha256 = sums[picked.windows.name];
+              }
+            }
+          } catch {}
+        }
+
+        const newer = compareSemver(picked.version, currentVersion) > 0;
+        const winAsset = picked.windows;
+        if (!newer || !winAsset?.url) {
+          setState({
+            status: 'up-to-date',
+            latestVersion: picked.version || currentVersion,
+            releaseNotes: picked.notes || '',
+            releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
+            publishedAt: picked.publishedAt || '',
+            assetName: winAsset?.name || '',
+            assetSize: Number(winAsset?.size || 0),
+            downloadUrl: winAsset?.url || '',
+            sha256: winAsset?.sha256 || '',
+            downloadedBytes: 0,
+            totalBytes: 0,
+            progress: 0,
+            downloadedZipPath: '',
+            error: '',
+            checkedAt: Date.now(),
+          });
+          return getState();
+        }
+
+        const zipPath = path.join(updateDir, winAsset.name);
+        let alreadyReady = false;
+        let existingSize = 0;
+        if (existsSync(zipPath)) {
+          try {
+            const st = await fs.stat(zipPath);
+            existingSize = st.size;
+            if (winAsset.sha256) {
+              const actual = await computeFileSha256(zipPath);
+              alreadyReady = actual === winAsset.sha256.toLowerCase();
+            } else if (winAsset.size > 0) {
+              alreadyReady = st.size === winAsset.size;
+            }
+          } catch {
+            alreadyReady = false;
+          }
+        }
+
+        if (alreadyReady) {
+          setState({
+            status: 'ready',
+            latestVersion: picked.version,
+            releaseNotes: picked.notes || '',
+            releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
+            publishedAt: picked.publishedAt || '',
+            assetName: winAsset.name,
+            assetSize: Number(winAsset.size || existingSize),
+            downloadUrl: winAsset.url,
+            sha256: winAsset.sha256 || '',
+            downloadedBytes: existingSize,
+            totalBytes: existingSize,
+            progress: 100,
+            downloadedZipPath: zipPath,
+            error: '',
+            checkedAt: Date.now(),
+          });
+          return getState();
+        }
+
+        setState({
+          status: 'available',
+          latestVersion: picked.version,
+          releaseNotes: picked.notes || '',
+          releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
+          publishedAt: picked.publishedAt || '',
+          assetName: winAsset.name,
+          assetSize: Number(winAsset.size || 0),
+          downloadUrl: winAsset.url,
+          sha256: winAsset.sha256 || '',
+          downloadedBytes: 0,
+          totalBytes: Number(winAsset.size || 0),
+          progress: 0,
+          downloadedZipPath: '',
+          error: '',
+          checkedAt: Date.now(),
+        });
+
+        if (autoDownload) {
+          void download();
+        }
+        return getState();
+      } catch (err) {
+        const msg = err?.message || '检查更新失败';
+        setState({
+          status: silent ? (state.downloadedZipPath ? 'ready' : 'idle') : 'error',
+          error: silent ? '' : msg,
+          checkedAt: Date.now(),
+        });
+        return getState();
+      } finally {
+        checkingPromise = null;
+      }
+    })();
+
+    return await checkingPromise;
+  }
+
+  async function download() {
+    if (downloadingPromise) return await downloadingPromise;
+    if (!state.downloadUrl || !state.assetName) {
+      setState({ status: 'error', error: '暂无可下载的新版本' });
+      return getState();
+    }
+    if (state.status === 'ready' && state.downloadedZipPath && existsSync(state.downloadedZipPath)) {
+      return getState();
+    }
+
+    downloadingPromise = (async () => {
+      await fs.mkdir(updateDir, { recursive: true });
+      const zipPath = path.join(updateDir, state.assetName);
+      const partPath = `${zipPath}.part`;
+      await fs.rm(partPath, { force: true }).catch(() => {});
+
+      const expectedSize = Number(state.assetSize || 0);
+      setState({
+        status: 'downloading',
+        downloadedBytes: 0,
+        totalBytes: expectedSize,
+        progress: 0,
+        downloadedZipPath: '',
+        error: '',
+      });
+
+      try {
+        const res = await fetchImpl(state.downloadUrl, {
+          headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(300000),
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`下载失败 (HTTP ${res.status})`);
+        }
+
+        const headerLen = Number(res.headers?.get?.('content-length') || 0);
+        const totalBytes = headerLen > 0 ? headerLen : expectedSize;
+        const hash = crypto.createHash('sha256');
+        let downloadedBytes = 0;
+        let lastEmitAt = Date.now();
+
+        const fh = await fs.open(partPath, 'w');
+        try {
+          for await (const rawChunk of res.body) {
+            const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+            await fh.write(buf);
+            hash.update(buf);
+            downloadedBytes += buf.length;
+            const now = Date.now();
+            if (now - lastEmitAt >= 150) {
+              lastEmitAt = now;
+              const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+              setState({
+                status: 'downloading',
+                downloadedBytes,
+                totalBytes,
+                progress: pct,
+              });
+            }
+          }
+        } finally {
+          await fh.close();
+        }
+
+        const actualHash = hash.digest('hex').toLowerCase();
+        if (state.sha256 && actualHash !== state.sha256.toLowerCase()) {
+          await fs.rm(partPath, { force: true }).catch(() => {});
+          throw new Error('安装包 SHA-256 校验失败，请重试');
+        }
+
+        await fs.rm(zipPath, { force: true }).catch(() => {});
+        await fs.rename(partPath, zipPath);
+        setState({
+          status: 'ready',
+          downloadedBytes,
+          totalBytes: totalBytes || downloadedBytes,
+          progress: 100,
+          downloadedZipPath: zipPath,
+          sha256: state.sha256 || actualHash,
+          error: '',
+        });
+        return getState();
+      } catch (err) {
+        await fs.rm(partPath, { force: true }).catch(() => {});
+        setState({
+          status: 'error',
+          error: err?.message || '下载更新失败',
+          downloadedBytes: 0,
+          progress: 0,
+          downloadedZipPath: '',
+        });
+        return getState();
+      } finally {
+        downloadingPromise = null;
+      }
+    })();
+
+    return await downloadingPromise;
+  }
+
+  async function installAndRestart() {
+    if (process.platform !== 'win32') {
+      return { ok: false, error: '当前平台暂不支持自动安装' };
+    }
+    if (state.status !== 'ready' || !state.downloadedZipPath || !existsSync(state.downloadedZipPath)) {
+      return { ok: false, error: '更新包尚未准备就绪' };
+    }
+    if (!isPackaged) {
+      return {
+        ok: false,
+        devMode: true,
+        zipPath: state.downloadedZipPath,
+        error: '当前为源码开发模式，已下载安装包，请通过打包版运行自动升级',
+      };
+    }
+
+    const safeVer = state.latestVersion.replace(/[^0-9A-Za-z._-]/g, '') || 'latest';
+    const stageDir = path.join(updateDir, `stage-${safeVer}`);
+    const logPath = path.join(updateDir, 'last-update.log');
+    setState({ status: 'installing', error: '' });
+
+    try {
+      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      await fs.mkdir(stageDir, { recursive: true });
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          `Expand-Archive -LiteralPath '${psSingleQuote(state.downloadedZipPath)}' -DestinationPath '${psSingleQuote(stageDir)}' -Force`,
+        ],
+        { windowsHide: true, timeout: 120000 },
+      );
+
+      const nestedPayload = path.join(stageDir, 'payload');
+      const payloadDir = existsSync(path.join(nestedPayload, 'RemoteDeck.exe'))
+        ? nestedPayload
+        : existsSync(path.join(stageDir, 'RemoteDeck.exe'))
+          ? stageDir
+          : '';
+      if (!payloadDir) {
+        throw new Error('解压后的更新包缺少 RemoteDeck.exe');
+      }
+
+      const psPath = path.join(updateDir, `apply-update-${safeVer}.ps1`);
+      const psScript = buildApplyUpdatePs1({
+        version: safeVer,
+        stageDir,
+        payloadDir,
+        zipPath: state.downloadedZipPath,
+        parentPid: process.pid,
+        logPath,
+      });
+      await fs.writeFile(psPath, `\ufeff${psScript}`, 'utf8');
+
+      spawn(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', psPath],
+        { detached: true, stdio: 'ignore', windowsHide: true },
+      ).unref();
+
+      await onBeforeQuitForUpdate?.();
+      return { ok: true };
+    } catch (err) {
+      const msg = err?.message || '启动升级安装失败';
+      setState({ status: 'error', error: msg });
+      return { ok: false, error: msg };
+    }
+  }
+
+  return {
+    getState,
+    setAutoUpdate,
+    check,
+    download,
+    installAndRestart,
+  };
+}

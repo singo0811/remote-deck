@@ -1,6 +1,7 @@
 import tsnetBridge from 'libremotedeck_ts.so';
 import { display } from '@kit.ArkUI';
-import { common, wantAgent } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { Want, common, wantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
@@ -8,6 +9,8 @@ import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   AuthOkInfo,
+  ChatMessageItem,
+  DEFAULT_SERVER,
   DisplayInfo,
   FileItem,
   FileRoot,
@@ -26,6 +29,7 @@ import {
 } from '../protocol/Protocol';
 import { RemoteClient, getPresetByKey } from '../protocol/RemoteClient';
 import { TsnetClient, TsnetStatus, emptyTsnetStatus } from '../protocol/TsnetClient';
+import { HarmonyUpdateInfo, checkHarmonyUpdate } from '../protocol/Updater';
 import { CursorShapeInfo, PhoneShareStatus, ScreenFrameMeta, emptyPhoneShareStatus, parsePhoneShareStatus } from '../protocol/Protocol';
 import { HarmonyAudioPlayer } from '../protocol/AudioPlayer';
 import { RecentStore } from '../storage/RecentStore';
@@ -34,6 +38,7 @@ import { ConnectPane } from '../components/ConnectPane';
 import { ScreenPane } from '../components/ScreenPane';
 import { TerminalPane, stripAnsiChunk } from '../components/TerminalPane';
 import { FilePane } from '../components/FilePane';
+import { ThemeColors, getTheme } from '../theme/Theme';
 
 @Entry
 @Component
@@ -50,6 +55,22 @@ struct Index {
   @State hudCollapsed: boolean = false;
   @State connState: string = 'idle'; // 'idle' | 'connecting' | 'connected'
   @State activeTab: string = 'screen'; // 'screen' | 'terminal' | 'files' | 'split'
+  @State isDarkTheme: boolean = false;
+  @State screenScaleMode: string = 'fit'; // 'fit' | 'original'
+  @State desiredInitialTab: string = 'screen';
+  @State chatOpen: boolean = false;
+  @State chatMessages: ChatMessageItem[] = [];
+  @State chatDraft: string = '';
+  @State unreadChatCount: number = 0;
+
+  private theme(): ThemeColors {
+    return getTheme(this.isDarkTheme);
+  }
+
+  private toggleTheme(): void {
+    this.isDarkTheme = !this.isDarkTheme;
+    void RecentStore.getInstance().saveThemeDark(this.isDarkTheme);
+  }
 
   @State mode: string = 'relay';
   @State serverUrl: string = '';
@@ -57,7 +78,6 @@ struct Index {
   @State pin: string = '';
 
   @State errorMsg: string = '';
-  @State logs: string[] = [];
   @State toast: string = '';
   @State scanningLan: boolean = false;
   @State onlineDevices: RemoteDeviceInfo[] = [];
@@ -67,6 +87,7 @@ struct Index {
   @State displays: DisplayInfo[] = [];
   @State activeDisplayId: number = 0;
   @State qualityKey: string = 'auto';
+  @State codecMode: string = 'h264';
   @State audioEnabled: boolean = false;
   @State clipSync: boolean = false;
   @State privacyEnabled: boolean = false;
@@ -145,20 +166,62 @@ struct Index {
   }
 
   private appendLog(line: string): void {
-    const next = [...this.logs, line];
-    if (next.length > 16) {
-      this.logs = next.slice(next.length - 16);
-    } else {
-      this.logs = next;
+    hilog.info(0x0000, 'RemoteDeck', '%{public}s', line);
+  }
+
+  @State availableUpdate: HarmonyUpdateInfo | null = null;
+  @State updateDismissed: boolean = false;
+  private updateCheckTimer: number = -1;
+
+  private openExternalUpdateUrl(url: string): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: url,
+      };
+      ctx.startAbility(want).catch(() => {
+        this.copyExternalUpdateUrl(url);
+      });
+    } catch {
+      this.copyExternalUpdateUrl(url);
+    }
+  }
+
+  private copyExternalUpdateUrl(url: string): void {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, url);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.showToast('已复制更新下载链接');
+      }).catch(() => {});
+    } catch {}
+  }
+
+  private async checkAppUpdateSilently(): Promise<void> {
+    try {
+      const res = await checkHarmonyUpdate();
+      if (res.ok && res.hasUpdate) {
+        this.availableUpdate = res;
+      }
+    } catch {
+      // Best effort background check
     }
   }
 
   aboutToAppear(): void {
     void this.loadInitialState();
     this.ensureClient();
+    this.updateCheckTimer = setTimeout(() => {
+      void this.checkAppUpdateSilently();
+    }, 4000);
   }
 
   aboutToDisappear(): void {
+    if (this.updateCheckTimer >= 0) {
+      clearTimeout(this.updateCheckTimer);
+      this.updateCheckTimer = -1;
+    }
     this.stopTsnetPolling();
     this.stopSharePolling();
     tsnetBridge.shareStop();
@@ -417,6 +480,7 @@ struct Index {
 
   private async loadInitialState(): Promise<void> {
     const store = RecentStore.getInstance();
+    this.isDarkTheme = await store.loadThemeDark();
     this.recentDevices = await store.loadRecent();
     const lastServer = await store.loadLastServer();
     const lastMode = await store.loadLastMode();
@@ -487,6 +551,7 @@ struct Index {
           this.errorMsg = detail || '连接已断开';
           this.pixelMap = null;
           this.videoActive = false;
+          this.codecMode = 'h264';
           this.frameMeta = null;
           this.cursorShape = null;
           this.audioEnabled = false;
@@ -516,10 +581,18 @@ struct Index {
           this.termOutput = '';
           this.fsEditingPath = '';
           this.hudCollapsed = false;
+          this.chatOpen = false;
+          this.chatMessages = [];
+          this.unreadChatCount = 0;
 
           if (this.effectiveTier() === 'phone' && auth.permissions.view) {
             this.orientationMode = 'landscape';
             WindowController.setOrientationMode('landscape');
+          }
+          if (this.desiredInitialTab !== 'screen') {
+            const target = this.desiredInitialTab;
+            this.desiredInitialTab = 'screen';
+            this.openTab(target);
           }
         }
 
@@ -527,6 +600,7 @@ struct Index {
         if (auth.permissions.view) {
           this.client?.startScreen(this.activeDisplayId, preset);
         }
+        this.codecMode = this.client?.getCodec() || 'h264';
         if (this.audioEnabled && auth.permissions.audio !== false) {
           this.client?.startAudio();
         }
@@ -554,6 +628,11 @@ struct Index {
       },
       onVideoModeChange: (active: boolean, aspect: number) => {
         this.videoActive = active;
+        if (!active) {
+          this.codecMode = this.client?.getCodec() || 'jpeg';
+        } else {
+          this.codecMode = this.client?.getCodec() || this.codecMode;
+        }
         if (aspect > 0) {
           this.frameAspect = aspect;
         }
@@ -637,6 +716,15 @@ struct Index {
       onFsError: (errMsg: string) => {
         this.fsLoading = false;
         this.showToast(`文件操作失败: ${errMsg}`);
+      },
+      onChatMessage: (msg: ChatMessageItem) => {
+        const nextList = this.chatMessages.slice(-199);
+        nextList.push(msg);
+        this.chatMessages = nextList;
+        if (!this.chatOpen && !msg.mine) {
+          this.unreadChatCount = this.unreadChatCount + 1;
+          this.showToast(`新消息: ${msg.text}`);
+        }
       },
     });
     this.client = c;
@@ -767,14 +855,6 @@ struct Index {
       const nextList: RemoteDeviceInfo[] = [];
       mergedMap.forEach((v) => nextList.push(v));
       this.onlineDevices = nextList;
-
-      if (lanFound.length > 0 && !this.serverUrl.trim() && lanFound[0].lanEndpoints.length > 0) {
-        this.mode = 'direct';
-        this.serverUrl = lanFound[0].lanEndpoints[0].httpUrl || lanFound[0].lanEndpoints[0].wsUrl;
-      } else if (nextList.length > 0 && !this.serverUrl.trim() && nextList[0].tunnelUrl) {
-        this.mode = 'direct';
-        this.serverUrl = nextList[0].tunnelUrl;
-      }
     } finally {
       this.scanningLan = false;
     }
@@ -803,7 +883,11 @@ struct Index {
   }
 
   private async handleConnect(): Promise<void> {
-    const rawId = this.deviceId.trim();
+    const rawInput = this.deviceId.trim();
+    const digitsMatch = rawInput.match(/^(\d{4})-?(\d{4})$/);
+    const rawId = !this.looksLikeAddress(rawInput) && digitsMatch
+      ? `RD-${digitsMatch[1]}-${digitsMatch[2]}`
+      : rawInput;
     let effPin = this.pin.trim();
     let effMode = this.mode;
     let effServer = this.serverUrl.trim();
@@ -834,6 +918,8 @@ struct Index {
     }
 
     if (!this.looksLikeAddress(rawId) && effDeviceId.length > 0) {
+      this.deviceId = effDeviceId;
+      let matchedDirect = false;
       // Match against discovered online devices first (LAN or Tunnel)
       for (let i = 0; i < this.onlineDevices.length; i++) {
         const dev = this.onlineDevices[i];
@@ -845,15 +931,17 @@ struct Index {
             effMode = 'direct';
             effServer = dev.lanEndpoints[0].httpUrl || dev.lanEndpoints[0].wsUrl;
             extraEndpoints = dev.lanEndpoints;
+            matchedDirect = true;
           } else if (dev.tunnelUrl && dev.tunnelUrl.length > 0) {
             effMode = 'direct';
             effServer = dev.tunnelUrl;
+            matchedDirect = true;
           }
           break;
         }
       }
       // If still no server/endpoint, try matching recent devices or quick LAN scan
-      if (extraEndpoints.length === 0 && !fallbackTunnelUrl) {
+      if (!matchedDirect) {
         const found = await this.ensureClient().discoverLanHosts(900);
         for (let i = 0; i < found.length; i++) {
           if (found[i].deviceId === effDeviceId) {
@@ -864,35 +952,53 @@ struct Index {
               effMode = 'direct';
               effServer = found[i].lanEndpoints[0].httpUrl || found[i].lanEndpoints[0].wsUrl;
               extraEndpoints = found[i].lanEndpoints;
+              matchedDirect = true;
               break;
             }
           }
         }
       }
-      for (let i = 0; i < this.recentDevices.length; i++) {
-        const r = this.recentDevices[i];
-        if (r.deviceId === effDeviceId) {
-          if (!fallbackTunnelUrl && r.tunnelUrl && r.tunnelUrl.trim().length > 0) {
-            fallbackTunnelUrl = r.tunnelUrl.trim();
+      if (!matchedDirect) {
+        for (let i = 0; i < this.recentDevices.length; i++) {
+          const r = this.recentDevices[i];
+          if (r.deviceId === effDeviceId) {
+            if (!fallbackTunnelUrl && r.tunnelUrl && r.tunnelUrl.trim().length > 0) {
+              fallbackTunnelUrl = r.tunnelUrl.trim();
+            }
+            if (extraEndpoints.length === 0 && r.lanEndpoints && r.lanEndpoints.length > 0) {
+              extraEndpoints = r.lanEndpoints;
+            }
+            if (r.serverUrl.trim().length > 0) {
+              effMode = r.mode || 'relay';
+              effServer = r.serverUrl.trim();
+              matchedDirect = true;
+            }
+            break;
           }
-          if (extraEndpoints.length === 0 && r.lanEndpoints && r.lanEndpoints.length > 0) {
-            extraEndpoints = r.lanEndpoints;
-          }
-          if (!effServer && r.serverUrl.trim().length > 0) {
-            effMode = r.mode || 'direct';
-            effServer = r.serverUrl.trim();
-          }
-          break;
         }
       }
-      if (!effServer && fallbackTunnelUrl.length > 0) {
+      if (!matchedDirect && !effServer) {
+        try {
+          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+          const acctStore: preferences.Preferences = await preferences.getPreferences(ctx, 'remotedeck_account');
+          const acctServer = ((await acctStore.get('server_url', '')) as string).trim().replace(/\/+$/, '');
+          effServer = acctServer.length > 0 ? acctServer : DEFAULT_SERVER;
+          this.serverUrl = effServer;
+        } catch {
+          effServer = DEFAULT_SERVER;
+          this.serverUrl = effServer;
+        }
+      }
+      if (!matchedDirect && effServer.length > 0) {
+        effMode = 'relay';
+      } else if (!matchedDirect && fallbackTunnelUrl.length > 0) {
         effMode = 'direct';
         effServer = fallbackTunnelUrl;
       }
     }
 
     if (!effServer) {
-      this.errorMsg = '未找到该设备，请扫码或检查网络';
+      this.errorMsg = '未找到该设备，请确认对方在线或登录账号/扫码连接';
       return;
     }
     if (effMode === 'relay' && !effDeviceId) {
@@ -902,7 +1008,6 @@ struct Index {
 
     this.connState = 'connecting';
     this.errorMsg = '';
-    this.logs = [];
     this.qualityKey = 'auto';
 
     try {
@@ -955,6 +1060,7 @@ struct Index {
   private handleDisconnect(): void {
     this.pixelMap = null;
     this.videoActive = false;
+    this.codecMode = 'h264';
     this.frameMeta = null;
     this.reconnectBanner = '';
     this.audioEnabled = false;
@@ -1073,6 +1179,19 @@ struct Index {
     this.showToast(`画质已切换: ${next.label}`);
   }
 
+  private cycleCodec(): void {
+    const order: string[] = this.sessionInfo?.hevcSupported === true
+      ? ['h264', 'hevc', 'jpeg']
+      : ['h264', 'jpeg'];
+    const idx: number = order.indexOf(this.codecMode);
+    const next: string = order[(idx + 1) % order.length];
+    this.codecMode = next;
+    tsnetBridge.videoReset();
+    this.client?.setCodec(next);
+    const label: string = next === 'hevc' ? 'HEVC (更锐利)' : next === 'jpeg' ? 'JPEG 无损补强' : 'H.264 硬件';
+    this.showToast(`编码已切换: ${label}`);
+  }
+
   private cycleDisplay(): void {
     if (this.displays.length <= 1) return;
     let idx = 0;
@@ -1101,28 +1220,32 @@ struct Index {
       Text('RemoteDeck')
         .fontSize(20)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#EEF2F9')
+        .fontColor(this.theme().text)
         .fontFamily('HarmonyOS Sans')
         .layoutWeight(1)
 
       if (this.tsnetStatus.tailscaleIp.length > 0) {
         Text('组网')
-          .fontSize(10)
-          .fontColor('#10B981')
+          .fontSize(11)
+          .fontColor(this.theme().ok)
           .padding({ left: 2, right: 2 })
       }
 
-      Text('我的')
-        .fontSize(12)
-        .fontColor('#8A9BB8')
-        .padding({ left: 8, right: 4 })
+      Button(this.isDarkTheme ? '浅色' : '深色')
+        .height(28)
+        .fontSize(11)
+        .backgroundColor(this.theme().bgSubtle)
+        .fontColor(this.theme().text)
+        .borderRadius(6)
+        .border({ width: 1, color: this.theme().border })
         .onClick(() => {
-          this.cycleLayoutOverride();
+          this.toggleTheme();
         })
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 14, bottom: 10 })
-    .backgroundColor('#080C14')
+    .backgroundColor(this.theme().bgSurface)
+    .border({ width: { bottom: 1 }, color: this.theme().border })
   }
 
   @Builder
@@ -1130,8 +1253,8 @@ struct Index {
     Button('桌面')
       .height(compact ? 26 : 30)
       .fontSize(compact ? 11 : 12)
-      .backgroundColor(this.activeTab === 'screen' ? '#1E3A5F' : '#1A2232')
-      .fontColor(this.activeTab === 'screen' ? '#38BDF8' : '#E2E8F0')
+      .backgroundColor(this.activeTab === 'screen' ? '#253147' : '#222429')
+      .fontColor(this.activeTab === 'screen' ? '#ECEEF2' : '#8B909A')
       .borderRadius(6)
       .onClick(() => { this.openTab('screen'); })
 
@@ -1139,8 +1262,8 @@ struct Index {
       Button('终端')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor(this.activeTab === 'terminal' ? '#1E3A5F' : '#1A2232')
-        .fontColor(this.activeTab === 'terminal' ? '#38BDF8' : '#E2E8F0')
+        .backgroundColor(this.activeTab === 'terminal' ? '#253147' : '#222429')
+        .fontColor(this.activeTab === 'terminal' ? '#ECEEF2' : '#8B909A')
         .borderRadius(6)
         .onClick(() => { this.openTab('terminal'); })
     }
@@ -1149,8 +1272,8 @@ struct Index {
       Button('文件')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor(this.activeTab === 'files' ? '#1E3A5F' : '#1A2232')
-        .fontColor(this.activeTab === 'files' ? '#38BDF8' : '#E2E8F0')
+        .backgroundColor(this.activeTab === 'files' ? '#253147' : '#222429')
+        .fontColor(this.activeTab === 'files' ? '#ECEEF2' : '#8B909A')
         .borderRadius(6)
         .onClick(() => { this.openTab('files'); })
     }
@@ -1159,26 +1282,55 @@ struct Index {
       Button('分屏')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor(this.activeTab === 'split' ? '#1E3A5F' : '#1A2232')
-        .fontColor(this.activeTab === 'split' ? '#38BDF8' : '#E2E8F0')
+        .backgroundColor(this.activeTab === 'split' ? '#253147' : '#222429')
+        .fontColor(this.activeTab === 'split' ? '#ECEEF2' : '#8B909A')
         .borderRadius(6)
         .onClick(() => { this.openTab('split'); })
     }
 
+    Button(this.screenScaleMode === 'fit' ? '适应' : '1:1')
+      .height(compact ? 26 : 30)
+      .fontSize(compact ? 11 : 12)
+      .backgroundColor(this.screenScaleMode === 'original' ? '#253147' : '#222429')
+      .fontColor(this.screenScaleMode === 'original' ? '#3B82F6' : '#ECEEF2')
+      .borderRadius(6)
+      .onClick(() => {
+        this.screenScaleMode = this.screenScaleMode === 'fit' ? 'original' : 'fit';
+      })
+
+    Button(this.unreadChatCount > 0 ? `聊天(${this.unreadChatCount})` : '聊天')
+      .height(compact ? 26 : 30)
+      .fontSize(compact ? 11 : 12)
+      .backgroundColor(this.chatOpen ? '#253147' : '#222429')
+      .fontColor(this.unreadChatCount > 0 || this.chatOpen ? '#3B82F6' : '#ECEEF2')
+      .borderRadius(6)
+      .onClick(() => {
+        this.chatOpen = !this.chatOpen;
+        if (this.chatOpen) this.unreadChatCount = 0;
+      })
+
     Button(`画质:${getPresetByKey(this.qualityKey).label}`)
       .height(compact ? 26 : 30)
       .fontSize(compact ? 11 : 12)
-      .backgroundColor('#1A2232')
-      .fontColor('#E2E8F0')
+      .backgroundColor('#222429')
+      .fontColor('#ECEEF2')
       .borderRadius(6)
       .onClick(() => { this.cycleQuality(); })
+
+    Button(this.codecMode === 'hevc' ? 'HEVC' : this.codecMode === 'jpeg' ? 'JPEG' : 'H.264')
+      .height(compact ? 26 : 30)
+      .fontSize(compact ? 11 : 12)
+      .backgroundColor(this.codecMode === 'hevc' ? '#253147' : '#222429')
+      .fontColor(this.codecMode === 'hevc' ? '#3B82F6' : '#ECEEF2')
+      .borderRadius(6)
+      .onClick(() => { this.cycleCodec(); })
 
     if (this.displays.length > 1) {
       Button(`屏幕${this.activeDisplayId + 1}`)
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor('#1A2232')
-        .fontColor('#E2E8F0')
+        .backgroundColor('#222429')
+        .fontColor('#ECEEF2')
         .borderRadius(6)
         .onClick(() => { this.cycleDisplay(); })
     }
@@ -1186,8 +1338,8 @@ struct Index {
     Button('剪贴板')
       .height(compact ? 26 : 30)
       .fontSize(compact ? 11 : 12)
-      .backgroundColor('#1A2232')
-      .fontColor('#E2E8F0')
+      .backgroundColor('#222429')
+      .fontColor('#ECEEF2')
       .borderRadius(6)
       .onClick(() => { void this.syncClipboard(); })
 
@@ -1195,8 +1347,8 @@ struct Index {
       Button(this.clipSync ? '剪贴同步中' : '剪贴同步')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor(this.clipSync ? '#1E3A5F' : '#1A2232')
-        .fontColor(this.clipSync ? '#38BDF8' : '#E2E8F0')
+        .backgroundColor(this.clipSync ? '#253147' : '#222429')
+        .fontColor(this.clipSync ? '#3B82F6' : '#ECEEF2')
         .borderRadius(6)
         .onClick(() => { this.toggleClipSync(); })
     }
@@ -1205,8 +1357,8 @@ struct Index {
       Button(this.audioEnabled ? '声音开' : '声音')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor(this.audioEnabled ? '#1E3A5F' : '#1A2232')
-        .fontColor(this.audioEnabled ? '#38BDF8' : '#E2E8F0')
+        .backgroundColor(this.audioEnabled ? '#253147' : '#222429')
+        .fontColor(this.audioEnabled ? '#3B82F6' : '#ECEEF2')
         .borderRadius(6)
         .onClick(() => { void this.toggleAudio(); })
     }
@@ -1215,8 +1367,8 @@ struct Index {
       Button(this.privacyEnabled ? '防窥中' : '防窥')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor(this.privacyEnabled ? '#1E3A5F' : '#1A2232')
-        .fontColor(this.privacyEnabled ? '#38BDF8' : '#E2E8F0')
+        .backgroundColor(this.privacyEnabled ? '#253147' : '#222429')
+        .fontColor(this.privacyEnabled ? '#3B82F6' : '#ECEEF2')
         .borderRadius(6)
         .onClick(() => { this.togglePrivacy(); })
     }
@@ -1224,8 +1376,8 @@ struct Index {
     Button(this.isLandscape ? '竖屏' : '横屏')
       .height(compact ? 26 : 30)
       .fontSize(compact ? 11 : 12)
-      .backgroundColor('#1E3A5F')
-      .fontColor('#38BDF8')
+      .backgroundColor('#222429')
+      .fontColor('#ECEEF2')
       .borderRadius(6)
       .onClick(() => { this.toggleOrientation(); })
 
@@ -1233,8 +1385,8 @@ struct Index {
       Button('沉浸')
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
-        .backgroundColor('#1A2232')
-        .fontColor('#34D399')
+        .backgroundColor('#222429')
+        .fontColor('#ECEEF2')
         .borderRadius(6)
         .onClick(() => { this.hudCollapsed = true; })
     }
@@ -1242,7 +1394,7 @@ struct Index {
 
   private formatChannelLabel(ch: string): string {
     if (ch === 'tailscale') return '组网';
-    if (ch === 'tunnel') return '外网隧道';
+    if (ch === 'tunnel') return '隧道';
     if (ch === 'relay') return '公网';
     return '局域网';
   }
@@ -1252,13 +1404,13 @@ struct Index {
     if (this.effectiveTier() === 'phone' && this.isLandscape) {
       Row({ space: 6 }) {
         Circle({ width: 7, height: 7 })
-          .fill('#34D399')
-        Text(`${this.telemetry.rttMs > 0 ? `${this.telemetry.rttMs}ms` : '--'}·${this.telemetry.fps}fps`)
+          .fill('#22C55E')
+        Text(`${this.telemetry.rttMs > 0 ? `${this.telemetry.rttMs}ms` : '--'} ${this.telemetry.fps}fps`)
           .fontSize(10)
-          .fontColor('#34D399')
-          .backgroundColor('#112D28')
+          .fontColor('#8B909A')
+          .backgroundColor('#222429')
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .borderRadius(8)
+          .borderRadius(4)
 
         Scroll() {
           Row({ space: 5 }) {
@@ -1272,7 +1424,7 @@ struct Index {
         Button('断开')
           .height(26)
           .fontSize(11)
-          .backgroundColor('#451A22')
+          .backgroundColor('#2D1A1C')
           .fontColor('#FCA5A5')
           .borderRadius(6)
           .onClick(() => {
@@ -1281,34 +1433,34 @@ struct Index {
       }
       .width('100%')
       .padding({ left: 12, right: 12, top: 4, bottom: 4 })
-      .backgroundColor('#121824')
-      .border({ width: { bottom: 1 }, color: '#253147' })
+      .backgroundColor('#18191C')
+      .border({ width: { bottom: 1 }, color: '#2A2D34' })
     } else {
       Column({ space: 6 }) {
         Row({ space: 8 }) {
           Circle({ width: 8, height: 8 })
-            .fill('#34D399')
+            .fill('#22C55E')
           Text(this.sessionInfo?.deviceName || this.sessionInfo?.deviceId || '已连接')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#E2E8F0')
+            .fontColor('#ECEEF2')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
 
           Text(
-            `${this.formatChannelLabel(this.telemetry.channel || 'lan')} · ${this.telemetry.rttMs > 0 ? `${this.telemetry.rttMs}ms` : '--'} · ${this.telemetry.fps}fps`
+            `${this.formatChannelLabel(this.telemetry.channel || 'lan')} ${this.telemetry.rttMs > 0 ? `${this.telemetry.rttMs}ms` : '--'} ${this.telemetry.fps}fps`
           )
             .fontSize(11)
-            .fontColor('#34D399')
-            .backgroundColor('#112D28')
+            .fontColor('#8B909A')
+            .backgroundColor('#222429')
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .borderRadius(10)
+            .borderRadius(4)
 
           Button('断开')
             .height(28)
             .fontSize(11)
-            .backgroundColor('#451A22')
+            .backgroundColor('#2D1A1C')
             .fontColor('#FCA5A5')
             .borderRadius(6)
             .onClick(() => {
@@ -1328,8 +1480,8 @@ struct Index {
       }
       .width('100%')
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-      .backgroundColor('#121824')
-      .border({ width: { bottom: 1 }, color: '#253147' })
+      .backgroundColor('#18191C')
+      .border({ width: { bottom: 1 }, color: '#2A2D34' })
     }
   }
 
@@ -1338,22 +1490,60 @@ struct Index {
       Column() {
         if (this.connState !== 'connected') {
           this.buildConnectHeader()
+          if (this.availableUpdate !== null && !this.updateDismissed) {
+            Row({ space: 8 }) {
+              Text(`发现新版本 v${this.availableUpdate.latestVersion}`)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().accent)
+                .layoutWeight(1)
+              Button('去下载')
+                .height(26)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .backgroundColor(this.theme().accent)
+                .fontColor('#FFFFFF')
+                .borderRadius(6)
+                .onClick(() => {
+                  const target = this.availableUpdate?.downloadUrl || this.availableUpdate?.releaseUrl || '';
+                  if (target.length > 0) this.openExternalUpdateUrl(target);
+                })
+              Text('关闭')
+                .fontSize(11)
+                .fontColor(this.theme().textMuted)
+                .padding({ left: 4, right: 4 })
+                .onClick(() => {
+                  this.updateDismissed = true;
+                })
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+            .backgroundColor(this.theme().accentSoft)
+            .border({ width: { bottom: 1 }, color: this.theme().border })
+          }
           Column() {
             ConnectPane({
               tier: this.effectiveTier(),
               connecting: this.connState === 'connecting',
               errorMsg: this.errorMsg,
-              logs: this.logs,
               onlineDevices: this.onlineDevices,
               recentDevices: this.recentDevices,
               scanningLan: this.scanningLan,
               tsnetStatus: this.tsnetStatus,
               phoneShareStatus: this.phoneShareStatus,
+              isDark: this.isDarkTheme,
               mode: $mode,
               serverUrl: $serverUrl,
               deviceId: $deviceId,
               pin: $pin,
               onSubmitConnect: () => { void this.handleConnect(); },
+              onQuickConnect: (tab: string) => {
+                this.desiredInitialTab = tab;
+                void this.handleConnect();
+              },
+              onRecentUpdated: (list: RecentDeviceItem[]) => {
+                this.recentDevices = list;
+              },
               onRefreshRelay: () => { void this.refreshRelayDevices(); },
               onScanLan: () => { void this.scanLan(); },
               onToggleTsnet: (enabled: boolean, authKey: string) => { void this.handleToggleTsnet(enabled, authKey); },
@@ -1385,6 +1575,8 @@ struct Index {
                     cursorShape: this.cursorShape,
                     canControl: this.sessionInfo?.permissions.control !== false,
                     audioEnabled: this.audioEnabled,
+                    isDark: this.isDarkTheme,
+                    scaleMode: this.screenScaleMode,
                     client: this.client,
                     onExitImmersive: () => { this.hudCollapsed = false; },
                     onToggleAudio: () => { void this.toggleAudio(); },
@@ -1401,6 +1593,7 @@ struct Index {
                     termId: this.termId,
                     termStatus: this.termStatus,
                     output: this.termOutput,
+                    isDark: this.isDarkTheme,
                     client: this.client,
                     onRestartShell: (sh: string) => { this.restartShell(sh); },
                     onClearOutput: () => { this.termOutput = ''; },
@@ -1408,7 +1601,7 @@ struct Index {
                 }
                 .layoutWeight(2)
                 .height('100%')
-                .border({ width: { left: 1 }, color: '#253147' })
+                .border({ width: { left: 1 }, color: this.theme().border })
               }
               .width('100%')
               .height('100%')
@@ -1418,6 +1611,7 @@ struct Index {
                 termId: this.termId,
                 termStatus: this.termStatus,
                 output: this.termOutput,
+                isDark: this.isDarkTheme,
                 client: this.client,
                 onRestartShell: (sh: string) => { this.restartShell(sh); },
                 onClearOutput: () => { this.termOutput = ''; },
@@ -1432,6 +1626,7 @@ struct Index {
                 editingPath: this.fsEditingPath,
                 editingContent: this.fsEditingContent,
                 editingTruncated: this.fsEditingTruncated,
+                isDark: this.isDarkTheme,
                 client: this.client,
                 onCloseEditor: () => { this.fsEditingPath = ''; },
                 onToast: (msg: string) => { this.showToast(msg); },
@@ -1450,6 +1645,8 @@ struct Index {
                 cursorShape: this.cursorShape,
                 canControl: this.sessionInfo?.permissions.control !== false,
                 audioEnabled: this.audioEnabled,
+                isDark: this.isDarkTheme,
+                scaleMode: this.screenScaleMode,
                 client: this.client,
                 onExitImmersive: () => { this.hudCollapsed = false; },
                 onToggleAudio: () => { void this.toggleAudio(); },
@@ -1464,25 +1661,119 @@ struct Index {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#080C14')
+      .backgroundColor(this.connState === 'connected' ? '#0B0C0E' : this.theme().bgApp)
+
+      if (this.connState === 'connected' && this.chatOpen) {
+        Column({ space: 10 }) {
+          Row() {
+            Text('会话聊天')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme().text)
+              .layoutWeight(1)
+            Button('收起')
+              .height(28)
+              .fontSize(11)
+              .backgroundColor(this.theme().bgSubtle)
+              .fontColor(this.theme().textMuted)
+              .borderRadius(6)
+              .onClick(() => { this.chatOpen = false; })
+          }
+          .width('100%')
+
+          List({ space: 8 }) {
+            ForEach(this.chatMessages, (m: ChatMessageItem) => {
+              ListItem() {
+                Row() {
+                  if (m.mine) {
+                    Blank().layoutWeight(1)
+                  }
+                  Column({ space: 3 }) {
+                    Text(m.text)
+                      .fontSize(13)
+                      .fontColor(m.mine ? '#FFFFFF' : this.theme().text)
+                  }
+                  .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                  .backgroundColor(m.mine ? this.theme().accent : this.theme().bgSubtle)
+                  .borderRadius(8)
+                  .constraintSize({ maxWidth: '82%' })
+                  if (!m.mine) {
+                    Blank().layoutWeight(1)
+                  }
+                }
+                .width('100%')
+              }
+            }, (m: ChatMessageItem) => m.id)
+          }
+          .layoutWeight(1)
+          .width('100%')
+
+          Row({ space: 8 }) {
+            TextInput({ text: this.chatDraft, placeholder: '输入沟通内容...' })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor(this.theme().text)
+              .placeholderColor(this.theme().textDim)
+              .backgroundColor(this.theme().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.theme().borderStrong })
+              .onChange((v: string) => { this.chatDraft = v; })
+              .onSubmit(() => {
+                const txt = this.chatDraft.trim();
+                if (!txt) return;
+                this.client?.sendChat(txt);
+                const list = this.chatMessages.slice(-199);
+                list.push({ id: `local-${Date.now()}`, sender: '本机', text: txt, mine: true, ts: Date.now() });
+                this.chatMessages = list;
+                this.chatDraft = '';
+              })
+            Button('发送')
+              .height(38)
+              .fontSize(12)
+              .backgroundColor(this.theme().accent)
+              .fontColor('#FFFFFF')
+              .borderRadius(8)
+              .onClick(() => {
+                const txt = this.chatDraft.trim();
+                if (!txt) return;
+                this.client?.sendChat(txt);
+                const list = this.chatMessages.slice(-199);
+                list.push({ id: `local-${Date.now()}`, sender: '本机', text: txt, mine: true, ts: Date.now() });
+                this.chatMessages = list;
+                this.chatDraft = '';
+              })
+          }
+          .width('100%')
+        }
+        .width('84%')
+        .constraintSize({ maxWidth: 340 })
+        .height('72%')
+        .padding(14)
+        .backgroundColor(this.theme().bgSurface)
+        .borderRadius(10)
+        .border({ width: 1, color: this.theme().borderStrong })
+        .margin({ top: 64, right: 12 })
+        .alignSelf(ItemAlign.End)
+      }
 
       if (this.reconnectBanner.length > 0) {
         Text(this.reconnectBanner)
           .fontSize(12)
           .fontColor('#FDE68A')
-          .backgroundColor('#78350F')
+          .backgroundColor('#3A2910')
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-          .borderRadius(20)
-          .border({ width: 1, color: '#F59E0B' })
+          .borderRadius(8)
+          .border({ width: 1, color: '#EAB308' })
           .margin({ top: 14 })
       } else if (this.toast.length > 0) {
         Text(this.toast)
           .fontSize(12)
-          .fontColor('#E2E8F0')
-          .backgroundColor('#1E293B')
+          .fontColor('#ECEEF2')
+          .backgroundColor('#18191C')
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-          .borderRadius(20)
-          .border({ width: 1, color: '#38BDF8' })
+          .borderRadius(8)
+          .border({ width: 1, color: '#3A3E47' })
           .margin({ top: 14 })
       }
     }

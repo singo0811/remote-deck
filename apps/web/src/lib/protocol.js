@@ -30,6 +30,7 @@ export const MSG = {
   SCREEN_CONFIG: 'screen_config',
   SCREEN_DISPLAYS: 'screen_displays',
   DISPLAYS_INFO: 'displays_info',
+  DISPLAY_MODE: 'display_mode',
 
   AUDIO_START: 'audio_start',
   AUDIO_STOP: 'audio_stop',
@@ -73,6 +74,10 @@ export const MSG = {
   PHONE_RESULT: 'phone_result',
   PHONE_STREAM_START: 'phone_stream_start',
   PHONE_STREAM_STOP: 'phone_stream_stop',
+
+  CHAT_SEND: 'chat_send',
+  CHAT_MESSAGE: 'chat_message',
+  WAKE_LAN: 'wake_lan',
 
   PING: 'ping',
   PONG: 'pong',

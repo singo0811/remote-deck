@@ -7,9 +7,15 @@ import {
 } from './protocol.js';
 import { RTC_VIDEO_CHANNEL, RTC_VIDEO_READY, RtcVideoAssembler } from '@remote-deck/shared/rtc-video';
 
+function isAuthFailure(err) {
+  const m = String(err?.message || '');
+  return m.includes('密码') || m.includes('配对码') || m.includes('PIN') || m.includes('拒绝');
+}
+
 export function toWsUrl(inputUrl) {
   const raw = String(inputUrl || '').trim();
   if (!raw) {
+    if (typeof window === 'undefined') return '';
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${window.location.host}/ws`;
   }
@@ -26,7 +32,7 @@ export function toWsUrl(inputUrl) {
 
 export function toHttpBase(inputUrl) {
   const raw = String(inputUrl || '').trim();
-  if (!raw) return window.location.origin;
+  if (!raw) return typeof window !== 'undefined' ? window.location.origin : '';
   if (raw.startsWith('ws://')) return `http://${raw.slice(5).replace(/\/ws$/, '')}`;
   if (raw.startsWith('wss://')) return `https://${raw.slice(6).replace(/\/ws$/, '')}`;
   const normalized = raw.startsWith('http://') || raw.startsWith('https://') ? raw : `http://${raw}`;
@@ -99,20 +105,45 @@ export class RemoteTransport {
     }
   }
 
-  async connect({ mode, serverUrl, deviceId, pin, fallbackUrl = '' }) {
+  async connect({
+    mode = 'auto',
+    serverUrl = '',
+    deviceId = '',
+    pin = '',
+    fallbackUrl = '',
+    lanCandidates = [],
+    tunnelUrl = '',
+    relayUrl = '',
+  }) {
     this.disconnect(false);
     this.closed = false;
     this.wasAuthenticated = false;
     this.reconnectAttempt = 0;
     clearTimeout(this.reconnectTimer);
-    this.lastConnectArgs = { mode, serverUrl, deviceId, pin, fallbackUrl };
+    this.lastConnectArgs = { mode, serverUrl, deviceId, pin, fallbackUrl, lanCandidates, tunnelUrl, relayUrl };
+    await this.#connectAttempt(this.lastConnectArgs, false);
+  }
+
+  async #connectAttempt(args, isReconnect = false) {
+    const {
+      mode = 'auto',
+      serverUrl = '',
+      deviceId = '',
+      pin = '',
+      fallbackUrl = '',
+      lanCandidates = [],
+      tunnelUrl = '',
+      relayUrl = '',
+    } = args;
 
     const wsUrl = toWsUrl(serverUrl);
     if (mode === 'direct') {
       const fbWs = fallbackUrl ? toWsUrl(fallbackUrl) : '';
       const hasFallback = fbWs && fbWs !== wsUrl;
-      this.emitLog(`直连地址: ${wsUrl}`);
-      this.emitStatus('connecting', '正在建立直连通道...');
+      if (!isReconnect) {
+        this.emitLog(`直连地址: ${wsUrl}`);
+        this.emitStatus('connecting', '正在建立直连通道...');
+      }
       try {
         await this.#connectDirectWs(
           wsUrl,
@@ -122,20 +153,73 @@ export class RemoteTransport {
         );
         return;
       } catch (err) {
-        const msg = err?.message || '';
-        const isAuthErr = msg.includes('配对码') || msg.includes('PIN') || msg.includes('拒绝');
-        if (!hasFallback || isAuthErr) throw err;
-        this.emitLog(`直连失败，切换到服务器: ${fbWs}`);
-        this.emitStatus('connecting', '正在连接服务器...');
-        await this.#connectDirectWs(fbWs, pin, 'tunnel', 12000);
+        if (!hasFallback || isAuthFailure(err)) throw err;
+        if (!isReconnect) {
+          this.emitLog(`直连失败，切换到服务器: ${fbWs}`);
+          this.emitStatus('connecting', '正在连接服务器...');
+        }
+        if (deviceId && relayUrl && fbWs === toWsUrl(relayUrl)) {
+          await this.#connectViaRelay(fbWs, deviceId, pin);
+        } else {
+          await this.#connectDirectWs(fbWs, pin, 'tunnel', 12000);
+        }
         return;
       }
     }
 
-    // Relay + Smart Route Racing mode
-    this.emitLog(`连接服务器: ${wsUrl}`);
-    this.emitStatus('connecting', '正在查找设备并探测最优链路...');
-    await this.#connectViaRelay(wsUrl, deviceId, pin);
+    if (mode === 'relay') {
+      if (!isReconnect) {
+        this.emitLog(`连接服务器: ${wsUrl}`);
+        this.emitStatus('connecting', '正在查找设备并探测最优链路...');
+      }
+      await this.#connectViaRelay(wsUrl, deviceId, pin);
+      return;
+    }
+
+    // Unified Smart Auto-Routing ('auto'): LAN candidates -> Relay (+ LAN/WebRTC race) -> Tunnel
+    if (Array.isArray(lanCandidates) && lanCandidates.length > 0) {
+      if (!isReconnect) {
+        this.emitStatus('connecting', '正在探测局域网直连...');
+      }
+      const winner = await this.#raceLanCandidates(lanCandidates, pin);
+      if (winner) {
+        this.#activateChannel(winner);
+        return;
+      }
+    }
+
+    const effectiveRelay = relayUrl || (!lanCandidates?.length ? serverUrl : '');
+    let relayErr = null;
+    if (effectiveRelay) {
+      const rWs = toWsUrl(effectiveRelay);
+      try {
+        if (!isReconnect) {
+          this.emitLog(`连接跨网通道: ${rWs}`);
+          this.emitStatus('connecting', '正在建立跨网连接...');
+        }
+        await this.#connectViaRelay(rWs, deviceId, pin);
+        return;
+      } catch (err) {
+        if (isAuthFailure(err)) throw err;
+        relayErr = err;
+      }
+    }
+
+    if (tunnelUrl) {
+      const tWs = toWsUrl(tunnelUrl);
+      try {
+        if (!isReconnect) {
+          this.emitStatus('connecting', '正在尝试外网直连...');
+        }
+        await this.#connectDirectWs(tWs, pin, 'tunnel', 10000);
+        return;
+      } catch (err) {
+        if (isAuthFailure(err)) throw err;
+        if (!relayErr) relayErr = err;
+      }
+    }
+
+    throw relayErr || new Error('未在局域网找到该设备，请确认对方在线或配置连接服务器');
   }
 
   async #connectDirectWs(wsUrl, pin, channelKind = 'lan', timeoutMs) {
@@ -222,25 +306,39 @@ export class RemoteTransport {
 
   async #raceLanCandidates(candidates, pin) {
     if (!Array.isArray(candidates) || candidates.length === 0) return null;
-    const isPageHttps = window.location.protocol === 'https:';
-    const usable = candidates.filter((c) => {
-      if (!c?.wsUrl) return false;
-      // Avoid browser Mixed Content failure if Web UI is loaded over HTTPS
-      if (isPageHttps && c.wsUrl.startsWith('ws://')) return false;
-      return true;
-    });
+    const isPageHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    const seen = new Set();
+    const usable = candidates
+      .map((c) => {
+        if (typeof c === 'string') return { wsUrl: toWsUrl(c), ip: c, kind: 'lan' };
+        const wsUrl = c?.wsUrl ? toWsUrl(c.wsUrl) : (c?.httpUrl ? toWsUrl(c.httpUrl) : '');
+        return { ...c, wsUrl };
+      })
+      .filter((c) => {
+        if (!c?.wsUrl || seen.has(c.wsUrl)) return false;
+        if (isPageHttps && c.wsUrl.startsWith('ws://')) return false;
+        seen.add(c.wsUrl);
+        return true;
+      });
     if (usable.length === 0) return null;
 
-    this.emitLog(`探测局域网地址 (${usable.map((u) => u.ip).join(', ')})...`);
+    this.emitLog(`探测局域网地址 (${usable.map((u) => u.ip || u.wsUrl).join(', ')})...`);
+    let authError = null;
     try {
       const winner = await Promise.any(
         usable.map(async (c) => {
           const kind = c.kind === 'tailscale' ? 'tailscale' : 'lan';
-          return await this.#openAndAuthenticateWs(c.wsUrl, pin, kind, 1100);
+          try {
+            return await this.#openAndAuthenticateWs(c.wsUrl, pin, kind, 1200);
+          } catch (err) {
+            if (isAuthFailure(err) && !authError) authError = err;
+            throw err;
+          }
         }),
       );
       return winner;
     } catch {
+      if (authError) throw authError;
       return null;
     }
   }
@@ -553,25 +651,7 @@ export class RemoteTransport {
     this.reconnectTimer = setTimeout(async () => {
       if (this.closed || !this.lastConnectArgs) return;
       try {
-        const { mode, serverUrl, deviceId, pin, fallbackUrl } = this.lastConnectArgs;
-        const wsUrl = toWsUrl(serverUrl);
-        if (mode === 'direct') {
-          const fbWs = fallbackUrl ? toWsUrl(fallbackUrl) : '';
-          const hasFallback = fbWs && fbWs !== wsUrl;
-          try {
-            await this.#connectDirectWs(
-              wsUrl,
-              pin,
-              wsUrl.startsWith('wss://') ? 'tunnel' : 'lan',
-              hasFallback ? 3000 : undefined,
-            );
-          } catch (err) {
-            if (!hasFallback) throw err;
-            await this.#connectDirectWs(fbWs, pin, 'tunnel', 12000);
-          }
-        } else {
-          await this.#connectViaRelay(wsUrl, deviceId, pin);
-        }
+        await this.#connectAttempt(this.lastConnectArgs, true);
       } catch {
         if (!this.closed) {
           this.#scheduleReconnect();

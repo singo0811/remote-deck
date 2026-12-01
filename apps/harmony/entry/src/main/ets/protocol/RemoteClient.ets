@@ -3,6 +3,7 @@ import { image } from '@kit.ImageKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
   AuthOkInfo,
+  ChatMessageItem,
   DisplayInfo,
   FileItem,
   FileRoot,
@@ -10,6 +11,7 @@ import {
   LanEndpoint,
   MsgType,
   OutMsgAuthResp,
+  OutMsgChatSend,
   OutMsgClipboardWatch,
   OutMsgControllerConnect,
   OutMsgFsDownload,
@@ -88,6 +90,7 @@ export interface ClientCallbacks {
   onFsActionDone: (op: string, infoPath: string) => void;
   onFsDownloadReady: (fileName: string, bytes: Uint8Array) => void;
   onFsError: (errorMsg: string) => void;
+  onChatMessage?: (msg: ChatMessageItem) => void;
 }
 
 interface DownloadBuffer {
@@ -276,7 +279,7 @@ export class RemoteClient {
   }
 
   setCodec(codec: string): void {
-    const target = codec === 'jpeg' ? 'jpeg' : 'h264';
+    const target = codec === 'jpeg' ? 'jpeg' : codec === 'hevc' ? 'hevc' : 'h264';
     if (target === 'jpeg') {
       this.codecMode = 'jpeg';
       if (this.videoModeActive) {
@@ -284,16 +287,24 @@ export class RemoteClient {
         this.callbacks.onVideoModeChange?.(false, 0);
       }
     } else {
-      this.codecMode = 'h264';
+      this.codecMode = target;
     }
-    const msg: OutMsgCodec = { type: MsgType.SCREEN_CONFIG, codec: this.codecMode };
+    const msg: OutMsgCodec = {
+      type: MsgType.SCREEN_CONFIG,
+      codec: this.codecMode,
+      idleRefine: this.codecMode === 'jpeg',
+    };
     this.sendJson(msg);
+  }
+
+  getCodec(): string {
+    return this.codecMode;
   }
 
   private presetMaxWidth(preset: QualityPreset): number {
     if (preset.key === 'eco') return 1280;
-    if (preset.key === 'balanced') return 1440;
-    if (preset.key === 'auto' || preset.key === 'hd') return 1920;
+    if (preset.key === 'balanced') return 1920;
+    if (preset.key === 'auto' || preset.key === 'hd') return 2560;
     return 0;
   }
   private lastResyncAt: number = 0;
@@ -768,6 +779,7 @@ export class RemoteClient {
         if (msgType === MsgType.AUTH_OK) {
           settled = true;
           clearTimeout(timer);
+          const vc = jsonAsObject(msg['videoCapabilities']);
           const info: AuthOkInfo = {
             deviceId: jsonStr(msg, 'deviceId'),
             deviceName: jsonStr(msg, 'deviceName'),
@@ -776,6 +788,7 @@ export class RemoteClient {
             displays: parseDisplays(jsonArr(msg, 'displays')),
             permissions: parsePermissions(jsonAsObject(msg['permissions'])),
             inputAcknowledgements: jsonBool(msg, 'inputAcknowledgements', false),
+            hevcSupported: vc !== null ? jsonBool(vc, 'hevc', false) : false,
             lanEndpoints: parseLanEndpoints(jsonArr(msg, 'lanEndpoints')),
             tunnelUrl: jsonStr(msg, 'tunnelUrl'),
           };
@@ -955,6 +968,7 @@ export class RemoteClient {
         }
 
         if (msgType === MsgType.AUTH_OK && !this.activeWs) {
+          const vc = jsonAsObject(msg['videoCapabilities']);
           const info: AuthOkInfo = {
             deviceId: jsonStr(msg, 'deviceId'),
             deviceName: jsonStr(msg, 'deviceName'),
@@ -963,6 +977,7 @@ export class RemoteClient {
             displays: parseDisplays(jsonArr(msg, 'displays')),
             permissions: parsePermissions(jsonAsObject(msg['permissions'])),
             inputAcknowledgements: jsonBool(msg, 'inputAcknowledgements', false),
+            hevcSupported: vc !== null ? jsonBool(vc, 'hevc', false) : false,
             lanEndpoints: parseLanEndpoints(jsonArr(msg, 'lanEndpoints')),
             tunnelUrl: jsonStr(msg, 'tunnelUrl'),
           };
@@ -1172,6 +1187,7 @@ export class RemoteClient {
       singleFrame: true,
       separateCursor: true,
       codec: this.codecMode,
+      idleRefine: this.codecMode === 'jpeg',
     };
     this.sendJson(msg);
   }
@@ -1189,6 +1205,7 @@ export class RemoteClient {
       singleFrame: true,
       separateCursor: true,
       codec: this.codecMode,
+      idleRefine: this.codecMode === 'jpeg',
     };
     this.sendJson(msg);
   }
@@ -1425,6 +1442,19 @@ export class RemoteClient {
     this.sendJson(msg);
   }
 
+  sendChat(text: string, sender: string = '鸿蒙端'): void {
+    const clean = text.trim();
+    if (!clean) return;
+    const msg: OutMsgChatSend = {
+      type: MsgType.CHAT_SEND,
+      id: `hm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      sender,
+      text: clean,
+      ts: Date.now(),
+    };
+    this.sendJson(msg);
+  }
+
   private handleControlMessage(msg: Record<string, Object>): void {
     const t = jsonStr(msg, 'type');
     if (t === MsgType.PONG) {
@@ -1456,9 +1486,22 @@ export class RemoteClient {
           this.videoModeActive = false;
           this.callbacks.onVideoModeChange?.(false, 0);
         }
+      } else if (codec === 'hevc') {
+        this.codecMode = 'hevc';
       } else if (codec === 'h264') {
         this.codecMode = 'h264';
       }
+      return;
+    }
+
+    if (t === MsgType.CHAT_MESSAGE) {
+      this.callbacks.onChatMessage?.({
+        id: jsonStr(msg, 'id', `chat-${Date.now()}`),
+        sender: jsonStr(msg, 'sender', '对方'),
+        text: jsonStr(msg, 'text'),
+        mine: jsonStr(msg, 'from') !== 'host',
+        ts: jsonNum(msg, 'ts', Date.now()),
+      });
       return;
     }
 
@@ -1635,6 +1678,7 @@ export class RemoteClient {
           rw = Number(rm['w']) || 0;
           rh = Number(rm['h']) || 0;
         }
+        const vCodec = jsonStr(env.meta, 'codec', 'h264');
         const vMeta: VideoFrameMeta = {
           width: vw,
           height: vh,
@@ -1644,6 +1688,7 @@ export class RemoteClient {
           roiY: ry,
           roiW: rw,
           roiH: rh,
+          codec: vCodec,
         };
         this.videoFrameListener(ab, vMeta);
       }

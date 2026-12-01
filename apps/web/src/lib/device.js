@@ -6,9 +6,6 @@ export function detectDeviceEnvironment(override = 'auto') {
   const isCoarsePointer = typeof window !== 'undefined'
     ? window.matchMedia?.('(pointer: coarse)').matches ?? false
     : false;
-  const isTouch = typeof navigator !== 'undefined'
-    ? (navigator.maxTouchPoints || 0) > 0 || isCoarsePointer
-    : false;
   const isLandscape = width > height;
 
   let detectedTier = 'desktop';
@@ -19,6 +16,10 @@ export function detectDeviceEnvironment(override = 'auto') {
   }
 
   const tier = override && override !== 'auto' ? override : detectedTier;
+  const hasTouchHardware = typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0;
+  const isTouch = tier === 'desktop'
+    ? isCoarsePointer
+    : (hasTouchHardware || isCoarsePointer || override === 'phone' || override === 'tablet');
   return {
     tier,
     detectedTier,

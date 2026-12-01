@@ -23,7 +23,9 @@ import {
   generateDeviceId,
   generateNonce,
   generatePairingPin,
+  getPrimaryMacAddress,
   pickShareableEndpoints,
+  sendWakeOnLan,
   verifyChallengeProof,
 } from '@remote-deck/shared';
 import {
@@ -37,6 +39,8 @@ import { NativeBridge } from './native-bridge.mjs';
 import { FileService } from './file-service.mjs';
 import { QuickTunnel } from './tunnel.mjs';
 import { TsnetBridge } from './tsnet-bridge.mjs';
+
+export { FileService };
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -218,18 +222,19 @@ function channelProfile(channel) {
  * one that keeps stalling.
  */
 export function effectiveStreamParams(streamConfig, { abrLevel = 0, channel = 'lan' } = {}) {
-  const tiers = streamConfig.codec === 'h264'
+  const isVideo = streamConfig.codec === 'h264' || streamConfig.codec === 'hevc';
+  const tiers = isVideo
     ? [
-        { fps: 30, scale: 1.0, quality: 84, maxWidth: 2240 },
-        { fps: 26, scale: 0.85, quality: 78, maxWidth: 1920 },
-        { fps: 20, scale: 0.72, quality: 70, maxWidth: 1440 },
-        { fps: 14, scale: 0.55, quality: 62, maxWidth: 1280 },
+        { fps: 30, scale: 1.0, quality: 90, maxWidth: 3840 },
+        { fps: 24, scale: 1.0, quality: 82, maxWidth: 2560 },
+        { fps: 20, scale: 1.0, quality: 72, maxWidth: 1920 },
+        { fps: 15, scale: 1.0, quality: 58, maxWidth: 1280 },
       ]
     : [
-        { fps: 30, scale: 0.85, quality: 80, maxWidth: 1920 },
-        { fps: 24, scale: 0.75, quality: 74, maxWidth: 1600 },
-        { fps: 18, scale: 0.62, quality: 66, maxWidth: 1280 },
-        { fps: 12, scale: 0.48, quality: 58, maxWidth: 1024 },
+        { fps: 30, scale: 0.9, quality: 84, maxWidth: 2560 },
+        { fps: 24, scale: 0.78, quality: 76, maxWidth: 1920 },
+        { fps: 18, scale: 0.65, quality: 68, maxWidth: 1440 },
+        { fps: 12, scale: 0.5, quality: 58, maxWidth: 1024 },
       ];
   const clientMaxW = streamConfig.maxWidth > 0 ? streamConfig.maxWidth : 0;
   const level = Math.max(0, Math.min(3, abrLevel));
@@ -246,6 +251,14 @@ export function effectiveStreamParams(streamConfig, { abrLevel = 0, channel = 'l
   let maxWidth = clientMaxW > 0 && base.maxWidth > 0
     ? Math.min(clientMaxW, base.maxWidth)
     : (clientMaxW || base.maxWidth || 0);
+  if (
+    streamConfig.auto &&
+    Number.isFinite(streamConfig.clientMaxWidth) &&
+    streamConfig.clientMaxWidth >= 640
+  ) {
+    const viewportCap = Math.max(1280, Math.min(3840, Math.round(streamConfig.clientMaxWidth)));
+    maxWidth = maxWidth > 0 ? Math.min(maxWidth, viewportCap) : viewportCap;
+  }
   let fps = base.fps;
   let quality = base.quality;
 
@@ -307,12 +320,13 @@ export function normalizeRelayWsUrl(input) {
   return url.toString();
 }
 
-function wrapWsTransport(ws, channelName) {
+function wrapWsTransport(ws, channelName, remoteAddress = '') {
   try {
     ws._socket?.setNoDelay?.(true);
   } catch {}
   return {
     channelName,
+    remoteAddress: remoteAddress || ws._socket?.remoteAddress || '',
     isOpen: () => ws.readyState === WebSocket.OPEN,
     getBufferedAmount: () => ws.bufferedAmount || 0,
     sendText: (text) => {
@@ -383,17 +397,21 @@ export async function loadOrCreateIdentity(configPath, overrides = {}) {
   const deviceId = overrides.deviceId || saved.deviceId || generateDeviceId();
   const pin = overrides.pin || saved.pin || generatePairingPin(8);
   const deviceName = overrides.deviceName || saved.deviceName || os.hostname();
+  const permanentPin = overrides.permanentPin ?? saved.permanentPin ?? '';
+  const passwordMode = ['both', 'temp', 'permanent'].includes(overrides.passwordMode || saved.passwordMode)
+    ? (overrides.passwordMode || saved.passwordMode)
+    : 'both';
 
   if (configPath && (!saved.deviceId || !saved.pin || overrides.persist)) {
     await fs.mkdir(path.dirname(configPath), { recursive: true });
     await fs.writeFile(
       configPath,
-      JSON.stringify({ deviceId, pin, deviceName }, null, 2),
+      JSON.stringify({ ...saved, deviceId, pin, deviceName, permanentPin, passwordMode }, null, 2),
       'utf8',
     );
   }
 
-  return { deviceId, pin, deviceName };
+  return { deviceId, pin, deviceName, permanentPin, passwordMode };
 }
 
 export class HostAgent {
@@ -424,8 +442,18 @@ export class HostAgent {
     this.elevated = false;
     this.clipboardWatchActive = false;
     this.videoEncoderAvailable = false;
+    this.videoCapabilities = { h264: false, hevc: false, chroma444: false };
+    this.displayModeModified = false;
     this.tunnelHostname = options.tunnelHostname || '';
     this.tunnelToken = options.tunnelToken || '';
+    this.permanentPin = String(options.permanentPin || '').trim();
+    this.passwordModeExplicit = ['both', 'temp', 'permanent'].includes(options.passwordMode);
+    this.passwordMode = this.passwordModeExplicit ? options.passwordMode : 'both';
+    this.mac = options.mac || getPrimaryMacAddress();
+    this.onChatMessage = typeof options.onChatMessage === 'function' ? options.onChatMessage : null;
+    this.maxAuthFailures = Math.max(1, Number(options.maxAuthFailures ?? 5));
+    this.authLockoutMs = Math.max(500, Number(options.authLockoutMs ?? 60_000));
+    this.authFailures = new Map();
     this.tsnetEnabled = Boolean(options.tsnetEnabled);
     this.tsnetAuthKey = options.tsnetAuthKey || '';
     this.tsnetStateDir = options.tsnetStateDir || (this.configPath ? path.join(path.dirname(this.configPath), 'tsnet-state') : path.join(os.tmpdir(), 'remotedeck-tsnet'));
@@ -608,8 +636,76 @@ export class HostAgent {
       privacyEnabled: this.privacyEnabled,
       requireApproval: this.requireApproval,
       autoRotatePin: this.autoRotatePin,
+      passwordMode: this.passwordMode,
+      hasPermanentPin: Boolean(this.permanentPin),
+      mac: this.mac || '',
       activeSessions: this.sessions.size,
     };
+  }
+
+  async setPermanentPassword(password, mode) {
+    const clean = String(password ?? '').trim();
+    if (password !== undefined) {
+      this.permanentPin = clean;
+    }
+    if (mode && ['both', 'temp', 'permanent'].includes(mode)) {
+      this.passwordMode = mode;
+    }
+    if (this.passwordMode === 'permanent' && !this.permanentPin) {
+      this.passwordMode = 'both';
+    }
+    if (this.configPath) {
+      await loadOrCreateIdentity(this.configPath, {
+        deviceId: this.deviceId,
+        pin: this.pin,
+        deviceName: this.deviceName,
+        permanentPin: this.permanentPin,
+        passwordMode: this.passwordMode,
+        persist: true,
+      }).catch(() => {});
+    }
+    this.#notifyStatus();
+    return this.getHostStatus();
+  }
+
+  async setDeviceName(name) {
+    const clean = String(name || '').trim().slice(0, 64);
+    if (!clean) return this.deviceName;
+    this.deviceName = clean;
+    if (this.configPath) {
+      await loadOrCreateIdentity(this.configPath, {
+        deviceId: this.deviceId,
+        pin: this.pin,
+        deviceName: this.deviceName,
+        permanentPin: this.permanentPin,
+        passwordMode: this.passwordMode,
+        persist: true,
+      }).catch(() => {});
+    }
+    this.#sendHeartbeat();
+    this.#notifyStatus();
+    return this.deviceName;
+  }
+
+  sendHostChat(text, sender = this.deviceName || '被控端') {
+    const clean = String(text || '').trim().slice(0, 2000);
+    if (!clean) return null;
+    const payload = {
+      type: MSG.CHAT_MESSAGE,
+      id: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      from: 'host',
+      sender: String(sender || '被控端').slice(0, 64),
+      text: clean,
+      ts: Date.now(),
+    };
+    for (const s of this.sessions) {
+      if (s.transport.isOpen()) s.sendJson(payload);
+    }
+    return payload;
+  }
+
+  async sendWakeOnLan(mac, broadcast = '255.255.255.255', port = 9) {
+    return sendWakeOnLan(mac, broadcast, port);
   }
 
   setTsnetConfig({ enabled, authKey } = {}) {
@@ -713,6 +809,8 @@ export class HostAgent {
         deviceId: this.deviceId,
         pin: this.pin,
         deviceName: this.deviceName,
+        permanentPin: this.permanentPin,
+        passwordMode: this.passwordMode,
         persist: true,
       });
     }
@@ -823,19 +921,31 @@ export class HostAgent {
       deviceId: this.deviceId,
       pin: this.pin,
       deviceName: this.deviceName,
+      permanentPin: this.permanentPin || undefined,
+      passwordMode: this.passwordModeExplicit ? this.passwordMode : undefined,
     });
     this.deviceId = identity.deviceId;
     this.pin = identity.pin;
     this.deviceName = identity.deviceName;
+    this.permanentPin = this.permanentPin || identity.permanentPin || '';
+    if (!this.passwordModeExplicit && identity.passwordMode) {
+      this.passwordMode = identity.passwordMode;
+    }
 
     await this.refreshDisplays();
     try {
       const info = await this.native.getSysInfo?.();
       this.elevated = Boolean(info?.elevated);
       this.videoEncoderAvailable = Boolean(info?.videoEncoder);
+      this.videoCapabilities = info?.videoCapabilities || {
+        h264: this.videoEncoderAvailable,
+        hevc: false,
+        chroma444: false,
+      };
     } catch {
       this.elevated = false;
       this.videoEncoderAvailable = false;
+      this.videoCapabilities = { h264: false, hevc: false, chroma444: false };
     }
     await this.#startLanServer();
     if (this.discoveryPort > 0) {
@@ -870,6 +980,18 @@ export class HostAgent {
 
     this.#notifyStatus();
     return this.getHostStatus();
+  }
+
+  disconnectAllSessions() {
+    let disconnected = 0;
+    for (const sess of [...this.sessions]) {
+      if (sess.isAuthenticated?.()) {
+        disconnected += 1;
+        sess.close();
+      }
+    }
+    if (disconnected > 0) this.#notifyStatus();
+    return { ok: true, disconnected };
   }
 
   async stop() {
@@ -935,6 +1057,10 @@ export class HostAgent {
     if (this.privacyEnabled) {
       this.privacyEnabled = false;
       await this.native.setPrivacy?.(false).catch(() => {});
+    }
+    if (this.displayModeModified) {
+      this.displayModeModified = false;
+      await this.native.restoreDisplayMode?.().catch(() => {});
     }
     this.native.stop();
   }
@@ -1021,6 +1147,9 @@ export class HostAgent {
           relayState: this.relayWs ? this.relayWs.readyState : -1,
           relayError: this.lastRelayError || '',
           pin: this.pin,
+          passwordMode: this.passwordMode,
+          hasPermanentPin: Boolean(this.permanentPin),
+          mac: this.mac || '',
         }));
         return;
       }
@@ -1041,6 +1170,42 @@ export class HostAgent {
           const pin = await this.regeneratePin();
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, pin }));
+          return;
+        }
+        if (url.pathname === '/api/host/security') {
+          if (typeof body.requireApproval === 'boolean') this.requireApproval = body.requireApproval;
+          if (typeof body.autoRotatePin === 'boolean') this.autoRotatePin = body.autoRotatePin;
+          if (body.deviceName !== undefined) await this.setDeviceName(body.deviceName);
+          if (body.permanentPassword !== undefined || body.passwordMode !== undefined) {
+            await this.setPermanentPassword(body.permanentPassword, body.passwordMode);
+          } else {
+            this.#notifyStatus();
+          }
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, status: this.getHostStatus() }));
+          return;
+        }
+        if (url.pathname === '/api/host/chat') {
+          const payload = this.sendHostChat(body.text, body.sender);
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: Boolean(payload), message: payload }));
+          return;
+        }
+        if (url.pathname === '/api/host/disconnect-all') {
+          const out = this.disconnectAllSessions();
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(out));
+          return;
+        }
+        if (url.pathname === '/api/host/wol') {
+          try {
+            const out = await this.sendWakeOnLan(body.mac, body.broadcast, body.port);
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(out));
+          } catch (err) {
+            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'Wake-on-LAN failed' }));
+          }
           return;
         }
         if (url.pathname === '/api/host/relay') {
@@ -1073,6 +1238,7 @@ export class HostAgent {
             displays: this.displays,
             lanEndpoints: this.getLanEndpoints(),
             tunnelUrl: this.tunnelUrl,
+            mac: this.mac || '',
             online: true,
           }],
         }));
@@ -1262,6 +1428,7 @@ export class HostAgent {
             displays: info.displays || [],
             lanEndpoints: info.lanEndpoints || [],
             tunnelUrl: info.tunnelUrl || null,
+            mac: info.mac || '',
             online: true,
           });
         } catch {}
@@ -1315,6 +1482,7 @@ export class HostAgent {
         displays: this.displays,
         lanEndpoints: this.getLanEndpoints(),
         tunnelUrl: this.tunnelUrl,
+        mac: this.mac || '',
       }), 'utf8');
       sock.send(reply, rinfo.port, rinfo.address);
     });
@@ -1750,6 +1918,10 @@ export class HostAgent {
     let lastCursorShapeId = 0;
     let lastCursorSentX = -1;
     let lastCursorSentY = -1;
+    let prevContentHash = '';
+    let contentStableSince = 0;
+    let refinedHash = '';
+    let refinePending = false;
     const streamConfig = {
       displayId: 0,
       fps: 18,
@@ -1759,10 +1931,13 @@ export class HostAgent {
       allowDirty: false,
       hiRes: false, // client zoomed in -> always capture at native resolution
       maxWidth: 0,
+      clientMaxWidth: 0,
       singleFrame: false,
       separateCursor: false,
       roi: null, // {x,y,w,h} normalized: only stream the visible region
-      codec: 'jpeg', // 'jpeg' (默认) | 'h264'（需要宿主 ffmpeg）
+      codec: 'jpeg', // 'jpeg' | 'h264' | 'hevc'
+      chroma444: false,
+      idleRefine: false,
     };
     const ownedPtys = new Set();
 
@@ -1825,6 +2000,10 @@ export class HostAgent {
           if (this.privacyEnabled) {
             this.setPrivacy(false).catch(() => {});
           }
+          if (this.displayModeModified) {
+            this.displayModeModified = false;
+            void this.native.restoreDisplayMode?.().catch(() => {});
+          }
           if (wasAuthed && this.autoRotatePin) {
             void this.regeneratePin();
           }
@@ -1885,7 +2064,30 @@ export class HostAgent {
         if (!authenticated) {
           if (msg.type === MSG.AUTH_RESPONSE) {
             if (awaitingApproval) return;
-            if (verifyChallengeProof(this.pin, nonce, this.deviceId, msg.proof)) {
+            const now = Date.now();
+            const remoteKey = transport.remoteAddress || transport.channelName || 'client';
+            const lockRec = this.authFailures.get(remoteKey);
+            if (lockRec && lockRec.lockedUntil > now) {
+              const remainSec = Math.max(1, Math.ceil((lockRec.lockedUntil - now) / 1000));
+              session.sendJson({
+                type: MSG.AUTH_ERROR,
+                code: 'auth_locked',
+                error: `密码错误次数过多，请 ${remainSec} 秒后再试`,
+                retryAfterMs: lockRec.lockedUntil - now,
+              });
+              session.close();
+              return;
+            }
+            const tempOk =
+              (this.passwordMode === 'temp' || this.passwordMode === 'both') &&
+              Boolean(this.pin) &&
+              verifyChallengeProof(this.pin, nonce, this.deviceId, msg.proof);
+            const permOk =
+              (this.passwordMode === 'permanent' || this.passwordMode === 'both') &&
+              Boolean(this.permanentPin) &&
+              verifyChallengeProof(this.permanentPin, nonce, this.deviceId, msg.proof);
+            if (tempOk || permOk) {
+              this.authFailures.delete(remoteKey);
               if (this.requireApproval && typeof this.onApproveSession === 'function') {
                 awaitingApproval = true;
                 session.sendJson({ type: MSG.AUTH_PENDING, message: '等待被控端确认允许连接...' });
@@ -1919,18 +2121,41 @@ export class HostAgent {
                 elevated: this.elevated,
                 privacyEnabled: this.privacyEnabled,
                 videoEncoder: this.videoEncoderAvailable,
+                videoCapabilities: this.videoCapabilities,
                 inputAcknowledgements: true,
                 lanEndpoints: this.getLanEndpoints(),
                 tunnelUrl: this.tunnelUrl || '',
+                mac: this.mac || '',
               });
             } else {
               failedAttempts += 1;
+              const windowMs = Math.max(this.authLockoutMs * 2, 120_000);
+              const prev = lockRec && (now - lockRec.lastFailAt < windowMs) ? lockRec : { count: 0, lastFailAt: now, lockedUntil: 0 };
+              prev.count += 1;
+              prev.lastFailAt = now;
+              if (prev.count >= this.maxAuthFailures) {
+                prev.lockedUntil = now + this.authLockoutMs;
+                prev.count = 0;
+              }
+              this.authFailures.set(remoteKey, prev);
+              if (prev.lockedUntil > now) {
+                const remainSec = Math.max(1, Math.ceil((prev.lockedUntil - now) / 1000));
+                session.sendJson({
+                  type: MSG.AUTH_ERROR,
+                  code: 'auth_locked',
+                  error: `密码错误次数过多，请 ${remainSec} 秒后再试`,
+                  retryAfterMs: prev.lockedUntil - now,
+                });
+                session.close();
+                return;
+              }
+              const left = Math.max(0, this.maxAuthFailures - prev.count);
               session.sendJson({
                 type: MSG.AUTH_ERROR,
                 error: '配对码校验失败，请检查设备 ID 与访问码',
-                attemptsRemaining: Math.max(0, 5 - failedAttempts),
+                attemptsRemaining: left,
               });
-              if (failedAttempts >= 5) {
+              if (failedAttempts >= this.maxAuthFailures) {
                 session.close();
               }
             }
@@ -1957,15 +2182,20 @@ export class HostAgent {
     };
 
     const applyCodec = (next) => {
-      const normalized = next === 'h264' ? 'h264' : 'jpeg';
-      if (normalized === 'h264' && this.videoOwner && this.videoOwner !== session) {
-        session.sendJson({ type: MSG.SCREEN_CONFIG, codec: 'jpeg', videoError: 'H.264 编码器正在服务另一个会话' });
+      const normalized = next === 'hevc' ? 'hevc' : next === 'h264' ? 'h264' : 'jpeg';
+      const isVideo = normalized === 'h264' || normalized === 'hevc';
+      if (isVideo && this.videoOwner && this.videoOwner !== session) {
+        session.sendJson({ type: MSG.SCREEN_CONFIG, codec: 'jpeg', videoError: '视频编码器正在服务另一个会话' });
         return;
       }
       if (normalized === streamConfig.codec) return;
       streamConfig.codec = normalized;
       lastHash = '';
-      if (normalized === 'h264') {
+      prevContentHash = '';
+      contentStableSince = 0;
+      refinedHash = '';
+      refinePending = false;
+      if (isVideo) {
         this.videoOwner = session;
         forceKeyPending = true;
       } else {
@@ -2067,7 +2297,7 @@ export class HostAgent {
         return;
       }
       const buffered = transport.getBufferedAmount();
-      const h264 = streamConfig.codec === 'h264';
+      const h264 = streamConfig.codec === 'h264' || streamConfig.codec === 'hevc';
       if (h264 && this.videoCapture) {
         // Let the previous encoder owner finish its last native request before handoff.
         capturing = true;
@@ -2086,11 +2316,6 @@ export class HostAgent {
         }
         if (h264Congested && buffered < 131072) {
           h264Congested = false;
-          // One recovery keyframe, at most once a second. Asking for one every
-          // time the queue drained below the threshold was self-defeating: the
-          // keyframe is the biggest frame, so it immediately refilled the queue,
-          // congested again, and produced another keyframe — a 79 Mbps storm that
-          // also starved the capture backend ("Screen capture timed out").
           const nowMs = Date.now();
           if (nowMs - lastRecoveryKeyAt > 1000) {
             lastRecoveryKeyAt = nowMs;
@@ -2103,6 +2328,7 @@ export class HostAgent {
           abrLevel += 1;
           abrStableTicks = 0;
           lastHash = '';
+          refinedHash = '';
         }
         scheduleNextFrame();
         return;
@@ -2130,6 +2356,68 @@ export class HostAgent {
         }
       }
 
+      // Idle lossless PNG refinement pass once motion pauses.
+      if (refinePending && streamConfig.idleRefine && prevContentHash && buffered < 262144) {
+        refinePending = false;
+        capturing = true;
+        try {
+          frameSeq += 1;
+          const eff = getEffectiveStreamParams();
+          const { meta, jpeg } = await this.captureBridge.captureFrame({
+            displayId: streamConfig.displayId,
+            scale: eff.scale,
+            maxWidth: eff.maxWidth || 0,
+            singleFrame: true,
+            separateCursor: Boolean(streamConfig.separateCursor),
+            cursorShapeId: lastCursorShapeId,
+            quality: 95,
+            lastHash: '',
+            seq: frameSeq,
+            allowDirty: false,
+            forceKey: false,
+            video: false,
+            videoCodec: streamConfig.codec,
+            chroma444: Boolean(streamConfig.chroma444),
+            refineLossless: true,
+            fps: eff.fps,
+            paceMs: 0,
+            roiX: streamConfig.roi ? streamConfig.roi.x : 0,
+            roiY: streamConfig.roi ? streamConfig.roi.y : 0,
+            roiW: streamConfig.roi ? streamConfig.roi.w : 0,
+            roiH: streamConfig.roi ? streamConfig.roi.h : 0,
+          });
+          if (streaming && meta && jpeg && jpeg.length > 0 && transport.isOpen()) {
+            const resolvedHash = meta.hash || prevContentHash;
+            refinedHash = resolvedHash;
+            prevContentHash = resolvedHash;
+            lastHash = resolvedHash;
+            transport.sendBinary(encodeBinaryEnvelope(FRAME_KIND.SCREEN, {
+              displayId: meta.displayId,
+              width: meta.width,
+              height: meta.height,
+              nativeWidth: meta.nativeWidth,
+              nativeHeight: meta.nativeHeight,
+              fullWidth: meta.fullWidth,
+              fullHeight: meta.fullHeight,
+              roi: meta.roi,
+              seq: meta.seq,
+              cursorX: meta.cursorX,
+              cursorY: meta.cursorY,
+              cursorShape: meta.cursorShape || undefined,
+              format: meta.format || 'png',
+              refined: true,
+              ts: Date.now(),
+            }, jpeg));
+          }
+        } catch {
+          // Keep regular streaming loop healthy if a refine frame fails.
+        } finally {
+          capturing = false;
+          scheduleNextFrame();
+        }
+        return;
+      }
+
       capturing = true;
       const startedAt = Date.now();
       try {
@@ -2139,6 +2427,14 @@ export class HostAgent {
         const capStart = Date.now();
         const sendForceKey = forceKeyPending;
         forceKeyPending = false;
+        const keepRefinedIdle = Boolean(refinedHash && refinedHash === lastHash && !sendForceKey);
+        const drainingForRefine = Boolean(
+          streamConfig.idleRefine &&
+          prevContentHash &&
+          contentStableSince > 0 &&
+          Date.now() - contentStableSince >= (wanSocket ? 360 : 180)
+        );
+        const requestHash = h264 && (rtcVideo || wanSocket) && !keepRefinedIdle && !drainingForRefine ? '' : lastHash;
         const request = this.captureBridge.captureFrame({
           displayId: streamConfig.displayId,
           scale: captureScale,
@@ -2147,12 +2443,15 @@ export class HostAgent {
           separateCursor: Boolean(streamConfig.separateCursor),
           cursorShapeId: lastCursorShapeId,
           quality: eff.quality,
-          // Keep the GOP advancing on a static desktop so a lost keyframe can recover.
-          lastHash: h264 && (rtcVideo || wanSocket) ? '' : lastHash,
+          // Keep the GOP advancing on a static desktop so a lost keyframe can recover,
+          // until the screen has already received its idle lossless refinement frame.
+          lastHash: requestHash,
           seq: frameSeq,
           allowDirty: Boolean(streamConfig.allowDirty),
           forceKey: sendForceKey,
-          video: streamConfig.codec === 'h264',
+          video: h264,
+          videoCodec: streamConfig.codec === 'hevc' ? 'hevc' : 'h264',
+          chroma444: Boolean(streamConfig.chroma444),
           fps: eff.fps,
           // Let the native side own the pacing; this loop just asks for frames.
           paceMs: Math.max(0, Math.round(1000 / Math.max(1, Math.min(30, eff.fps)))),
@@ -2165,6 +2464,20 @@ export class HostAgent {
         const { meta, jpeg } = await request;
         if (!streaming || (h264 && this.videoCapture.stop)) return;
         lastHash = meta.hash || '';
+        if (meta.hash) {
+          if (meta.hash !== prevContentHash) {
+            prevContentHash = meta.hash;
+            contentStableSince = Date.now();
+            refinedHash = '';
+            refinePending = false;
+          } else if (streamConfig.idleRefine && refinedHash !== meta.hash) {
+            const waitMs = wanSocket ? 520 : 320;
+            const bufLimit = wanSocket ? 131072 : 262144;
+            if (contentStableSince > 0 && Date.now() - contentStableSince >= waitMs && buffered < bufLimit) {
+              refinePending = true;
+            }
+          }
+        }
         if (meta.cursorShape && meta.cursorShape.id) {
           lastCursorShapeId = meta.cursorShape.id;
         }
@@ -2260,15 +2573,16 @@ export class HostAgent {
           });
         }
       } catch (err) {
-        // H.264 unavailable (e.g. ffmpeg missing) -> fall back to JPEG silently.
-        if (h264 && streaming && !this.videoCapture?.stop && streamConfig.codec === 'h264') {
+        // Video encoder unavailable (e.g. ffmpeg missing) -> fall back to JPEG silently.
+        if (h264 && streaming && !this.videoCapture?.stop && (streamConfig.codec === 'h264' || streamConfig.codec === 'hevc')) {
           streamConfig.codec = 'jpeg';
           releaseVideo();
           lastHash = '';
+          refinedHash = '';
           session.sendJson({
             type: MSG.SCREEN_CONFIG,
             codec: 'jpeg',
-            videoError: err?.message || 'h264 unavailable',
+            videoError: err?.message || 'video encoder unavailable',
           });
         }
         // Keep streaming loop alive on transient frame grab error
@@ -2294,6 +2608,34 @@ export class HostAgent {
           session.sendJson({ type: MSG.DISPLAYS_INFO, displays });
           return;
         }
+        case MSG.DISPLAY_MODE: {
+          if (!this.permissions.control) {
+            session.sendJson({ type: MSG.DISPLAY_MODE, ok: false, error: '未开启控制权限' });
+            return;
+          }
+          try {
+            const restore = Boolean(msg.restore) || !Number(msg.width) || !Number(msg.height);
+            const res = await this.native.setDisplayMode({
+              displayId: Number.isFinite(msg.displayId) ? Number(msg.displayId) : streamConfig.displayId,
+              width: Number(msg.width) || 0,
+              height: Number(msg.height) || 0,
+              restore,
+            });
+            this.displayModeModified = !restore && Boolean(res?.ok);
+            const displays = Array.isArray(res?.displays) && res.displays.length > 0
+              ? res.displays
+              : await this.refreshDisplays();
+            this.displays = displays;
+            lastHash = '';
+            refinedHash = '';
+            forceKeyPending = true;
+            session.sendJson({ type: MSG.DISPLAY_MODE, ...res, ok: res?.ok !== false });
+            session.sendJson({ type: MSG.DISPLAYS_INFO, displays });
+          } catch (err) {
+            session.sendJson({ type: MSG.DISPLAY_MODE, ok: false, error: err?.message || '分辨率切换失败' });
+          }
+          return;
+        }
         case MSG.SCREEN_START: {
           if (!this.permissions.view) return;
           if (typeof msg.displayId === 'number') streamConfig.displayId = msg.displayId;
@@ -2302,12 +2644,13 @@ export class HostAgent {
           if (typeof msg.quality === 'number') streamConfig.quality = msg.quality;
           if (typeof msg.auto === 'boolean') streamConfig.auto = msg.auto;
           if (typeof msg.allowDirty === 'boolean') streamConfig.allowDirty = msg.allowDirty;
+          if (typeof msg.chroma444 === 'boolean') streamConfig.chroma444 = msg.chroma444;
+          streamConfig.idleRefine = msg.idleRefine === true;
+          if (Number.isFinite(msg.clientMaxWidth)) {
+            streamConfig.clientMaxWidth = Math.max(0, Math.min(3840, Math.round(msg.clientMaxWidth)));
+          }
           if (typeof msg.codec === 'string') applyCodec(msg.codec);
           streamConfig.hiRes = Boolean(msg.hiRes);
-          // A previous session may have left a zoomed ROI behind. Keeping it
-          // meant the next client only received that sub-rectangle at the preset
-          // scale — it looked blurry no matter which quality was chosen, and cost
-          // far more bandwidth than the preset implied.
           streamConfig.roi = null;
           streamConfig.maxWidth = Number.isFinite(msg.maxWidth) ? Math.max(0, Math.min(3840, Math.round(msg.maxWidth))) : 0;
           streamConfig.singleFrame = Boolean(msg.singleFrame);
@@ -2317,9 +2660,13 @@ export class HostAgent {
           abrStableTicks = 0;
           abrCongestTicks = 0;
           lastHash = '';
+          prevContentHash = '';
+          contentStableSince = 0;
+          refinedHash = '';
+          refinePending = false;
           if (!streaming) {
             streaming = true;
-          startPacer();
+            startPacer();
             captureAndPush();
           }
           return;
@@ -2329,50 +2676,68 @@ export class HostAgent {
           if (typeof msg.displayId === 'number') {
             streamConfig.displayId = msg.displayId;
             lastHash = '';
+            refinedHash = '';
           }
           if (typeof msg.fps === 'number') streamConfig.fps = msg.fps;
           if (typeof msg.scale === 'number') {
             streamConfig.scale = msg.scale;
             lastHash = '';
+            refinedHash = '';
           }
           if (typeof msg.quality === 'number') {
             streamConfig.quality = msg.quality;
             lastHash = '';
+            refinedHash = '';
           }
           if (typeof msg.auto === 'boolean') {
             streamConfig.auto = msg.auto;
             abrLevel = 0;
             abrStableTicks = 0;
             lastHash = '';
+            refinedHash = '';
           }
           if (typeof msg.allowDirty === 'boolean') {
             streamConfig.allowDirty = msg.allowDirty;
             lastHash = '';
           }
+          if (typeof msg.chroma444 === 'boolean' && msg.chroma444 !== streamConfig.chroma444) {
+            streamConfig.chroma444 = msg.chroma444;
+            lastHash = '';
+            refinedHash = '';
+            forceKeyPending = true;
+          }
+          if (typeof msg.idleRefine === 'boolean') {
+            streamConfig.idleRefine = msg.idleRefine;
+            if (!streamConfig.idleRefine) refinePending = false;
+          }
+          if (Number.isFinite(msg.clientMaxWidth)) {
+            streamConfig.clientMaxWidth = Math.max(0, Math.min(3840, Math.round(msg.clientMaxWidth)));
+          }
           if (typeof msg.codec === 'string') applyCodec(msg.codec);
           if (msg.roi && typeof msg.roi.x === 'number') {
             streamConfig.roi = { x: msg.roi.x, y: msg.roi.y, w: msg.roi.w, h: msg.roi.h };
             lastHash = '';
+            refinedHash = '';
             forceKeyPending = true;
           } else if (msg.roi === null && streamConfig.roi !== null) {
             streamConfig.roi = null;
             lastHash = '';
+            refinedHash = '';
             forceKeyPending = true;
           }
           if (msg.forceKey === true) {
-            // A client that keeps asking for keyframes turns the stream into an
-            // all-I-frame one (each keyframe restarts the encoder), which is
-            // slower and much bigger for everyone. Honour at most one per second.
             const nowMs = Date.now();
             if (nowMs - lastForcedKeyAt > 1000) {
               lastForcedKeyAt = nowMs;
               forceKeyPending = true;
               lastHash = '';
+              refinedHash = '';
             }
           }
           if (typeof msg.hiRes === 'boolean' && msg.hiRes !== streamConfig.hiRes) {
             streamConfig.hiRes = msg.hiRes;
             lastHash = '';
+            refinedHash = '';
           }
           if (Number.isFinite(msg.maxWidth)) {
             streamConfig.maxWidth = Math.max(0, Math.min(3840, Math.round(msg.maxWidth)));
@@ -2384,6 +2749,7 @@ export class HostAgent {
             streamConfig.separateCursor = msg.separateCursor;
             lastCursorShapeId = 0;
             lastHash = '';
+            refinedHash = '';
           }
           return;
         }
@@ -2732,6 +3098,24 @@ export class HostAgent {
           } catch (err) {
             session.sendJson({ type: MSG.PHONE_RESULT, reqId: msg.reqId, op: 'stream_error', ok: false, error: err?.message || '连接手机投屏失败' });
           }
+          return;
+        }
+
+        case MSG.CHAT_SEND: {
+          const text = String(msg.text || '').trim().slice(0, 2000);
+          if (!text) return;
+          const payload = {
+            type: MSG.CHAT_MESSAGE,
+            id: msg.id || `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            from: 'remote',
+            sender: String(msg.sender || '控制端').slice(0, 64),
+            text,
+            ts: Number(msg.ts) || Date.now(),
+          };
+          for (const s of this.sessions) {
+            if (s.transport.isOpen()) s.sendJson(payload);
+          }
+          this.onChatMessage?.(payload);
           return;
         }
       }

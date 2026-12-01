@@ -1,4 +1,5 @@
 import { RemoteClient } from '../protocol/RemoteClient';
+import { ThemeColors, getTheme } from '../theme/Theme';
 
 interface QuickTermKey {
   label: string;
@@ -182,7 +183,9 @@ export struct TerminalPane {
   @Prop termId: string = 'term-hm';
   @Prop termStatus: string = 'connecting';
   @Prop @Watch('onOutputChanged') output: string = '';
+  @Prop isDark: boolean = false;
   client: RemoteClient | null = null;
+  private t(): ThemeColors { return getTheme(this.isDark); }
 
   onRestartShell: (shell: string) => void = () => {};
   onClearOutput: () => void = () => {};
@@ -206,24 +209,24 @@ export struct TerminalPane {
   build() {
     Column() {
       Row({ space: 8 }) {
-        Text('远程终端')
+        Text('终端')
           .fontSize(14)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#E2E8F0')
+          .fontColor(this.t().text)
         Text(this.termStatus)
           .fontSize(11)
-          .fontColor('#34D399')
-          .backgroundColor('#112D28')
+          .fontColor(this.t().ok)
+          .backgroundColor(this.t().bgSubtle)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(10)
+          .borderRadius(4)
 
         Blank()
 
         Button(this.shell === 'powershell' ? 'PS' : 'CMD')
           .height(30)
           .fontSize(11)
-          .backgroundColor('#1A2232')
-          .fontColor('#38BDF8')
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().text)
           .borderRadius(6)
           .onClick(() => {
             this.shell = this.shell === 'powershell' ? 'cmd' : 'powershell';
@@ -233,8 +236,8 @@ export struct TerminalPane {
         Button('清屏')
           .height(30)
           .fontSize(11)
-          .backgroundColor('#1A2232')
-          .fontColor('#94A3B8')
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().textMuted)
           .borderRadius(6)
           .onClick(() => {
             this.onClearOutput();
@@ -243,8 +246,8 @@ export struct TerminalPane {
         Button('重启')
           .height(30)
           .fontSize(11)
-          .backgroundColor('#1A2232')
-          .fontColor('#E2E8F0')
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().text)
           .borderRadius(6)
           .onClick(() => {
             this.onRestartShell(this.shell);
@@ -252,14 +255,14 @@ export struct TerminalPane {
       }
       .width('100%')
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-      .backgroundColor('#121824')
-      .border({ width: { bottom: 1 }, color: '#253147' })
+      .backgroundColor(this.t().bgSurface)
+      .border({ width: { bottom: 1 }, color: this.t().border })
 
       Scroll(this.scroller) {
-        Text(this.output.length > 0 ? this.output : '正在初始化远端伪终端...\n')
+        Text(this.output.length > 0 ? this.output : '正在初始化终端...\n')
           .fontSize(this.tier === 'phone' ? 12 : 13)
           .fontFamily('monospace')
-          .fontColor('#D1FAE5')
+          .fontColor('#E4E6EB')
           .width('100%')
           .padding(12)
           .copyOption(CopyOptions.LocalDevice)
@@ -267,7 +270,7 @@ export struct TerminalPane {
       .width('100%')
       .layoutWeight(1)
       .align(Alignment.TopStart)
-      .backgroundColor('#06090F')
+      .backgroundColor('#0B0C0E')
 
       Scroll() {
         Row({ space: 6 }) {
@@ -275,8 +278,8 @@ export struct TerminalPane {
             Button(item.label)
               .height(30)
               .fontSize(11)
-              .backgroundColor('#1A2232')
-              .fontColor('#E2E8F0')
+              .backgroundColor(this.t().bgSubtle)
+              .fontColor(this.t().text)
               .borderRadius(6)
               .onClick(() => {
                 this.client?.sendPtyInput(this.termId, item.seq);
@@ -288,13 +291,13 @@ export struct TerminalPane {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
-      .backgroundColor('#121824')
-      .border({ width: { top: 1 }, color: '#253147' })
+      .backgroundColor(this.t().bgSurface)
+      .border({ width: { top: 1 }, color: this.t().border })
 
       Row({ space: 8 }) {
         Text('>')
           .fontSize(14)
-          .fontColor('#38BDF8')
+          .fontColor(this.t().accent)
           .fontWeight(FontWeight.Bold)
 
         TextInput({
@@ -304,11 +307,11 @@ export struct TerminalPane {
           .layoutWeight(1)
           .height(38)
           .fontSize(13)
-          .fontColor('#E2E8F0')
-          .placeholderColor('#64748B')
-          .backgroundColor('#0B0F17')
+          .fontColor(this.t().text)
+          .placeholderColor(this.t().textDim)
+          .backgroundColor(this.t().bgInset)
           .borderRadius(8)
-          .border({ width: 1, color: '#253147' })
+          .border({ width: 1, color: this.t().border })
           .onChange((val: string) => {
             this.cmdLine = val;
           })
@@ -319,8 +322,8 @@ export struct TerminalPane {
         Button('执行')
           .height(38)
           .fontSize(13)
-          .backgroundColor('#38BDF8')
-          .fontColor('#082F49')
+          .backgroundColor(this.t().accent)
+          .fontColor('#FFFFFF')
           .borderRadius(8)
           .onClick(() => {
             this.sendCmd();
@@ -328,7 +331,7 @@ export struct TerminalPane {
       }
       .width('100%')
       .padding({ left: 10, right: 10, top: 6, bottom: 10 })
-      .backgroundColor('#121824')
+      .backgroundColor(this.t().bgSurface)
     }
     .width('100%')
     .height('100%')

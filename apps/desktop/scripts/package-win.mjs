@@ -117,6 +117,29 @@ for (const dep of Object.keys(agentPkg.dependencies || {})) {
 
 console.log(`Packaged ${visited.size} runtime npm modules + RemoteDeck.exe`);
 
+// DOS/ZIP timestamps cannot represent dates before 1980-01-01 (and Electron dist
+// ships files with 1980-01-01T00:00:00Z which shifts to 1979-12-31 in GMT+8/+X).
+const minZipTime = Date.UTC(1980, 0, 2);
+const maxZipTime = Date.UTC(2099, 11, 31);
+const clampTime = new Date();
+async function normalizeOutTimestamps(dir) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await normalizeOutTimestamps(full);
+    } else if (entry.isFile()) {
+      try {
+        const st = await fs.stat(full);
+        if (st.mtimeMs < minZipTime || st.mtimeMs > maxZipTime) {
+          await fs.utimes(full, clampTime, clampTime);
+        }
+      } catch {}
+    }
+  }
+}
+await normalizeOutTimestamps(outDir);
+
 // Keep the Windows guardian service pointed at the build we just wrote. It
 // otherwise keeps relaunching a stale copy from whatever path it was installed
 // with, which looks like "the new icon / UI never showed up". The installed

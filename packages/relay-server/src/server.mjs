@@ -3,7 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { MSG, buildIceServers } from '@remote-deck/shared';
+import {
+  DEFAULT_GITHUB_REPO,
+  MSG,
+  buildIceServers,
+  parseSha256Sums,
+  pickReleaseAssets,
+} from '@remote-deck/shared';
 import { createAccountStore, sendLoginCodeEmail } from './accounts.mjs';
 
 const MIME_TYPES = {
@@ -30,9 +36,78 @@ export function createRelayServer(options = {}) {
   const port = Number(options.port ?? 9600);
   const host = options.host ?? '0.0.0.0';
   const relaySecret = options.relaySecret ?? '';
+  const corsOrigin = options.corsOrigin ?? '*';
+  const publicDevices = Boolean(options.publicDevices);
   const webDistDir = options.webDistDir ? path.resolve(options.webDistDir) : null;
   const iceServers = buildIceServers(options.iceServers);
   const startedAt = Date.now();
+  const githubRepo = String(options.githubRepo ?? process.env.GITHUB_REPO ?? DEFAULT_GITHUB_REPO);
+  const githubApiBase = String(options.githubApiBase ?? 'https://api.github.com').replace(/\/+$/, '');
+  const updatesFetchImpl = options.updatesFetchImpl ?? fetch;
+  const updatesCacheTtlMs = Number(options.updatesCacheTtlMs ?? 300000);
+  let updatesCache = null;
+  let updatesCacheAt = 0;
+
+  async function fetchLatestReleaseMeta() {
+    const now = Date.now();
+    if (updatesCache && now - updatesCacheAt < updatesCacheTtlMs) {
+      return updatesCache;
+    }
+    try {
+      const res = await updatesFetchImpl(`${githubApiBase}/repos/${githubRepo}/releases/latest`, {
+        headers: {
+          'user-agent': 'RemoteDeck-Relay',
+          accept: 'application/vnd.github+json',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) {
+        throw new Error(`GitHub HTTP ${res.status}`);
+      }
+      const picked = pickReleaseAssets(await res.json(), githubRepo);
+      if (!picked || !picked.version) {
+        throw new Error('GitHub release metadata missing version');
+      }
+      if (picked.checksumsUrl) {
+        try {
+          const sumRes = await updatesFetchImpl(picked.checksumsUrl, {
+            headers: { 'user-agent': 'RemoteDeck-Relay' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (sumRes.ok) {
+            const sums = parseSha256Sums(await sumRes.text());
+            if (picked.windows?.name && sums[picked.windows.name]) {
+              picked.windows.sha256 = sums[picked.windows.name];
+            }
+            if (picked.harmony?.name && sums[picked.harmony.name]) {
+              picked.harmony.sha256 = sums[picked.harmony.name];
+            }
+          }
+        } catch {}
+      }
+      const payload = {
+        ok: true,
+        repo: picked.repo,
+        tag: picked.tag,
+        version: picked.version,
+        publishedAt: picked.publishedAt,
+        releaseUrl: picked.releaseUrl,
+        notes: picked.notes,
+        windows: picked.windows,
+        harmony: picked.harmony,
+      };
+      updatesCache = payload;
+      updatesCacheAt = Date.now();
+      return payload;
+    } catch (err) {
+      if (updatesCache) return updatesCache;
+      return {
+        ok: false,
+        repo: githubRepo,
+        error: err?.message || '无法获取最新版本信息',
+      };
+    }
+  }
   const accounts = createAccountStore({
     dataDir: options.dataDir ?? process.env.RELAY_DATA_DIR ?? '',
     secret: options.accountSecret ?? process.env.ACCOUNT_SECRET ?? '',
@@ -95,9 +170,9 @@ export function createRelayServer(options = {}) {
   }
 
   const httpServer = http.createServer(async (req, res) => {
-    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-origin', corsOrigin);
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
-    res.setHeader('access-control-allow-headers', 'Content-Type, Authorization');
+    res.setHeader('access-control-allow-headers', 'Content-Type, Authorization, X-Relay-Secret');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -248,18 +323,47 @@ export function createRelayServer(options = {}) {
       return;
     }
 
+    if (url.pathname === '/api/updates/latest' && req.method === 'GET') {
+      const payload = await fetchLatestReleaseMeta();
+      res.writeHead(payload.ok ? 200 : 502, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-cache',
+      });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
     if (url.pathname === '/api/devices') {
-      const list = Array.from(devices.values()).map((d) => ({
-        deviceId: d.deviceId,
-        deviceName: d.deviceName,
-        platform: d.platform,
-        capabilities: d.capabilities,
-        displays: d.displays,
-        lanEndpoints: d.lanEndpoints,
-        tunnelUrl: d.tunnelUrl || null,
-        online: d.controlWs.readyState === WebSocket.OPEN,
-        lastSeenAt: d.lastSeenAt,
-      }));
+      const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
+      const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
+      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const user = !publicDevices && !hasSecretAccess && token ? accounts.auth(token) : null;
+
+      let allowedIds = null;
+      if (!publicDevices && !hasSecretAccess) {
+        if (!user) {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ devices: [] }));
+          return;
+        }
+        allowedIds = new Set(
+          (user.devices || []).map((d) => (typeof d === 'string' ? d : d?.deviceId)).filter(Boolean),
+        );
+      }
+
+      const list = Array.from(devices.values())
+        .filter((d) => !allowedIds || allowedIds.has(d.deviceId))
+        .map((d) => ({
+          deviceId: d.deviceId,
+          deviceName: d.deviceName,
+          platform: d.platform,
+          capabilities: d.capabilities,
+          displays: d.displays,
+          lanEndpoints: d.lanEndpoints,
+          tunnelUrl: d.tunnelUrl || null,
+          online: d.controlWs.readyState === WebSocket.OPEN,
+          lastSeenAt: d.lastSeenAt,
+        }));
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ devices: list }));
       return;

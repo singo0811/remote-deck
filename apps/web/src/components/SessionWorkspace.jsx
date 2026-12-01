@@ -1,0 +1,946 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { FRAME_KIND, MSG } from '../lib/protocol.js';
+import { RemoteTransport } from '../lib/transport.js';
+import { RemoteAudioPlayer } from '../lib/audio.js';
+import { H264Player } from '../lib/video.js';
+import { captureCanvasThumbnail, saveDeviceThumbnail } from '../lib/addressbook.js';
+import { SessionToolbar } from './SessionToolbar.jsx';
+import { RemoteCanvas } from './RemoteCanvas.jsx';
+import { TerminalPanel } from './TerminalPanel.jsx';
+import { FilePanel } from './FilePanel.jsx';
+import { ChatDrawer } from './ChatDrawer.jsx';
+
+const QUALITY_PRESETS = {
+  auto: { fps: 24, scale: 1.0, quality: 86, auto: true },
+  eco: { fps: 12, scale: 0.6, quality: 65, auto: false },
+  balanced: { fps: 20, scale: 0.85, quality: 82, auto: false },
+  hd: { fps: 24, scale: 1.0, quality: 90, auto: false },
+  uhd: { fps: 24, scale: 1.0, quality: 95, auto: false },
+};
+
+export function SessionWorkspace({
+  tabId,
+  config,
+  tier,
+  isTouch,
+  desktopApi,
+  isActiveTab,
+  onGoHome,
+  onCloseSelf,
+  onStateChange,
+  onThumbnailSaved,
+  onBindAccount,
+}) {
+  const [connState, setConnState] = useState('connecting');
+  const [sessionInfo, setSessionInfo] = useState(null);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [toast, setToast] = useState('');
+  const [reconnectMsg, setReconnectMsg] = useState('');
+
+  const [activeTab, setActiveTab] = useState(config.initialTab || 'screen');
+  const [displays, setDisplays] = useState([]);
+  const [activeDisplayId, setActiveDisplayId] = useState(0);
+  const [qualityPreset, setQualityPreset] = useState('auto');
+  const [viewMode, setViewMode] = useState('fit');
+  const [hudPinned, setHudPinned] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [privacyEnabled, setPrivacyEnabled] = useState(false);
+  const [immersive, setImmersive] = useState(false);
+  const [clipSync, setClipSync] = useState(false);
+  const [codecMode, setCodecMode] = useState('jpeg');
+  const [h264Ready, setH264Ready] = useState(false);
+  const [clientCaps, setClientCaps] = useState({ h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '' });
+  const [hostCaps, setHostCaps] = useState({ h264: false, hevc: false, chroma444: false });
+  const [chroma444, setChroma444] = useState(false);
+  const [idleRefine, setIdleRefine] = useState(true);
+  const [sharpenEnabled, setSharpenEnabled] = useState(false);
+  const [matchDisplay, setMatchDisplay] = useState(false);
+  const [telemetry, setTelemetry] = useState({ rttMs: null, fps: 0, kbps: 0, channel: null });
+
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const chatOpenRef = useRef(false);
+
+  const [pointerLocked, setPointerLocked] = useState(false);
+  const [pointerLockTrigger, setPointerLockTrigger] = useState(0);
+  const [dropUploadProgress, setDropUploadProgress] = useState(null);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [recording, setRecording] = useState(false);
+
+  const recorderRef = useRef(null);
+  const recordedChunksRef = useRef([]);
+
+  const latestFrameRef = useRef(null);
+  const frameQueueRef = useRef([]);
+  const [frameTick, setFrameTick] = useState(0);
+  const framePaintRafRef = useRef(0);
+  const canvasElRef = useRef(null);
+  const lastThumbAtRef = useRef(0);
+
+  const ptyEventsRef = useRef([]);
+  const [ptyTick, setPtyTick] = useState(0);
+  const fsEventsRef = useRef([]);
+  const [fsTick, setFsTick] = useState(0);
+  const fsRootsRef = useRef([]);
+  const dropRootsWaitersRef = useRef([]);
+  const dropUploadAckRef = useRef(new Map());
+  const dropUploadCancelRef = useRef(false);
+  const downloadsRef = useRef(new Map());
+
+  const transportRef = useRef(null);
+  const audioRef = useRef(null);
+  const videoRef = useRef(null);
+  if (!videoRef.current && typeof window !== 'undefined') {
+    videoRef.current = new H264Player();
+  }
+
+  const audioEnabledRef = useRef(false);
+  const qualityPresetRef = useRef('auto');
+  const activeDisplayIdRef = useRef(0);
+  const clipSyncRef = useRef(false);
+  const codecModeRef = useRef('jpeg');
+  const h264ReadyRef = useRef(false);
+  const hostVideoRef = useRef(false);
+  const codecTouchedRef = useRef(false);
+  const clientCapsRef = useRef({ h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '' });
+  const hostCapsRef = useRef({ h264: false, hevc: false, chroma444: false });
+  const chroma444Ref = useRef(false);
+  const idleRefineRef = useRef(true);
+  const viewModeRef = useRef('fit');
+  const viewportPhysicalRef = useRef({ width: 0, height: 0 });
+  const resyncTimerRef = useRef(0);
+  const h264WatchdogRef = useRef(0);
+  const hiResRef = useRef(false);
+  const stageShellRef = useRef(null);
+  const utf8Decoder = useRef(new TextDecoder());
+
+  useEffect(() => { audioEnabledRef.current = audioEnabled; }, [audioEnabled]);
+  useEffect(() => { qualityPresetRef.current = qualityPreset; }, [qualityPreset]);
+  useEffect(() => { activeDisplayIdRef.current = activeDisplayId; }, [activeDisplayId]);
+  useEffect(() => { clipSyncRef.current = clipSync; }, [clipSync]);
+  useEffect(() => { codecModeRef.current = codecMode; }, [codecMode]);
+  useEffect(() => { chroma444Ref.current = chroma444; }, [chroma444]);
+  useEffect(() => { idleRefineRef.current = idleRefine; }, [idleRefine]);
+  useEffect(() => { viewModeRef.current = viewMode; }, [viewMode]);
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) setUnreadChat(0);
+  }, [chatOpen]);
+
+  const notify = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 2600);
+  };
+
+  const captureThumbnailNow = (force = false) => {
+    const devId = sessionInfo?.deviceId || config.deviceId;
+    if (!devId || !canvasElRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastThumbAtRef.current < 18000) return;
+    const url = captureCanvasThumbnail(canvasElRef.current);
+    if (url) {
+      lastThumbAtRef.current = now;
+      saveDeviceThumbnail(devId, url);
+      onThumbnailSaved?.();
+    }
+  };
+
+  const scheduleFramePaint = () => {
+    if (framePaintRafRef.current) return;
+    framePaintRafRef.current = window.requestAnimationFrame(() => {
+      framePaintRafRef.current = 0;
+      setFrameTick((n) => n + 1);
+      if (Date.now() - lastThumbAtRef.current > 18000) {
+        captureThumbnailNow(false);
+      }
+    });
+  };
+
+  const fallbackVideoCodec = (reason = 'timeout') => {
+    if (chroma444Ref.current) {
+      chroma444Ref.current = false;
+      setChroma444(false);
+      videoRef.current?.reset();
+      transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, chroma444: false, forceKey: true });
+      armH264Watchdog();
+      notify('当前环境不支持 4:4:4 解码，已切回 4:2:0 + 静止无损补强');
+      return;
+    }
+    if (codecModeRef.current === 'hevc') {
+      const next = (clientCapsRef.current.h264 && hostCapsRef.current.h264) ? 'h264' : 'jpeg';
+      codecModeRef.current = next;
+      setCodecMode(next);
+      videoRef.current?.reset();
+      transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, codec: next });
+      if (next === 'h264') armH264Watchdog();
+      notify(next === 'h264' ? 'HEVC 无画面或解码失败，已切回 H.264' : 'HEVC 不可用，已切回 JPEG');
+      return;
+    }
+    if (codecModeRef.current === 'h264') {
+      codecModeRef.current = 'jpeg';
+      setCodecMode('jpeg');
+      videoRef.current?.reset();
+      transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, codec: 'jpeg' });
+      notify(reason === 'error' ? 'H.264 解码失败，已自动切回 JPEG' : 'H.264 无画面，已自动切回 JPEG');
+    }
+  };
+
+  const armH264Watchdog = () => {
+    window.clearTimeout(h264WatchdogRef.current);
+    const startDecoded = videoRef.current?.decoded || 0;
+    h264WatchdogRef.current = window.setTimeout(() => {
+      h264WatchdogRef.current = 0;
+      if (codecModeRef.current !== 'h264' && codecModeRef.current !== 'hevc') return;
+      if ((videoRef.current?.decoded || 0) > startDecoded) return;
+      fallbackVideoCodec('timeout');
+    }, 3500);
+  };
+
+  const maybeAutoCodec = () => {
+    if (codecTouchedRef.current) return;
+    if (!h264ReadyRef.current || !hostVideoRef.current) return;
+    if (codecModeRef.current === 'h264' || codecModeRef.current === 'hevc') return;
+    codecModeRef.current = 'h264';
+    setCodecMode('h264');
+    transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, codec: 'h264' });
+    armH264Watchdog();
+  };
+
+  useEffect(() => {
+    let alive = true;
+    H264Player.capabilities().then((caps) => {
+      if (!alive) return;
+      clientCapsRef.current = caps;
+      setClientCaps(caps);
+      if (videoRef.current) {
+        if (caps.hevcCodec) videoRef.current.hevcCodec = caps.hevcCodec;
+        if (caps.hevc444Codec) videoRef.current.hevc444Codec = caps.hevc444Codec;
+      }
+      const ok = Boolean(caps.h264);
+      h264ReadyRef.current = ok;
+      setH264Ready(ok);
+      if (ok) maybeAutoCodec();
+    });
+    if (videoRef.current) {
+      videoRef.current.onError = () => {
+        fallbackVideoCodec('error');
+      };
+    }
+    return () => { alive = false; };
+  }, []);
+
+  const writeImageToLocalClipboard = async (base64, silent) => {
+    try {
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: 'image/png' });
+      if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        if (!silent) notify('已把远端图片复制到本机剪贴板');
+        return;
+      }
+    } catch {}
+    if (!silent) notify('远端剪贴板是一张图片（当前环境无法写入本机剪贴板）');
+  };
+
+  useEffect(() => {
+    const t = new RemoteTransport({
+      onStatus: ({ status, detail, channel }) => {
+        if (status === 'reconnecting') {
+          setConnState('reconnecting');
+          setReconnectMsg(detail || '正在自动重连...');
+          onStateChange?.(tabId, { status: 'reconnecting', channel });
+        } else if (status === 'connected') {
+          setReconnectMsg('');
+          setConnState('connected');
+          onStateChange?.(tabId, { status: 'connected', channel });
+        } else if (status === 'disconnected') {
+          setReconnectMsg('');
+          setConnState('disconnected');
+          setErrorMsg(detail || '连接已断开');
+          onStateChange?.(tabId, { status: 'disconnected' });
+        }
+      },
+      onTelemetry: (stats) => {
+        setTelemetry(stats);
+        onStateChange?.(tabId, { rttMs: stats.rttMs, channel: stats.channel });
+      },
+      onChannelUpgrade: (channel) => {
+        notify(`链路已升级为 ${channel === 'webrtc' ? 'WebRTC P2P' : channel}`);
+      },
+      onVideoDiscontinuity: () => videoRef.current?.reset(),
+      onAuthenticated: (authInfo, channel) => {
+        setReconnectMsg('');
+        setConnState('connected');
+        setSessionInfo({ ...authInfo, channel });
+        setDisplays(authInfo.displays || []);
+        const targetDisplay = authInfo.displays?.some((d) => d.id === activeDisplayIdRef.current)
+          ? activeDisplayIdRef.current
+          : (authInfo.displays?.[0]?.id ?? 0);
+        setActiveDisplayId(targetDisplay);
+        setPrivacyEnabled(Boolean(authInfo.privacyEnabled));
+        setErrorMsg('');
+        hostVideoRef.current = Boolean(authInfo.videoEncoder);
+        const hCaps = authInfo.videoCapabilities || {
+          h264: Boolean(authInfo.videoEncoder),
+          hevc: false,
+          chroma444: false,
+        };
+        hostCapsRef.current = hCaps;
+        setHostCaps(hCaps);
+        setMatchDisplay(false);
+
+        onStateChange?.(tabId, {
+          status: 'connected',
+          channel,
+          title: config.alias || authInfo.deviceName || config.deviceId || '远程主机',
+          deviceId: authInfo.deviceId,
+          deviceName: authInfo.deviceName,
+          mac: authInfo.mac || config.mac || '',
+          platform: authInfo.platform,
+          tunnelUrl: authInfo.tunnelUrl,
+        });
+        if (authInfo.deviceId) onBindAccount?.(authInfo.deviceId);
+
+        const preset = QUALITY_PRESETS[qualityPresetRef.current] || QUALITY_PRESETS.auto;
+        const fitWidth = viewModeRef.current === 'original' ? 0 : (viewportPhysicalRef.current.width || 0);
+        if (authInfo.permissions?.view !== false) {
+          t.sendJson({
+            type: MSG.SCREEN_START,
+            displayId: targetDisplay,
+            allowDirty: true,
+            separateCursor: true,
+            codec: codecModeRef.current === 'hevc' ? 'hevc' : codecModeRef.current === 'h264' ? 'h264' : 'jpeg',
+            chroma444: chroma444Ref.current,
+            idleRefine: idleRefineRef.current,
+            clientMaxWidth: fitWidth,
+            ...preset,
+          });
+        }
+        if (audioEnabledRef.current && authInfo.permissions?.audio !== false) {
+          t.sendJson({ type: MSG.AUDIO_START });
+        }
+        if (clipSyncRef.current && authInfo.permissions?.control !== false) {
+          t.sendJson({ type: MSG.CLIPBOARD_WATCH, enabled: true });
+        }
+        maybeAutoCodec();
+      },
+      onScreenFrame: (meta, jpegBytes) => {
+        if (meta?.video || meta?.unchanged) {
+          const item = { meta, jpegBytes: null };
+          if (!latestFrameRef.current) latestFrameRef.current = item;
+          frameQueueRef.current.push(item);
+          if (frameQueueRef.current.length > 24) frameQueueRef.current = frameQueueRef.current.slice(-24);
+          scheduleFramePaint();
+          return;
+        }
+        const frame = { meta, jpegBytes };
+        latestFrameRef.current = frame;
+        if (!meta?.dirty) {
+          frameQueueRef.current = [frame];
+        } else {
+          frameQueueRef.current.push(frame);
+          if (frameQueueRef.current.length > 24) {
+            frameQueueRef.current = frameQueueRef.current.slice(-24);
+            if (!resyncTimerRef.current) {
+              resyncTimerRef.current = window.setTimeout(() => {
+                resyncTimerRef.current = 0;
+                const tr = transportRef.current;
+                tr?.sendJson({ type: MSG.SCREEN_CONFIG, allowDirty: false });
+                window.setTimeout(() => tr?.sendJson({ type: MSG.SCREEN_CONFIG, allowDirty: true }), 120);
+              }, 1200);
+            }
+          }
+        }
+        scheduleFramePaint();
+      },
+      onAudioFrame: (meta, pcmBytes) => audioRef.current?.pushPcm16(meta, pcmBytes),
+      onVideoFrame: (meta, data) => videoRef.current?.push(meta, data),
+      onPtyOutput: (id, payload) => {
+        const text = utf8Decoder.current.decode(payload, { stream: true });
+        ptyEventsRef.current.push({ kind: 'output', id, text });
+        setPtyTick((n) => n + 1);
+      },
+      onFileDownloadChunk: (meta, payload) => {
+        const { transferId, fileName, done } = meta;
+        if (String(transferId || '').startsWith('dual-')) {
+          fsEventsRef.current.push({ kind: 'download_chunk', meta, payload });
+          setFsTick((n) => n + 1);
+          return;
+        }
+        let rec = downloadsRef.current.get(transferId);
+        if (!rec) {
+          rec = { fileName: fileName || 'download.bin', chunks: [] };
+          downloadsRef.current.set(transferId, rec);
+        }
+        if (payload.byteLength > 0) rec.chunks.push(new Uint8Array(payload));
+        if (done) {
+          downloadsRef.current.delete(transferId);
+          const blob = new Blob(rec.chunks);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = rec.fileName;
+          a.click();
+          URL.revokeObjectURL(url);
+          notify(`已下载: ${rec.fileName}`);
+        }
+      },
+      onMessage: (msg) => {
+        if (msg.type === MSG.DISPLAYS_INFO) {
+          setDisplays(msg.displays || []);
+        } else if (msg.type === MSG.DISPLAY_MODE) {
+          if (msg.ok) {
+            const restored = Boolean(msg.restored);
+            setMatchDisplay(!restored);
+            notify(restored ? '已恢复远端显示器原始分辨率' : `远端已切换为 ${msg.width}×${msg.height}`);
+          } else if (msg.error) {
+            notify(`分辨率适配失败: ${msg.error}`);
+          }
+        } else if (msg.type === MSG.SCREEN_CONFIG && msg.videoError) {
+          hostVideoRef.current = false;
+          chroma444Ref.current = false;
+          setChroma444(false);
+          codecModeRef.current = 'jpeg';
+          setCodecMode('jpeg');
+          notify('视频编码器不可用，已切换为 JPEG');
+        } else if (msg.type === MSG.PTY_OPENED) {
+          ptyEventsRef.current.push({ kind: 'opened', id: msg.id, mode: msg.mode });
+          setPtyTick((n) => n + 1);
+        } else if (msg.type === MSG.PTY_EXIT) {
+          ptyEventsRef.current.push({ kind: 'exit', id: msg.id, code: msg.code });
+          setPtyTick((n) => n + 1);
+        } else if (msg.type === MSG.FS_RESULT || msg.type === MSG.FS_ERROR) {
+          if (msg.op === 'roots' && Array.isArray(msg.roots)) {
+            fsRootsRef.current = msg.roots;
+            dropRootsWaitersRef.current.splice(0).forEach((fn) => fn(msg.roots));
+          }
+          if ((msg.op === 'upload_ack' || msg.op === 'upload_done') && msg.transferId && dropUploadAckRef.current.has(msg.transferId)) {
+            const resolve = dropUploadAckRef.current.get(msg.transferId);
+            dropUploadAckRef.current.delete(msg.transferId);
+            resolve(msg);
+          }
+          if (msg.type === MSG.FS_ERROR && dropUploadAckRef.current.size > 0) {
+            const pending = [...dropUploadAckRef.current.values()];
+            dropUploadAckRef.current.clear();
+            for (const resolve of pending) resolve({ ok: false, error: msg.error || '远端写入失败' });
+          }
+          fsEventsRef.current.push(msg);
+          setFsTick((n) => n + 1);
+        } else if (msg.type === MSG.CLIPBOARD_DATA) {
+          if (msg.watch) return;
+          const text = msg.text || '';
+          if (msg.imageBase64) {
+            void writeImageToLocalClipboard(msg.imageBase64, Boolean(msg.auto));
+            return;
+          }
+          if (text && navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(text).catch(() => {});
+            if (!msg.auto) notify('已拉取远端剪贴板到本地');
+            return;
+          }
+          if (!msg.auto) notify(text ? `远端剪贴板: ${text.slice(0, 40)}` : '远端剪贴板为空');
+        } else if (msg.type === MSG.CHAT_MESSAGE) {
+          const item = {
+            id: msg.id || `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            text: msg.text || '',
+            sender: msg.sender || '对方',
+            mine: msg.from !== 'host',
+            ts: msg.ts || Date.now(),
+          };
+          setChatMessages((prev) => {
+            if (prev.some((x) => x.id === item.id)) return prev;
+            return [...prev.slice(-199), item];
+          });
+          if (!chatOpenRef.current && msg.from === 'host') {
+            setUnreadChat((n) => n + 1);
+            notify(`新消息: ${item.text.slice(0, 32)}`);
+          }
+        }
+      },
+    });
+    transportRef.current = t;
+
+    t.connect({
+      mode: config.mode || 'auto',
+      serverUrl: config.serverUrl || '',
+      deviceId: config.deviceId || '',
+      pin: config.pin,
+      fallbackUrl: config.fallbackUrl || '',
+      lanCandidates: config.lanCandidates || [],
+      tunnelUrl: config.tunnelUrl || '',
+      relayUrl: config.relayUrl || '',
+    }).catch((err) => {
+      setConnState('disconnected');
+      setErrorMsg(err?.message || '连接失败');
+      onStateChange?.(tabId, { status: 'disconnected' });
+    });
+
+    return () => {
+      captureThumbnailNow(true);
+      try {
+        if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+          recorderRef.current.stop();
+        }
+      } catch {}
+      t.disconnect(true);
+      audioRef.current?.destroy();
+      videoRef.current?.reset();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconnectNonce]);
+
+  const handleToggleAudio = async () => {
+    if (!audioRef.current) audioRef.current = new RemoteAudioPlayer();
+    if (!audioEnabled) {
+      const ok = await audioRef.current.start();
+      if (!ok) { notify('当前环境不支持音频播放'); return; }
+      const opusOk = await RemoteAudioPlayer.supportedOpus();
+      transportRef.current?.sendJson({ type: MSG.AUDIO_START, codec: opusOk ? 'opus' : 'ima_adpcm' });
+      setAudioEnabled(true);
+    } else {
+      audioRef.current.stop();
+      transportRef.current?.sendJson({ type: MSG.AUDIO_STOP });
+      setAudioEnabled(false);
+    }
+  };
+
+  const handleDropFiles = async (fileList) => {
+    const t = transportRef.current;
+    if (!t || !fileList?.length) return;
+    let roots = fsRootsRef.current;
+    if (!roots || roots.length === 0) {
+      roots = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve([]), 4000);
+        dropRootsWaitersRef.current.push((r) => { clearTimeout(timer); resolve(r); });
+        t.sendJson({ type: MSG.FS_ROOTS, reqId: `drop-${Date.now()}` });
+      });
+    }
+    const targetDir = (roots.find((r) => /desktop|桌面/i.test(r.name || '')) || roots[0])?.path;
+    if (!targetDir) { notify('未能获取远端目标目录'); return; }
+
+    const CHUNK = 256 * 1024;
+    const filesArr = Array.from(fileList);
+    dropUploadCancelRef.current = false;
+    try {
+      for (let idx = 0; idx < filesArr.length; idx += 1) {
+        if (dropUploadCancelRef.current) break;
+        const file = filesArr[idx];
+        const transferId = `drop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        setDropUploadProgress({ fileName: file.name, sent: 0, total: file.size, index: idx + 1, count: filesArr.length });
+        const ackPromise = new Promise((resolve) => {
+          dropUploadAckRef.current.set(transferId, resolve);
+          setTimeout(() => {
+            if (dropUploadAckRef.current.has(transferId)) {
+              dropUploadAckRef.current.delete(transferId);
+              resolve(null);
+            }
+          }, 5000);
+        });
+        t.sendJson({ type: MSG.FS_UPLOAD_START, transferId, dirPath: targetDir, fileName: file.name, total: file.size, offset: 0 });
+        const ack = await ackPromise;
+        if (ack && ack.ok === false) { notify(`上传 ${file.name} 失败: ${ack.error || '远端拒绝'}`); continue; }
+        let offset = Number.isFinite(ack?.offset) ? ack.offset : 0;
+        const donePromise = new Promise((resolve) => {
+          dropUploadAckRef.current.set(transferId, resolve);
+          setTimeout(() => {
+            if (dropUploadAckRef.current.has(transferId)) {
+              dropUploadAckRef.current.delete(transferId);
+              resolve(null);
+            }
+          }, 15000);
+        });
+        while (offset < file.size || file.size === 0) {
+          if (dropUploadCancelRef.current) {
+            t.sendBinary(FRAME_KIND.FILE_UP, { transferId, done: true }, new Uint8Array(0));
+            return;
+          }
+          const buf = new Uint8Array(await file.slice(offset, offset + CHUNK).arrayBuffer());
+          offset += buf.byteLength;
+          const done = offset >= file.size;
+          t.sendBinary(FRAME_KIND.FILE_UP, { transferId, done }, buf);
+          setDropUploadProgress({ fileName: file.name, sent: offset, total: file.size, index: idx + 1, count: filesArr.length });
+          if (done) break;
+          while (t.bufferedAmount() > 4 * 1024 * 1024 && !dropUploadCancelRef.current) {
+            await new Promise((r) => setTimeout(r, 8));
+          }
+        }
+        await donePromise;
+        notify(`已上传 ${file.name}`);
+      }
+    } finally {
+      setDropUploadProgress(null);
+    }
+  };
+
+  const handleSyncClipboard = async () => {
+    try {
+      if (navigator.clipboard?.readText) {
+        const local = await navigator.clipboard.readText();
+        if (local) {
+          transportRef.current?.sendJson({ type: MSG.CLIPBOARD_SET, text: local });
+          notify('已推送剪贴板到远端');
+          return;
+        }
+      }
+    } catch {}
+    transportRef.current?.sendJson({ type: MSG.CLIPBOARD_GET });
+  };
+
+  const handleScreenshot = () => {
+    const canvas = canvasElRef.current;
+    if (!canvas || !canvas.width) {
+      notify('当前暂无画面可截图');
+      return;
+    }
+    try {
+      const a = document.createElement('a');
+      a.href = canvas.toDataURL('image/png');
+      a.download = `RemoteDeck-${sessionInfo?.deviceId || 'screen'}-${Date.now()}.png`;
+      a.click();
+      captureThumbnailNow(true);
+      notify('已保存 PNG 截图');
+    } catch {
+      notify('截图生成失败');
+    }
+  };
+
+  const handleToggleRecord = () => {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        setRecording(false);
+      }
+      return;
+    }
+    const canvas = canvasElRef.current;
+    if (!canvas || !canvas.width || typeof canvas.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+      notify('当前环境或画面暂不支持本地录屏');
+      return;
+    }
+    try {
+      const stream = canvas.captureStream(30);
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+        ? 'video/webm;codecs=vp9'
+        : MediaRecorder.isTypeSupported('video/webm')
+          ? 'video/webm'
+          : '';
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        recorderRef.current = null;
+        setRecording(false);
+        for (const track of stream.getTracks()) track.stop();
+        const chunks = recordedChunksRef.current.splice(0);
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `RemoteDeck-${sessionInfo?.deviceId || 'record'}-${Date.now()}.webm`;
+          a.click();
+          URL.revokeObjectURL(url);
+          notify('已保存本地录屏 (.webm)');
+        }
+      };
+      recorderRef.current = recorder;
+      recorder.start(1000);
+      setRecording(true);
+      notify('开始录制远程画面');
+    } catch {
+      setRecording(false);
+      notify('启动录屏失败');
+    }
+  };
+
+  const handleSendChat = (text) => {
+    const id = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    transportRef.current?.sendJson({ type: MSG.CHAT_SEND, id, sender: '控制端', text, ts: Date.now() });
+    setChatMessages((prev) => [...prev.slice(-199), { id, text, sender: '控制端', mine: true, ts: Date.now() }]);
+  };
+
+  const handleViewportSize = useCallback((vp) => {
+    if (!vp) return;
+    const prevW = viewportPhysicalRef.current.width;
+    viewportPhysicalRef.current = { width: vp.physicalWidth || 0, height: vp.physicalHeight || 0 };
+    if (viewModeRef.current === 'original') return;
+    if (Math.abs((vp.physicalWidth || 0) - prevW) >= 48 && transportRef.current) {
+      transportRef.current.sendJson({
+        type: MSG.SCREEN_CONFIG,
+        clientMaxWidth: vp.physicalWidth || 0,
+      });
+    }
+  }, []);
+
+  const handleToggleMatchDisplay = () => {
+    const t = transportRef.current;
+    if (!t) return;
+    if (!matchDisplay) {
+      const dpr = window.devicePixelRatio || 1;
+      const screenW = Math.round((window.screen?.width || 1920) * dpr);
+      const screenH = Math.round((window.screen?.height || 1080) * dpr);
+      const vpW = viewportPhysicalRef.current.width;
+      const vpH = viewportPhysicalRef.current.height;
+      const targetW = document.fullscreenElement || vpW < 640 ? screenW : Math.max(800, Math.min(screenW, vpW));
+      const targetH = document.fullscreenElement || vpH < 480 ? screenH : Math.max(600, Math.min(screenH, vpH));
+      t.sendJson({
+        type: MSG.DISPLAY_MODE,
+        displayId: activeDisplayIdRef.current,
+        width: targetW,
+        height: targetH,
+      });
+      notify(`正在适配远端分辨率 (${targetW}×${targetH})...`);
+    } else {
+      t.sendJson({
+        type: MSG.DISPLAY_MODE,
+        displayId: activeDisplayIdRef.current,
+        restore: true,
+      });
+    }
+  };
+
+  const permissions = sessionInfo?.permissions || { view: true, control: true, terminal: true, files: true, audio: true };
+  const effectiveTab = activeTab === 'split' && tier !== 'desktop' ? 'screen' : activeTab;
+
+  return (
+    <div ref={stageShellRef} className={`session-workspace ${isActiveTab ? '' : 'hidden'}`}>
+      <SessionToolbar
+        tier={tier}
+        pinned={hudPinned}
+        onTogglePin={() => setHudPinned((v) => !v)}
+        sessionInfo={sessionInfo}
+        telemetry={telemetry}
+        activeTab={effectiveTab}
+        onChangeTab={setActiveTab}
+        displays={displays}
+        activeDisplayId={activeDisplayId}
+        onChangeDisplay={(id) => {
+          setActiveDisplayId(id);
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, displayId: id });
+        }}
+        viewMode={viewMode}
+        onChangeViewMode={(nextMode) => {
+          viewModeRef.current = nextMode;
+          setViewMode(nextMode);
+          transportRef.current?.sendJson({
+            type: MSG.SCREEN_CONFIG,
+            clientMaxWidth: nextMode === 'original' ? 0 : (viewportPhysicalRef.current.width || 0),
+          });
+        }}
+        qualityPreset={qualityPreset}
+        onChangeQuality={(k) => {
+          setQualityPreset(k);
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, ...(QUALITY_PRESETS[k] || QUALITY_PRESETS.balanced) });
+        }}
+        codecMode={codecMode}
+        h264Ready={h264Ready}
+        clientCaps={clientCaps}
+        hostCaps={hostCaps}
+        onChangeCodec={(next) => {
+          codecTouchedRef.current = true;
+          let m = 'jpeg';
+          if (next === 'hevc' && clientCapsRef.current.hevc && hostCapsRef.current.hevc) {
+            m = 'hevc';
+          } else if (next === 'h264' && clientCapsRef.current.h264) {
+            m = 'h264';
+          }
+          if (m !== 'jpeg') armH264Watchdog();
+          codecModeRef.current = m;
+          setCodecMode(m);
+          videoRef.current?.reset();
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, codec: m });
+        }}
+        chroma444={chroma444}
+        onToggleChroma444={() => {
+          const next = !chroma444;
+          chroma444Ref.current = next;
+          setChroma444(next);
+          videoRef.current?.reset();
+          if (next && clientCapsRef.current.hevc_444 && hostCapsRef.current.hevc) {
+            codecTouchedRef.current = true;
+            codecModeRef.current = 'hevc';
+            setCodecMode('hevc');
+            armH264Watchdog();
+            transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, codec: 'hevc', chroma444: true, forceKey: true });
+            notify('已开启真彩 4:4:4 (HEVC 全色度)');
+            return;
+          }
+          if (codecModeRef.current !== 'jpeg') armH264Watchdog();
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, chroma444: next, forceKey: true });
+        }}
+        idleRefine={idleRefine}
+        onToggleIdleRefine={() => {
+          const next = !idleRefine;
+          idleRefineRef.current = next;
+          setIdleRefine(next);
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, idleRefine: next });
+        }}
+        sharpenEnabled={sharpenEnabled}
+        onToggleSharpen={() => setSharpenEnabled((v) => !v)}
+        matchDisplay={matchDisplay}
+        onToggleMatchDisplay={handleToggleMatchDisplay}
+        audioEnabled={audioEnabled}
+        onToggleAudio={handleToggleAudio}
+        privacyEnabled={privacyEnabled}
+        onTogglePrivacy={() => {
+          const next = !privacyEnabled;
+          transportRef.current?.sendJson({ type: MSG.PRIVACY_SET, enabled: next });
+          setPrivacyEnabled(next);
+        }}
+        clipSync={clipSync}
+        onToggleClipSync={() => {
+          const next = !clipSync;
+          setClipSync(next);
+          transportRef.current?.sendJson({ type: MSG.CLIPBOARD_WATCH, enabled: next });
+        }}
+        onSyncClipboard={handleSyncClipboard}
+        pointerLocked={pointerLocked}
+        onTogglePointerLock={() => setPointerLockTrigger((n) => n + 1)}
+        onSendHotkey={(vk, mods = {}) => {
+          transportRef.current?.sendJson({
+            type: MSG.INPUT_KEY,
+            action: 'tap',
+            vk,
+            ctrl: Boolean(mods.ctrl),
+            alt: Boolean(mods.alt),
+            shift: Boolean(mods.shift),
+            meta: Boolean(mods.meta),
+          });
+        }}
+        onScreenshot={handleScreenshot}
+        recording={recording}
+        onToggleRecord={handleToggleRecord}
+        chatOpen={chatOpen}
+        unreadChat={unreadChat}
+        onToggleChat={() => setChatOpen((v) => !v)}
+        onToggleFullscreen={() => {
+          const el = stageShellRef.current;
+          if (!el) return;
+          if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+          else el.requestFullscreen?.().catch(() => {});
+        }}
+        onGoHome={onGoHome}
+        onDisconnect={onCloseSelf}
+        permissions={permissions}
+      />
+
+      {reconnectMsg && (
+        <div className="ime-mode-chip" style={{ top: '56px' }}>
+          <span>{reconnectMsg}</span>
+        </div>
+      )}
+
+      {toast && (
+        <div className="ime-mode-chip" style={{ top: '92px' }}>
+          <span>{toast}</span>
+        </div>
+      )}
+
+      <div className="session-stage">
+        {connState === 'disconnected' ? (
+          <div className="modal-card" style={{ position: 'absolute', inset: 0, margin: 'auto', width: '360px', height: 'fit-content', zIndex: 28, textAlign: 'center' }}>
+            <div className="modal-header">
+              <span>{sessionInfo ? '远程连接已断开' : '连接未成功'}</span>
+            </div>
+            <div className="alert-error">{errorMsg || '与远程主机的连接已中断'}</div>
+            <div className="modal-foot">
+              <button type="button" className="btn-secondary" onClick={onCloseSelf}>关闭标签页</button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setErrorMsg('');
+                  setReconnectMsg('');
+                  setConnState('connecting');
+                  setReconnectNonce((n) => n + 1);
+                }}
+              >
+                重新连接
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {(effectiveTab === 'screen' || effectiveTab === 'split') && (
+          <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
+            <RemoteCanvas
+              tier={tier}
+              isTouch={isTouch}
+              transport={transportRef.current}
+              frameRef={latestFrameRef}
+              frameQueueRef={frameQueueRef}
+              frameTick={frameTick}
+              videoRef={videoRef}
+              canControl={permissions.control !== false}
+              viewMode={viewMode}
+              sharpenEnabled={sharpenEnabled}
+              onViewportSize={handleViewportSize}
+              canvasRefExternal={canvasElRef}
+              immersive={immersive}
+              onToggleImmersive={() => setImmersive((v) => !v)}
+              onDisconnect={onCloseSelf}
+              onZoomChange={(z) => { hiResRef.current = z > 1.8; }}
+              onDropFiles={handleDropFiles}
+              dropUploadProgress={dropUploadProgress}
+              onCancelDropUpload={() => { dropUploadCancelRef.current = true; }}
+              pointerLockTrigger={pointerLockTrigger}
+              onPointerLockChange={setPointerLocked}
+              onNotify={notify}
+            />
+          </div>
+        )}
+
+        {effectiveTab === 'split' && (
+          <div style={{ width: '44%', minWidth: '320px', borderLeft: '1px solid var(--border)', display: 'flex' }}>
+            <TerminalPanel
+              tier={tier}
+              transport={transportRef.current}
+              ptyEventsRef={ptyEventsRef}
+              ptyTick={ptyTick}
+              remotePlatform={sessionInfo?.platform}
+            />
+          </div>
+        )}
+
+        {effectiveTab === 'terminal' && (
+          <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
+            <TerminalPanel
+              tier={tier}
+              transport={transportRef.current}
+              ptyEventsRef={ptyEventsRef}
+              ptyTick={ptyTick}
+              remotePlatform={sessionInfo?.platform}
+            />
+          </div>
+        )}
+
+        {effectiveTab === 'files' && (
+          <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
+            <FilePanel
+              tier={tier}
+              transport={transportRef.current}
+              fsEventsRef={fsEventsRef}
+              fsTick={fsTick}
+              onNotify={notify}
+              desktopApi={desktopApi}
+            />
+          </div>
+        )}
+
+        <ChatDrawer
+          open={chatOpen}
+          onClose={() => setChatOpen(false)}
+          messages={chatMessages}
+          onSend={handleSendChat}
+          remoteTitle={sessionInfo?.deviceName || config.deviceId}
+        />
+      </div>
+    </div>
+  );
+}

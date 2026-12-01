@@ -1,17 +1,38 @@
 import electron from 'electron';
-const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, shell } = electron;
+const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, Notification, screen, shell } = electron;
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HostAgent } from '@remote-deck/host-agent';
+import { HostAgent, FileService } from '@remote-deck/host-agent';
+import { sendWakeOnLan } from '@remote-deck/shared';
 import { buildAppIconPng } from './tray-icon.mjs';
+import { DEFAULT_GITHUB_REPO, createDesktopUpdater } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDistDir = path.resolve(__dirname, '../../web/dist');
 const preloadPath = path.join(__dirname, 'preload.cjs');
 const isSmokeTest = process.argv.includes('--smoke-test') || process.env.REMOTEDECK_SMOKE_TEST === '1';
+
+function resolveDesktopVersion() {
+  for (const rel of ['../package.json', '../../../package.json']) {
+    try {
+      const p = path.resolve(__dirname, rel);
+      if (existsSync(p)) {
+        const ver = JSON.parse(readFileSync(p, 'utf8')).version;
+        if (ver) return String(ver).replace(/^v/i, '');
+      }
+    } catch {}
+  }
+  try {
+    return String(app.getVersion() || '0.0.0').replace(/^v/i, '');
+  } catch {
+    return '0.0.0';
+  }
+}
+
+const appVersion = resolveDesktopVersion();
 
 // Launched by the SYSTEM-session watchdog: let the native helper follow the
 // secure (lock-screen) desktop for capture and input injection.
@@ -29,6 +50,7 @@ const gotLock = isSmokeTest || isHeadlessInstance ? true : app.requestSingleInst
 const uiOnlyInstance = !isHeadlessInstance && !gotLock;
 
 let mainWindow = null;
+let sessionPillWindow = null;
 let tray = null;
 let agent = null;
 let reusedHostStatus = null;
@@ -68,6 +90,8 @@ async function refreshReusedStatus(port) {
   } catch {}
 }
 let isQuitting = false;
+let updater = null;
+let notifiedReadyVersion = '';
 let settingsPath = '';
 let desktopSettings = {
   relayUrl: '',
@@ -77,6 +101,10 @@ let desktopSettings = {
   tsnetAuthKey: '',
   requireApproval: false,
   autoRotatePin: false,
+  autoUpdate: true,
+  deviceName: '',
+  permanentPin: '',
+  passwordMode: 'both',
   tunnelToken: '',
   tunnelHostname: '',
   permissions: { view: true, control: true, terminal: true, files: true, audio: true },
@@ -406,51 +434,165 @@ async function saveSettings() {
   await fs.writeFile(settingsPath, JSON.stringify(desktopSettings, null, 2), 'utf8');
 }
 
+function syncSessionPill(status) {
+  if (isSmokeTest || isHeadlessInstance) return;
+  const activeCount = Number(status?.activeSessions || 0);
+  if (activeCount <= 0) {
+    if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+      sessionPillWindow.hide();
+    }
+    return;
+  }
+
+  if (!sessionPillWindow || sessionPillWindow.isDestroyed()) {
+    const area = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
+    const pillW = 360;
+    const pillH = 52;
+    sessionPillWindow = new BrowserWindow({
+      width: pillW,
+      height: pillH,
+      x: area.x + Math.round((area.width - pillW) / 2),
+      y: area.y + 12,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      skipTaskbar: true,
+      show: false,
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    sessionPillWindow.on('closed', () => {
+      sessionPillWindow = null;
+    });
+    sessionPillWindow.webContents.once('did-finish-load', () => {
+      if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+        sessionPillWindow.webContents.send('rd:host-status', currentStatus());
+      }
+    });
+    void sessionPillWindow.loadFile(path.join(__dirname, 'session-pill.html'));
+  } else {
+    sessionPillWindow.webContents.send('rd:host-status', status);
+  }
+
+  if (sessionPillWindow && !sessionPillWindow.isDestroyed() && !sessionPillWindow.isVisible()) {
+    sessionPillWindow.showInactive();
+  }
+}
+
+function broadcastUpdateState(st) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('rd:update-state', st);
+  }
+  refreshTrayMenu();
+  if (
+    !isSmokeTest &&
+    !isHeadlessInstance &&
+    st?.status === 'ready' &&
+    st.latestVersion &&
+    notifiedReadyVersion !== st.latestVersion &&
+    Notification.isSupported()
+  ) {
+    notifiedReadyVersion = st.latestVersion;
+    try {
+      const note = new Notification({
+        title: `RemoteDeck v${st.latestVersion} 已就绪`,
+        body: '点击查看并重启完成自动升级',
+      });
+      note.on('click', () => showMainWindow());
+      note.show();
+    } catch {}
+  }
+}
+
 function broadcastStatus(status) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('rd:host-status', status);
   }
+  syncSessionPill(status);
   refreshTrayMenu(status);
 }
 
 function refreshTrayMenu(status) {
   if (!tray) return;
   const st = status || currentStatus();
+  const up = updater?.getState();
+  const updateMenuItem =
+    up?.status === 'ready'
+      ? {
+          label: `重启升级到 v${up.latestVersion}`,
+          click: () => void updater?.installAndRestart(),
+        }
+      : up?.status === 'available'
+        ? {
+            label: `下载更新 (v${up.latestVersion})`,
+            click: () => void updater?.download(),
+          }
+        : up?.status === 'downloading'
+          ? {
+              label: `正在下载更新 ${up.progress}%`,
+              enabled: false,
+            }
+          : up?.status === 'checking'
+            ? {
+                label: '正在检查更新...',
+                enabled: false,
+              }
+            : {
+                label: `检查更新 (v${appVersion})`,
+                click: () => {
+                  showMainWindow();
+                  void updater?.check({ silent: false, autoDownload: Boolean(desktopSettings.autoUpdate) });
+                },
+              };
   const menu = Menu.buildFromTemplate([
     {
-      label: st ? `设备 ID: ${st.deviceId}` : 'RemoteDeck 运行中',
+      label: st ? `识别码: ${st.deviceId}` : 'RemoteDeck 运行中',
       enabled: false,
     },
     {
-      label: st ? `配对码: ${st.pin || '—'}` : '',
+      label: st ? `访问密码: ${st.pin || '-'}` : '',
       visible: Boolean(st),
       enabled: false,
     },
     { type: 'separator' },
     {
-      label: '打开 RemoteDeck 主界面',
+      label: '打开主界面',
       click: () => showMainWindow(),
     },
     {
-      label: '复制设备 ID 与配对码',
+      label: '复制连接信息',
       click: () => {
         if (st) {
-          clipboard.writeText(`设备ID: ${st.deviceId}\n配对码: ${st.pin}`);
+          clipboard.writeText(`识别码: ${st.deviceId}\n访问密码: ${st.pin}`);
         }
       },
     },
     {
-      label: st?.quickTunnelEnabled ? '关闭外网公网隧道' : '开启外网公网隧道 (Cloudflare)',
+      label: '刷新临时密码',
+      enabled: Boolean(agent || reusedHostStatus),
       click: async () => {
-        if (!agent) return;
-        desktopSettings.quickTunnel = !agent.enableQuickTunnel;
-        agent.setQuickTunnel(desktopSettings.quickTunnel);
-        await saveSettings();
+        if (agent) await agent.regeneratePin();
+        else if (reusedHostStatus) await callReusedHost('pin');
+      },
+    },
+    {
+      label: '断开全部远程连接',
+      visible: Boolean(st && st.activeSessions > 0),
+      click: async () => {
+        if (agent) agent.disconnectAllSessions();
+        else if (reusedHostStatus) await callReusedHost('disconnect-all');
       },
     },
     { type: 'separator' },
+    updateMenuItem,
     {
-      label: '退出 RemoteDeck',
+      label: '退出',
       click: () => {
         isQuitting = true;
         app.quit();
@@ -507,12 +649,36 @@ async function startHostAgent() {
       tsnetStateDir: path.join(path.dirname(identityPath), 'tsnet-state'),
       tunnelToken: desktopSettings.tunnelToken,
       tunnelHostname: desktopSettings.tunnelHostname,
+      deviceName: desktopSettings.deviceName || undefined,
+      permanentPin: desktopSettings.permanentPin || '',
+      passwordMode: desktopSettings.passwordMode || 'both',
       requireApproval: desktopSettings.requireApproval,
       autoRotatePin: desktopSettings.autoRotatePin,
       permissions: desktopSettings.permissions,
       configPath: identityPath,
       webDistDir,
       onStatusChange: (st) => broadcastStatus(st),
+      onChatMessage: (msg) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('rd:host-chat', msg);
+        }
+        const hiddenOrBlur =
+          !mainWindow ||
+          mainWindow.isDestroyed() ||
+          !mainWindow.isVisible() ||
+          mainWindow.isMinimized() ||
+          !mainWindow.isFocused();
+        if (!isSmokeTest && msg?.from === 'remote' && hiddenOrBlur && Notification.isSupported()) {
+          try {
+            const note = new Notification({
+              title: 'RemoteDeck 收到新消息',
+              body: `${msg.sender || '控制端'}: ${String(msg.text || '').slice(0, 120)}`,
+            });
+            note.on('click', () => showMainWindow());
+            note.show();
+          } catch {}
+        }
+      },
       onApproveSession: async ({ channel }) => {
         if (isSmokeTest) return true;
         const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
@@ -668,6 +834,113 @@ function registerIpc() {
     if (typeof next?.autoRotatePin === 'boolean') desktopSettings.autoRotatePin = next.autoRotatePin;
     await saveSettings();
     return currentStatus();
+  });
+  ipcMain.handle('rd:set-permanent-password', async (_ev, payload) => {
+    const nextPw = payload?.password;
+    const nextMode = payload?.mode;
+    if (nextPw !== undefined) {
+      desktopSettings.permanentPin = String(nextPw || '').trim();
+    }
+    if (nextMode && ['both', 'temp', 'permanent'].includes(nextMode)) {
+      desktopSettings.passwordMode = nextMode;
+    }
+    if (desktopSettings.passwordMode === 'permanent' && !desktopSettings.permanentPin) {
+      desktopSettings.passwordMode = 'both';
+    }
+    if (!agent && reusedHostStatus) {
+      await callReusedHost('security', {
+        permanentPassword: desktopSettings.permanentPin,
+        passwordMode: desktopSettings.passwordMode,
+      });
+    } else {
+      await agent?.setPermanentPassword(desktopSettings.permanentPin, desktopSettings.passwordMode);
+    }
+    await saveSettings();
+    return currentStatus();
+  });
+  ipcMain.handle('rd:set-device-name', async (_ev, name) => {
+    const clean = String(name || '').trim().slice(0, 64);
+    if (!clean) return currentStatus();
+    desktopSettings.deviceName = clean;
+    if (!agent && reusedHostStatus) {
+      await callReusedHost('security', { deviceName: clean });
+    } else {
+      await agent?.setDeviceName(clean);
+    }
+    await saveSettings();
+    return currentStatus();
+  });
+  ipcMain.handle('rd:send-wol', async (_ev, payload) => {
+    try {
+      return await sendWakeOnLan(payload?.mac, payload?.broadcast, payload?.port);
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Wake-on-LAN failed' };
+    }
+  });
+  ipcMain.handle('rd:send-host-chat', async (_ev, payload) => {
+    const text = String(payload?.text || '').trim();
+    if (!text) return null;
+    if (!agent && reusedHostStatus) {
+      const res = await callReusedHost('chat', { text, sender: payload?.sender });
+      return res?.message || null;
+    }
+    return agent?.sendHostChat(text, payload?.sender) || null;
+  });
+  ipcMain.handle('rd:disconnect-all-sessions', async () => {
+    if (!agent && reusedHostStatus) return await callReusedHost('disconnect-all');
+    return agent ? agent.disconnectAllSessions() : { ok: false, disconnected: 0 };
+  });
+  ipcMain.handle('rd:show-main-window', () => {
+    showMainWindow();
+    return true;
+  });
+  ipcMain.handle('rd:win-minimize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+  });
+  ipcMain.handle('rd:win-toggle-maximize', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+    return mainWindow.isMaximized();
+  });
+  ipcMain.handle('rd:win-close', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  });
+  ipcMain.handle('rd:win-is-maximized', () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()));
+
+  const localFiles = new FileService();
+  ipcMain.handle('rd:local-fs-roots', async () => localFiles.listRoots());
+  ipcMain.handle('rd:local-fs-list', async (_ev, dirPath) => localFiles.listDir(dirPath));
+  ipcMain.handle('rd:local-fs-mkdir', async (_ev, dirPath) => localFiles.mkdir(dirPath));
+  ipcMain.handle('rd:local-fs-rename', async (_ev, { oldPath, newPath }) => localFiles.rename(oldPath, newPath));
+  ipcMain.handle('rd:local-fs-delete', async (_ev, targetPath) => localFiles.remove(targetPath));
+  ipcMain.handle('rd:local-fs-read-chunk', async (_ev, { filePath, offset = 0, length = 65536 }) => {
+    const fh = await fs.open(filePath, 'r');
+    try {
+      const st = await fh.stat();
+      const readLen = Math.max(0, Math.min(Number(length) || 65536, st.size - offset));
+      const buf = Buffer.allocUnsafe(readLen);
+      const { bytesRead } = readLen > 0 ? await fh.read(buf, 0, readLen, offset) : { bytesRead: 0 };
+      return { ok: true, size: st.size, bytes: new Uint8Array(buf.subarray(0, bytesRead)) };
+    } finally {
+      await fh.close();
+    }
+  });
+  ipcMain.handle('rd:local-fs-write-chunk', async (_ev, { filePath, offset = 0, bytes, truncate = false }) => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    let fh;
+    try {
+      fh = await fs.open(filePath, truncate ? 'w' : 'r+');
+    } catch {
+      fh = await fs.open(filePath, 'w+');
+    }
+    try {
+      const buf = Buffer.from(bytes || []);
+      const { bytesWritten } = buf.length > 0 ? await fh.write(buf, 0, buf.length, offset) : { bytesWritten: 0 };
+      return { ok: true, written: bytesWritten };
+    } finally {
+      await fh.close();
+    }
   });
   ipcMain.handle('rd:set-privacy', async (_ev, enabled) => {
     try {
@@ -870,7 +1143,8 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('rd:get-auto-launch', () => {    if (!app.isPackaged) return false;
+  ipcMain.handle('rd:get-auto-launch', () => {
+    if (!app.isPackaged) return false;
     return Boolean(app.getLoginItemSettings().openAtLogin);
   });
   ipcMain.handle('rd:set-auto-launch', (_ev, enabled) => {
@@ -881,6 +1155,23 @@ function registerIpc() {
     }
     return false;
   });
+  ipcMain.handle('rd:update-get-state', () => updater?.getState() || null);
+  ipcMain.handle('rd:update-check', async () => {
+    if (!updater) return null;
+    return await updater.check({ silent: false, autoDownload: Boolean(desktopSettings.autoUpdate !== false) });
+  });
+  ipcMain.handle('rd:update-download', async () => (updater ? await updater.download() : null));
+  ipcMain.handle('rd:update-install', async () => (updater ? await updater.installAndRestart() : { ok: false, error: 'Updater not ready' }));
+  ipcMain.handle('rd:update-open-release', () => {
+    const url = updater?.getState()?.releaseUrl || `https://github.com/${DEFAULT_GITHUB_REPO}/releases`;
+    shell.openExternal(url);
+    return true;
+  });
+  ipcMain.handle('rd:update-set-auto', async (_ev, enabled) => {
+    desktopSettings.autoUpdate = Boolean(enabled);
+    await saveSettings();
+    return updater ? updater.setAutoUpdate(desktopSettings.autoUpdate) : null;
+  });
 }
 
 app.on('second-instance', () => {
@@ -889,6 +1180,28 @@ app.on('second-instance', () => {
 
 app.whenReady().then(async () => {
   await loadSettings();
+  updater = createDesktopUpdater({
+    repo: DEFAULT_GITHUB_REPO,
+    currentVersion: appVersion,
+    isPackaged: app.isPackaged,
+    tempDir: app.getPath('temp'),
+    autoUpdate: desktopSettings.autoUpdate !== false,
+    getRelayBaseUrl: () => {
+      const r = String(desktopSettings.relayUrl || '').trim();
+      if (!r) return 'https://miaosizhineng.online';
+      return r.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws$/i, '');
+    },
+    onStateChange: (st) => broadcastUpdateState(st),
+    onBeforeQuitForUpdate: async () => {
+      isQuitting = true;
+      if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+        sessionPillWindow.destroy();
+        sessionPillWindow = null;
+      }
+      await agent?.stop().catch(() => {});
+      app.quit();
+    },
+  });
   registerIpc();
   const status = await startHostAgent();
 
@@ -917,8 +1230,9 @@ app.whenReady().then(async () => {
     minWidth: 380,
     minHeight: 560,
     show: !isSmokeTest,
-    backgroundColor: '#0b0f17',
-    title: 'RemoteDeck · 远程桌面与多端工作台',
+    frame: process.platform !== 'win32',
+    backgroundColor: '#f4f5f7',
+    title: 'RemoteDeck',
     icon: iconImg,
     autoHideMenuBar: true,
     webPreferences: {
@@ -926,6 +1240,17 @@ app.whenReady().then(async () => {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  mainWindow.on('maximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('rd:win-maximized', true);
+    }
+  });
+  mainWindow.on('unmaximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('rd:win-maximized', false);
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -941,6 +1266,19 @@ app.whenReady().then(async () => {
   });
 
   await mainWindow.loadURL(`http://127.0.0.1:${status.lanPort}/`);
+
+  if (!isSmokeTest && !isHeadlessInstance) {
+    setTimeout(() => {
+      if (desktopSettings.autoUpdate !== false) {
+        void updater.check({ silent: true, autoDownload: true });
+      }
+    }, 8000).unref?.();
+    setInterval(() => {
+      if (desktopSettings.autoUpdate !== false) {
+        void updater.check({ silent: true, autoDownload: true });
+      }
+    }, 6 * 3600 * 1000).unref?.();
+  }
 
   if (isSmokeTest) {
     const check = await mainWindow.webContents.executeJavaScript(
@@ -963,6 +1301,10 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', async () => {
   isQuitting = true;
+  if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+    sessionPillWindow.destroy();
+    sessionPillWindow = null;
+  }
   if (agent) {
     await agent.stop().catch(() => {});
   }

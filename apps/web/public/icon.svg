@@ -1,33 +1,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0.35" y2="1">
-      <stop offset="0" stop-color="#38BDF8"/>
-      <stop offset="0.55" stop-color="#2563EB"/>
-      <stop offset="1" stop-color="#1E3A8A"/>
+    <linearGradient id="rdBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2870FF"/>
+      <stop offset="52%" stop-color="#165DFF"/>
+      <stop offset="100%" stop-color="#0E44C8"/>
     </linearGradient>
-    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#DCEBFF"/>
+    <linearGradient id="rdRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
     </linearGradient>
-    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#0EA5E9"/>
-      <stop offset="1" stop-color="#22D3EE"/>
+    <linearGradient id="rdBackDeck" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.22"/>
     </linearGradient>
+    <linearGradient id="rdFrontDeck" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EDF3FF"/>
+    </linearGradient>
+    <linearGradient id="rdCursor" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D64FF"/>
+      <stop offset="100%" stop-color="#0E44C8"/>
+    </linearGradient>
+    <filter id="rdShadow" x="-16%" y="-12%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#071C5E" flood-opacity="0.28"/>
+    </filter>
   </defs>
 
-  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <!-- Brand squircle plate -->
+  <rect width="512" height="512" rx="116" fill="url(#rdBg)"/>
+  <rect x="2" y="2" width="508" height="508" rx="114" fill="none" stroke="url(#rdRim)" stroke-width="4"/>
 
-  <!-- tilted console face: reads as a screen at any size -->
-  <g transform="translate(0 4)">
-    <path d="M118 176 L394 148 Q410 146 412 162 L420 330 Q422 348 404 350 L128 378 Q110 380 108 362 L100 194 Q98 178 118 176 Z"
-          fill="url(#face)"/>
-    <path d="M136 302 L386 276" stroke="#0EA5E9" stroke-opacity="0.35" stroke-width="14" stroke-linecap="round"/>
-    <path d="M158 336 L352 316" stroke="#0EA5E9" stroke-opacity="0.22" stroke-width="12" stroke-linecap="round"/>
-    <circle cx="330" cy="214" r="34" fill="url(#bar)"/>
-    <path d="M318 196 L350 214 L318 232 Z" fill="#FFFFFF"/>
-  </g>
+  <!-- Back remote host deck -->
+  <rect x="92" y="96" width="236" height="176" rx="34" fill="url(#rdBackDeck)" stroke="#FFFFFF" stroke-opacity="0.46" stroke-width="3"/>
+  <rect x="126" y="130" width="58" height="18" rx="9" fill="#FFFFFF" fill-opacity="0.74"/>
 
-  <!-- stand -->
-  <path d="M226 386 L282 381 L292 424 L216 430 Z" fill="#FFFFFF" fill-opacity="0.92"/>
-  <rect x="196" y="424" width="140" height="20" rx="10" fill="#FFFFFF" fill-opacity="0.92"/>
+  <!-- Front local control deck -->
+  <rect x="184" y="212" width="236" height="204" rx="36" fill="url(#rdFrontDeck)" filter="url(#rdShadow)"/>
+
+  <!-- Precision control pointer bridging front deck toward remote host -->
+  <path d="M260 264 L290 364 L311 329 L352 310 Z" fill="url(#rdCursor)" stroke="url(#rdCursor)" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

@@ -19,6 +19,7 @@ const CMD = {
   SYS_INFO: 0x0a,
   VIDEO_START: 0x0c,
   VIDEO_STOP: 0x0d,
+  DISPLAY_MODE: 0x0e,
   PTY_OPEN: 0x10,
   PTY_INPUT: 0x11,
   PTY_RESIZE: 0x12,
@@ -261,7 +262,7 @@ export class NativeBridge extends EventEmitter {
     return res.displays || [];
   }
 
-  captureFrame({ displayId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
+  captureFrame({ displayId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
     this.start();
     const reqId = this.#nextReqId();
     return new Promise((resolve, reject) => {
@@ -274,7 +275,7 @@ export class NativeBridge extends EventEmitter {
       try {
         this.#sendJson(CMD.CAPTURE, {
           reqId, displayId, scale, maxWidth, quality, lastHash, seq, allowDirty,
-          singleFrame, separateCursor, cursorShapeId, forceKey, video, fps, paceMs, roiX, roiY, roiW, roiH,
+          singleFrame, separateCursor, cursorShapeId, forceKey, video, videoCodec, chroma444, refineLossless, fps, paceMs, roiX, roiY, roiW, roiH,
         });
       } catch (err) {
         clearTimeout(timer);
@@ -283,6 +284,20 @@ export class NativeBridge extends EventEmitter {
         reject(err);
       }
     });
+  }
+
+  async setDisplayMode({ displayId = 0, width = 0, height = 0, restore = false } = {}) {
+    return await this.#requestJson(CMD.DISPLAY_MODE, {
+      displayId: Number(displayId) || 0,
+      width: Number(width) || 0,
+      height: Number(height) || 0,
+      restore: Boolean(restore),
+    }, 8000);
+  }
+
+  async restoreDisplayMode() {
+    if (!this.proc) return { ok: true, restored: true };
+    return await this.setDisplayMode({ restore: true });
   }
 
   stopVideo() {

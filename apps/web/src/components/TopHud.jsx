@@ -1,21 +1,21 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 const CHANNEL_LABEL = {
   lan: { text: '局域网', cls: 'badge-lan' },
   tailscale: { text: '组网', cls: 'badge-lan' },
-  tunnel: { text: '公网', cls: 'badge-relay' },
+  tunnel: { text: '隧道', cls: 'badge-relay' },
   webrtc: { text: '直连', cls: 'badge-p2p' },
-  relay: { text: '公网', cls: 'badge-relay' },
+  relay: { text: '中继', cls: 'badge-relay' },
 };
 
 const SYSTEM_SHORTCUTS = [
-  { label: 'Ctrl + Shift + Esc (任务管理器)', vk: 0x1b, mods: { ctrl: true, shift: true } },
-  { label: 'Ctrl + Alt + Del (安全选项)', vk: 0x2e, mods: { ctrl: true, alt: true } },
-  { label: 'Win + D (显示桌面)', vk: 68, mods: { meta: true } },
-  { label: 'Alt + Tab (切换窗口)', vk: 0x09, mods: { alt: true } },
-  { label: 'Win + R (运行命令)', vk: 82, mods: { meta: true } },
-  { label: 'Win + L (锁定电脑)', vk: 76, mods: { meta: true } },
-  { label: 'Win (开始菜单)', vk: 0x5b, mods: {} },
+  { label: '任务管理器', keys: 'Ctrl+Shift+Esc', vk: 0x1b, mods: { ctrl: true, shift: true } },
+  { label: '安全选项', keys: 'Ctrl+Alt+Del', vk: 0x2e, mods: { ctrl: true, alt: true } },
+  { label: '显示桌面', keys: 'Win+D', vk: 68, mods: { meta: true } },
+  { label: '切换窗口', keys: 'Alt+Tab', vk: 0x09, mods: { alt: true } },
+  { label: '运行命令', keys: 'Win+R', vk: 82, mods: { meta: true } },
+  { label: '锁定屏幕', keys: 'Win+L', vk: 76, mods: { meta: true } },
+  { label: '开始菜单', keys: 'Win', vk: 0x5b, mods: {} },
 ];
 
 export function TopHud({
@@ -34,8 +34,6 @@ export function TopHud({
   privacyEnabled,
   onTogglePrivacy,
   onToggleImmersive,
-  layoutOverride,
-  onChangeLayoutOverride,
   onSyncClipboard,
   clipSync,
   onToggleClipSync,
@@ -49,11 +47,28 @@ export function TopHud({
   onDisconnect,
   permissions,
 }) {
-  const [hotkeyOpen, setHotkeyOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState(''); // '' | 'hotkey' | 'more'
+  const actionsRef = useRef(null);
+
+  useEffect(() => {
+    if (!openMenu) return undefined;
+    const onDocDown = (e) => {
+      if (actionsRef.current && !actionsRef.current.contains(e.target)) {
+        setOpenMenu('');
+      }
+    };
+    document.addEventListener('pointerdown', onDocDown);
+    return () => document.removeEventListener('pointerdown', onDocDown);
+  }, [openMenu]);
 
   const ch = CHANNEL_LABEL[telemetry.channel || sessionInfo?.channel] || {
     text: '已连接',
     cls: 'badge-lan',
+  };
+
+  const switchTab = (tab) => {
+    setOpenMenu('');
+    onChangeTab(tab);
   };
 
   return (
@@ -65,9 +80,9 @@ export function TopHud({
           <span className={`link-badge ${ch.cls}`}>{ch.text}</span>
         </div>
         <div className="hud-metrics">
-          <span>{telemetry.rttMs != null ? `${telemetry.rttMs} ms` : '-- ms'}</span>
-          <span>{telemetry.fps} FPS</span>
-          {tier !== 'phone' && <span>{telemetry.kbps} kbps</span>}
+          <span>{telemetry.rttMs != null ? `${telemetry.rttMs}ms` : '--'}</span>
+          <span>{telemetry.fps}fps</span>
+          {tier !== 'phone' && <span>{telemetry.kbps}kbps</span>}
         </div>
       </div>
 
@@ -75,7 +90,7 @@ export function TopHud({
         <button
           type="button"
           className={`hud-tab ${activeTab === 'screen' ? 'active' : ''}`}
-          onClick={() => onChangeTab('screen')}
+          onClick={() => switchTab('screen')}
         >
           画面
         </button>
@@ -83,7 +98,7 @@ export function TopHud({
           <button
             type="button"
             className={`hud-tab ${activeTab === 'terminal' ? 'active' : ''}`}
-            onClick={() => onChangeTab('terminal')}
+            onClick={() => switchTab('terminal')}
           >
             终端
           </button>
@@ -92,7 +107,7 @@ export function TopHud({
           <button
             type="button"
             className={`hud-tab ${activeTab === 'files' ? 'active' : ''}`}
-            onClick={() => onChangeTab('files')}
+            onClick={() => switchTab('files')}
           >
             文件
           </button>
@@ -101,21 +116,21 @@ export function TopHud({
           <button
             type="button"
             className={`hud-tab ${activeTab === 'split' ? 'active' : ''}`}
-            onClick={() => onChangeTab('split')}
+            onClick={() => switchTab('split')}
           >
-            分屏工作台
+            分屏
           </button>
         )}
         <button
           type="button"
           className={`hud-tab ${activeTab === 'phones' ? 'active' : ''}`}
-          onClick={() => onChangeTab('phones')}
+          onClick={() => switchTab('phones')}
         >
-          手机镜像
+          手机
         </button>
       </nav>
 
-      <div className="hud-actions">
+      <div className="hud-actions" ref={actionsRef}>
         {displays.length > 1 && (
           <select
             className="compact-select"
@@ -125,7 +140,7 @@ export function TopHud({
           >
             {displays.map((d) => (
               <option key={d.id} value={d.id}>
-                屏 {d.id + 1} ({d.width}×{d.height})
+                屏 {d.id + 1} ({d.width}x{d.height})
               </option>
             ))}
           </select>
@@ -137,37 +152,24 @@ export function TopHud({
           onChange={(e) => onChangeQuality(e.target.value)}
           aria-label="画质档位"
         >
-          <option value="auto">智能自适应</option>
-          <option value="eco">省流 (4G)</option>
+          <option value="auto">自动</option>
+          <option value="eco">省流</option>
           <option value="balanced">均衡</option>
           <option value="hd">高清</option>
-          <option value="uhd">超清（原画）</option>
+          <option value="uhd">原画</option>
         </select>
-
-        {h264Ready && (
-          <select
-            className="compact-select"
-            value={codecMode}
-            onChange={(e) => onChangeCodec(e.target.value)}
-            title="H.264 编码可大幅降低带宽；不可用时自动回退 JPEG"
-            aria-label="编码格式"
-          >
-            <option value="jpeg">JPEG</option>
-            <option value="h264">H.264</option>
-          </select>
-        )}
 
         {permissions?.control !== false && (activeTab === 'screen' || activeTab === 'split') && onSendHotkey && (
           <div className="hud-hotkey-wrap">
             <button
               type="button"
-              className={`btn-ghost ${hotkeyOpen ? 'btn-active-pill' : ''}`}
-              onClick={() => setHotkeyOpen((v) => !v)}
-              title="向远端发送组合快捷键"
+              className={`btn-ghost ${openMenu === 'hotkey' ? 'btn-active-pill' : ''}`}
+              onClick={() => setOpenMenu((m) => (m === 'hotkey' ? '' : 'hotkey'))}
+              title="发送系统组合键"
             >
-              快捷键 ▾
+              快捷键
             </button>
-            {hotkeyOpen && (
+            {openMenu === 'hotkey' && (
               <div className="hud-hotkey-menu">
                 {SYSTEM_SHORTCUTS.map((sc) => (
                   <button
@@ -176,10 +178,11 @@ export function TopHud({
                     className="hud-hotkey-item"
                     onClick={() => {
                       onSendHotkey(sc.vk, sc.mods);
-                      setHotkeyOpen(false);
+                      setOpenMenu('');
                     }}
                   >
-                    {sc.label}
+                    <span>{sc.label}</span>
+                    <kbd>{sc.keys}</kbd>
                   </button>
                 ))}
               </div>
@@ -192,72 +195,128 @@ export function TopHud({
             type="button"
             className={`btn-ghost ${audioEnabled ? 'btn-active-pill' : ''}`}
             onClick={onToggleAudio}
-            title="开启/关闭远端系统声音"
+            title="系统声音"
           >
             {audioEnabled ? '声音开' : '声音'}
           </button>
         )}
 
-        {permissions?.control !== false && (
+        <div className="hud-more-wrap">
           <button
             type="button"
-            className={`btn-ghost ${privacyEnabled ? 'btn-active-pill' : ''}`}
-            onClick={onTogglePrivacy}
-            title="被控端防窥黑屏"
+            className={`btn-ghost ${openMenu === 'more' ? 'btn-active-pill' : ''}`}
+            onClick={() => setOpenMenu((m) => (m === 'more' ? '' : 'more'))}
           >
-            {privacyEnabled ? '防窥中' : '防窥'}
+            更多
           </button>
-        )}
+          {openMenu === 'more' && (
+            <div className="hud-more-menu">
+              {h264Ready && (
+                <button
+                  type="button"
+                  className="hud-more-item"
+                  onClick={() => {
+                    onChangeCodec(codecMode === 'h264' ? 'jpeg' : 'h264');
+                    setOpenMenu('');
+                  }}
+                >
+                  <span>视频编码</span>
+                  <span className="hud-more-state on">{codecMode === 'h264' ? 'H.264' : 'JPEG'}</span>
+                </button>
+              )}
 
-        {tier !== 'phone' && (
-          <select
-            className="compact-select"
-            value={layoutOverride}
-            onChange={(e) => onChangeLayoutOverride(e.target.value)}
-            aria-label="布局模式"
-          >
-            <option value="auto">自适应</option>
-            <option value="desktop">桌面布局</option>
-            <option value="tablet">平板布局</option>
-            <option value="phone">手机布局</option>
-          </select>
-        )}
+              {permissions?.control !== false && (
+                <button
+                  type="button"
+                  className="hud-more-item"
+                  onClick={() => {
+                    onTogglePrivacy();
+                    setOpenMenu('');
+                  }}
+                >
+                  <span>防窥黑屏</span>
+                  <span className={`hud-more-state ${privacyEnabled ? 'on' : ''}`}>
+                    {privacyEnabled ? '已开启' : '关闭'}
+                  </span>
+                </button>
+              )}
 
-        <button type="button" className="btn-ghost" onClick={onSyncClipboard} title="同步剪贴板">
-          {tier === 'phone' ? '剪贴' : '剪贴板'}
-        </button>
+              <button
+                type="button"
+                className="hud-more-item"
+                onClick={() => {
+                  onSyncClipboard();
+                  setOpenMenu('');
+                }}
+              >
+                <span>同步剪贴板</span>
+                <span className="hud-more-state">立即</span>
+              </button>
 
-        {permissions?.control !== false && (
-          <button
-            type="button"
-            className={`btn-ghost ${clipSync ? 'btn-active-pill' : ''}`}
-            onClick={onToggleClipSync}
-            title="开启后，被控端复制的内容会自动同步到本机"
-          >
-            {clipSync ? '剪贴同步中' : '剪贴同步'}
-          </button>
-        )}
+              {permissions?.control !== false && (
+                <button
+                  type="button"
+                  className="hud-more-item"
+                  onClick={() => {
+                    onToggleClipSync();
+                    setOpenMenu('');
+                  }}
+                >
+                  <span>自动剪贴同步</span>
+                  <span className={`hud-more-state ${clipSync ? 'on' : ''}`}>
+                    {clipSync ? '已开启' : '关闭'}
+                  </span>
+                </button>
+              )}
 
-        {permissions?.control !== false && tier === 'desktop' && (activeTab === 'screen' || activeTab === 'split') && onTogglePointerLock && (
-          <button
-            type="button"
-            className={`btn-ghost ${pointerLocked ? 'btn-active-pill' : ''}`}
-            onClick={onTogglePointerLock}
-            title="锁定鼠标为相对位移模式（适合 3D 游戏与视角旋转，按 Esc 退出）"
-          >
-            {pointerLocked ? '已锁鼠标' : '锁鼠标'}
-          </button>
-        )}
+              {permissions?.control !== false && tier === 'desktop' && (activeTab === 'screen' || activeTab === 'split') && onTogglePointerLock && (
+                <button
+                  type="button"
+                  className="hud-more-item"
+                  onClick={() => {
+                    onTogglePointerLock();
+                    setOpenMenu('');
+                  }}
+                >
+                  <span>相对鼠标锁定</span>
+                  <span className={`hud-more-state ${pointerLocked ? 'on' : ''}`}>
+                    {pointerLocked ? '已锁定' : '关闭'}
+                  </span>
+                </button>
+              )}
 
-        {activeTab === 'screen' && (
-          <button type="button" className="btn-ghost" onClick={onToggleImmersive} title="收起工具栏进入悬浮球沉浸模式">
-            沉浸
-          </button>
-        )}
+              <div className="hud-more-divider" />
 
-        <button type="button" className="btn-ghost" onClick={onToggleFullscreen} title="全屏/横屏">
-          {tier === 'phone' ? '横屏' : '全屏'}
-        </button>
+              {activeTab === 'screen' && (
+                <button
+                  type="button"
+                  className="hud-more-item"
+                  onClick={() => {
+                    setOpenMenu('');
+                    onToggleImmersive();
+                  }}
+                >
+                  <span>沉浸模式</span>
+                  <span className="hud-more-state">收起顶栏</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="hud-more-item"
+                onClick={() => {
+                  setOpenMenu('');
+                  onToggleFullscreen();
+                }}
+              >
+                <span>{tier === 'phone' ? '横屏全屏' : '全屏显示'}</span>
+                <span className="hud-more-state" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <span className="hud-sep" />
 
         <button type="button" className="btn-danger-ghost" onClick={onDisconnect}>
           断开

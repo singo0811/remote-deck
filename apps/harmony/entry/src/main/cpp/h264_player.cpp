@@ -39,6 +39,7 @@ struct DecoderImpl {
     OH_AVCodec* codec = nullptr;
     int32_t width = 0;
     int32_t height = 0;
+    bool isHevc = false;
     uint64_t generation = 0;
 
     std::deque<InputSlot> inputSlots;
@@ -147,16 +148,18 @@ void StopCodecOnlyLocked(DecoderImpl& s) {
     }
     s.width = 0;
     s.height = 0;
+    s.isHevc = false;
     s.hasError.store(false);
 }
 
-bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height) {
+bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height, bool isHevc) {
     if (s.window == nullptr || width <= 0 || height <= 0) {
         return false;
     }
     StopCodecOnlyLocked(s);
 
-    OH_AVCodec* codec = OH_VideoDecoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
+    const char* mime = isHevc ? OH_AVCODEC_MIMETYPE_VIDEO_HEVC : OH_AVCODEC_MIMETYPE_VIDEO_AVC;
+    OH_AVCodec* codec = OH_VideoDecoder_CreateByMime(mime);
     if (codec == nullptr) {
         return false;
     }
@@ -167,6 +170,7 @@ bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height) {
         nextGen = s.generation + 1;
         s.generation = nextGen;
         s.codec = codec;
+        s.isHevc = isHevc;
         s.waitingForKeyFrame = true;
         s.hasError.store(false);
     }
@@ -183,7 +187,7 @@ bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height) {
     }
 
     auto tryConfigure = [&](bool lowLatency) -> bool {
-        OH_AVFormat* fmt = OH_AVFormat_CreateVideoFormat(OH_AVCODEC_MIMETYPE_VIDEO_AVC, width, height);
+        OH_AVFormat* fmt = OH_AVFormat_CreateVideoFormat(mime, width, height);
         if (fmt == nullptr) {
             return false;
         }
@@ -233,14 +237,14 @@ H264DecoderEngine::~H264DecoderEngine() {
     Destroy();
 }
 
-bool H264DecoderEngine::Init(const std::string& surfaceIdStr, int32_t width, int32_t height) {
+bool H264DecoderEngine::Init(const std::string& surfaceIdStr, int32_t width, int32_t height, bool isHevc) {
     DecoderImpl& s = State();
     std::lock_guard<std::mutex> apiLock(s.apiMu);
     if (surfaceIdStr.empty()) {
         return false;
     }
     if (s.window != nullptr && s.surfaceIdStr == surfaceIdStr && s.codec != nullptr &&
-        s.width == width && s.height == height && !s.hasError.load()) {
+        s.width == width && s.height == height && s.isHevc == isHevc && !s.hasError.load()) {
         return true;
     }
 
@@ -265,12 +269,12 @@ bool H264DecoderEngine::Init(const std::string& surfaceIdStr, int32_t width, int
     }
 
     if (width > 0 && height > 0) {
-        return ConfigureAndStartLocked(s, width, height);
+        return ConfigureAndStartLocked(s, width, height, isHevc);
     }
     return true;
 }
 
-int32_t H264DecoderEngine::PushFrame(const uint8_t* data, size_t len, int64_t ptsUs, bool isKey, int32_t width, int32_t height) {
+int32_t H264DecoderEngine::PushFrame(const uint8_t* data, size_t len, int64_t ptsUs, bool isKey, int32_t width, int32_t height, bool isHevc) {
     if (data == nullptr || len == 0) {
         return 1;
     }
@@ -280,14 +284,14 @@ int32_t H264DecoderEngine::PushFrame(const uint8_t* data, size_t len, int64_t pt
         return -1; // XComponent surface not bound yet
     }
 
-    bool needReconfig = (s.codec == nullptr) || s.hasError.load() ||
+    bool needReconfig = (s.codec == nullptr) || s.hasError.load() || (s.isHevc != isHevc) ||
                         (width > 0 && height > 0 && (width != s.width || height != s.height));
     if (needReconfig) {
         if (!isKey || width <= 0 || height <= 0) {
             // Wait safely for next IDR keyframe when resolution changed or recovering from error.
             return 1;
         }
-        if (!ConfigureAndStartLocked(s, width, height)) {
+        if (!ConfigureAndStartLocked(s, width, height, isHevc)) {
             return 0;
         }
     }

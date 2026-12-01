@@ -1,0 +1,266 @@
+/**
+ * Unified release helper for RemoteDeck (bump versions, build Win + Harmony artifacts, compute SHA-256, publish GitHub Release).
+ *
+ * Usage:
+ *   node scripts/release.mjs --bump 1.2.0
+ *   node scripts/release.mjs --build
+ *   node scripts/release.mjs --publish [--notes "..."] [--notes-file path]
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const GITHUB_REPO = 'singo0811/remote-deck';
+
+const PACKAGE_JSON_PATHS = [
+  'package.json',
+  'apps/desktop/package.json',
+  'apps/web/package.json',
+  'packages/cli/package.json',
+  'packages/host-agent/package.json',
+  'packages/mcp-server/package.json',
+  'packages/relay-server/package.json',
+  'packages/shared/package.json',
+];
+
+function parseArgs(argv) {
+  const opts = {
+    bump: '',
+    build: false,
+    publish: false,
+    allowUnsignedHap: false,
+    notes: '',
+    notesFile: '',
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--bump' && argv[i + 1]) {
+      opts.bump = argv[++i];
+    } else if (a.startsWith('--bump=')) {
+      opts.bump = a.slice('--bump='.length);
+    } else if (a === '--build') {
+      opts.build = true;
+    } else if (a === '--publish') {
+      opts.publish = true;
+    } else if (a === '--allow-unsigned-hap') {
+      opts.allowUnsignedHap = true;
+    } else if (a === '--notes' && argv[i + 1]) {
+      opts.notes = argv[++i];
+    } else if (a.startsWith('--notes=')) {
+      opts.notes = a.slice('--notes='.length);
+    } else if (a === '--notes-file' && argv[i + 1]) {
+      opts.notesFile = argv[++i];
+    } else if (a.startsWith('--notes-file=')) {
+      opts.notesFile = a.slice('--notes-file='.length);
+    }
+  }
+  return opts;
+}
+
+function runCmd(cmd, args, cwd = repoRoot) {
+  console.log(`\n> ${cmd} ${args.join(' ')}`);
+  const isWin = process.platform === 'win32';
+  const res = isWin
+    ? spawnSync('cmd.exe', ['/d', '/s', '/c', cmd, ...args], { cwd, stdio: 'inherit' })
+    : spawnSync(cmd, args, { cwd, stdio: 'inherit' });
+  if (res.status !== 0) {
+    throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(' ')}`);
+  }
+}
+
+async function readVersion() {
+  const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8'));
+  return String(pkg.version || '1.0.0').trim();
+}
+
+function computeHarmonyVersionCode(semver) {
+  const m = semver.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) {
+    throw new Error(`Invalid semver "${semver}". Expected x.y.z (e.g. 1.2.0)`);
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  return major * 1000000 + minor * 1000 + patch;
+}
+
+async function bumpVersions(nextVersion) {
+  const versionCode = computeHarmonyVersionCode(nextVersion);
+
+  for (const rel of PACKAGE_JSON_PATHS) {
+    const abs = path.join(repoRoot, rel);
+    const raw = await fs.readFile(abs, 'utf8');
+    const json = JSON.parse(raw);
+    json.version = nextVersion;
+    await fs.writeFile(abs, `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+    console.log(`Updated ${rel} -> ${nextVersion}`);
+  }
+
+  const appJson5Path = path.join(repoRoot, 'apps/harmony/AppScope/app.json5');
+  const appJson5 = JSON.parse(await fs.readFile(appJson5Path, 'utf8'));
+  appJson5.app.versionName = nextVersion;
+  appJson5.app.versionCode = versionCode;
+  await fs.writeFile(appJson5Path, `${JSON.stringify(appJson5, null, 2)}\n`, 'utf8');
+  console.log(`Updated apps/harmony/AppScope/app.json5 -> versionName=${nextVersion}, versionCode=${versionCode}`);
+
+  const updaterEtsPath = path.join(repoRoot, 'apps/harmony/entry/src/main/ets/protocol/Updater.ets');
+  if (existsSync(updaterEtsPath)) {
+    const etsRaw = await fs.readFile(updaterEtsPath, 'utf8');
+    const updated = etsRaw.replace(
+      /export const CURRENT_VERSION: string = '[^']*';/,
+      `export const CURRENT_VERSION: string = '${nextVersion}';`,
+    );
+    await fs.writeFile(updaterEtsPath, updated, 'utf8');
+    console.log(`Updated apps/harmony/entry/src/main/ets/protocol/Updater.ets -> ${nextVersion}`);
+  }
+}
+
+async function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fh = await fs.open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+      if (bytesRead <= 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+  } finally {
+    await fh.close();
+  }
+  return hash.digest('hex').toLowerCase();
+}
+
+async function buildArtifacts(version, allowUnsignedHap) {
+  const installersDir = path.join(repoRoot, 'dist/installers');
+  await fs.mkdir(installersDir, { recursive: true });
+
+  runCmd('npm', ['run', 'build:native']);
+  runCmd('npm', ['run', 'build']);
+  runCmd('node', ['apps/desktop/scripts/package-win.mjs']);
+  runCmd('node', ['apps/desktop/scripts/make-installer.mjs']);
+
+  const setupZip = path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.zip`);
+  if (!existsSync(setupZip)) {
+    throw new Error(`Expected setup archive missing at ${setupZip}`);
+  }
+
+  const portableDir = path.join(repoRoot, 'dist/RemoteDeck-win32-x64');
+  const portableZip = path.join(installersDir, `RemoteDeck-${version}-win-x64.zip`);
+  await fs.rm(portableZip, { force: true });
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-Command',
+      `$ErrorActionPreference = 'Stop'; Compress-Archive -Path '${portableDir}\\*' -DestinationPath '${portableZip}' -CompressionLevel Optimal`,
+    ],
+    { stdio: 'inherit' },
+  );
+  if (!existsSync(portableZip)) {
+    throw new Error(`Expected portable archive missing at ${portableZip}`);
+  }
+
+  runCmd('node', ['apps/harmony/scripts/build-hap.mjs']);
+  const signedHap = path.join(repoRoot, 'dist/RemoteDeck-harmony/RemoteDeck-entry-default-signed.hap');
+  const unsignedHap = path.join(repoRoot, 'dist/RemoteDeck-harmony/RemoteDeck-entry-default-unsigned.hap');
+  const hapOut = path.join(installersDir, `RemoteDeck-${version}-harmony.hap`);
+
+  if (existsSync(signedHap)) {
+    await fs.copyFile(signedHap, hapOut);
+    console.log(`Copied signed HarmonyOS HAP -> ${hapOut}`);
+  } else if (allowUnsignedHap && existsSync(unsignedHap)) {
+    await fs.copyFile(unsignedHap, hapOut);
+    console.warn(`WARNING: Signed HAP missing; copied unsigned HAP -> ${hapOut}`);
+  } else {
+    throw new Error(`Signed HarmonyOS HAP missing at ${signedHap}. Configure signing in DevEco Studio or pass --allow-unsigned-hap.`);
+  }
+
+  const releaseFiles = [
+    `RemoteDeck-${version}-Setup-win-x64.zip`,
+    `RemoteDeck-${version}-win-x64.zip`,
+    `RemoteDeck-${version}-harmony.hap`,
+  ];
+  const lines = [];
+  for (const name of releaseFiles) {
+    const abs = path.join(installersDir, name);
+    const digest = await sha256File(abs);
+    const st = await fs.stat(abs);
+    lines.push(`${digest}  ${name}`);
+    console.log(`SHA256 ${name} (${st.size} bytes): ${digest}`);
+  }
+  const sumsPath = path.join(installersDir, 'SHA256SUMS.txt');
+  await fs.writeFile(sumsPath, `${lines.join('\n')}\n`, 'utf8');
+  console.log(`Wrote checksums -> ${sumsPath}`);
+}
+
+async function publishRelease(version, { notes, notesFile }) {
+  const installersDir = path.join(repoRoot, 'dist/installers');
+  const tag = `v${version}`;
+  const assets = [
+    path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.zip`),
+    path.join(installersDir, `RemoteDeck-${version}-win-x64.zip`),
+    path.join(installersDir, `RemoteDeck-${version}-harmony.hap`),
+    path.join(installersDir, 'SHA256SUMS.txt'),
+  ];
+  for (const file of assets) {
+    if (!existsSync(file)) {
+      throw new Error(`Release asset missing: ${file}. Run "node scripts/release.mjs --build" first.`);
+    }
+  }
+
+  const checkExisting = spawnSync('gh', ['release', 'view', tag, '--repo', GITHUB_REPO], {
+    cwd: repoRoot,
+    stdio: 'ignore',
+  });
+
+  if (checkExisting.status === 0) {
+    console.log(`Release ${tag} already exists on GitHub; uploading assets with --clobber...`);
+    runCmd('gh', ['release', 'upload', tag, ...assets, '--repo', GITHUB_REPO, '--clobber']);
+    if (notesFile) {
+      runCmd('gh', ['release', 'edit', tag, '--repo', GITHUB_REPO, '--title', `RemoteDeck ${version}`, '--notes-file', notesFile]);
+    } else if (notes) {
+      runCmd('gh', ['release', 'edit', tag, '--repo', GITHUB_REPO, '--title', `RemoteDeck ${version}`, '--notes', notes]);
+    }
+    return;
+  }
+
+  const args = ['release', 'create', tag, ...assets, '--repo', GITHUB_REPO, '--title', `RemoteDeck ${version}`];
+  if (notesFile) {
+    args.push('--notes-file', notesFile);
+  } else {
+    args.push('--notes', notes || `RemoteDeck ${version}`);
+  }
+  runCmd('gh', args);
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (!opts.bump && !opts.build && !opts.publish) {
+    console.log('Usage: node scripts/release.mjs [--bump x.y.z] [--build] [--publish] [--notes "..."] [--notes-file path]');
+    process.exit(1);
+  }
+
+  if (opts.bump) {
+    await bumpVersions(opts.bump);
+  }
+  const version = await readVersion();
+  if (opts.build) {
+    await buildArtifacts(version, opts.allowUnsignedHap);
+  }
+  if (opts.publish) {
+    await publishRelease(version, opts);
+  }
+}
+
+main().catch((err) => {
+  console.error(err?.stack || err?.message || err);
+  process.exit(1);
+});

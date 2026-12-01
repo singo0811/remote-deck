@@ -3,6 +3,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { scanBarcode } from '@kit.ScanKit';
 import {
+  DEFAULT_SERVER,
   PhoneShareStatus,
   RecentDeviceItem,
   RemoteDeviceInfo,
@@ -11,6 +12,8 @@ import {
 } from '../protocol/Protocol';
 import { TsnetPeer, TsnetStatus, emptyTsnetStatus } from '../protocol/TsnetClient';
 import { AccountPane } from './AccountPane';
+import { RecentStore } from '../storage/RecentStore';
+import { ThemeColors, getTheme } from '../theme/Theme';
 import { http } from '@kit.NetworkKit';
 
 interface AcctDevice {
@@ -34,7 +37,6 @@ export struct ConnectPane {
   @Prop tier: string = 'phone';
   @Prop connecting: boolean = false;
   @Prop errorMsg: string = '';
-  @Prop logs: string[] = [];
   @Prop onlineDevices: RemoteDeviceInfo[] = [];
   @Prop recentDevices: RecentDeviceItem[] = [];
   @Prop scanningLan: boolean = false;
@@ -45,6 +47,7 @@ export struct ConnectPane {
   @State acctDevices: AcctDevice[] = [];
   @Prop tsnetStatus: TsnetStatus = emptyTsnetStatus();
   @Prop phoneShareStatus: PhoneShareStatus = emptyPhoneShareStatus();
+  @Prop isDark: boolean = false;
 
   @Link mode: string;
   @Link serverUrl: string;
@@ -52,6 +55,8 @@ export struct ConnectPane {
   @Link pin: string;
 
   onSubmitConnect: () => void = () => {};
+  onQuickConnect: (tab: string) => void = () => {};
+  onRecentUpdated: (list: RecentDeviceItem[]) => void = () => {};
   onRefreshRelay: () => void = () => {};
   onScanLan: () => void = () => {};
   onToggleTsnet: (enabled: boolean, authKey: string) => void = () => {};
@@ -65,6 +70,45 @@ export struct ConnectPane {
   @State tsnetAuthKeyInput: string = '';
   @State showTsnetCard: boolean = false;
   @State phoneSubTab: string = 'connect'; // 'connect' | 'devices' | 'mesh'
+  @State listFilterTab: string = 'recent'; // 'recent' | 'fav'
+  @State editTarget: RecentDeviceItem | null = null;
+  @State editAlias: string = '';
+  @State editNote: string = '';
+  @State editTags: string = '';
+  @State editMac: string = '';
+
+  private t(): ThemeColors {
+    return getTheme(this.isDark);
+  }
+
+  private filteredRecent(): RecentDeviceItem[] {
+    if (this.listFilterTab === 'fav') {
+      return this.recentDevices.filter((x) => x.favorite === true);
+    }
+    return this.recentDevices;
+  }
+
+  private async toggleFav(deviceId: string): Promise<void> {
+    const next = await RecentStore.getInstance().toggleFavorite(deviceId);
+    this.onRecentUpdated(next);
+  }
+
+  private async saveEditedMeta(): Promise<void> {
+    if (!this.editTarget) return;
+    const tagArr = this.editTags
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const next = await RecentStore.getInstance().updateMeta(
+      this.editTarget.deviceId,
+      this.editAlias,
+      this.editNote,
+      tagArr,
+      this.editMac,
+    );
+    this.onRecentUpdated(next);
+    this.editTarget = null;
+  }
 
   private formatDeviceChannelHints(dev: RemoteDeviceInfo): string {
     const tags: string[] = [];
@@ -73,7 +117,7 @@ export struct ConnectPane {
     if (hasLan) tags.push('局域网');
     if (hasMesh) tags.push('组网');
     if (dev.tunnelUrl && dev.tunnelUrl.length > 0) tags.push('外网可用');
-    return tags.length > 0 ? tags.join(' · ') : '在线';
+    return tags.length > 0 ? tags.join(' ') : '在线';
   }
 
   private async loadIdentity(): Promise<void> {
@@ -132,11 +176,8 @@ export struct ConnectPane {
       }
       const req = http.createHttp();
       try {
-        const server = (await store.get('server_url', '')) as string;
-        if (server.length === 0) {
-          this.acctDevices = [];
-          return;
-        }
+        const rawServer = ((await store.get('server_url', '')) as string).trim().replace(/\/+$/, '');
+        const server = rawServer.length > 0 ? rawServer : DEFAULT_SERVER;
         const header: JsonHeader = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
         const res = await req.request(`${server}/api/auth/devices`, {
           method: http.RequestMethod.GET,
@@ -162,12 +203,12 @@ export struct ConnectPane {
         Text('本机')
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#EEF2F9')
+          .fontColor(this.t().text)
           .fontFamily('HarmonyOS Sans')
           .layoutWeight(1)
         Text('复制代码')
           .fontSize(12)
-          .fontColor('#38BDF8')
+          .fontColor(this.t().accent)
           .onClick(() => {
             const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.myCode);
             pasteboard.getSystemPasteboard().setData(data).then(() => this.onToast('已复制'));
@@ -178,11 +219,11 @@ export struct ConnectPane {
       Column({ space: 6 }) {
         Text('设备代码')
           .fontSize(12)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
         Text(this.myCode)
           .fontSize(22)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#EEF2F9')
+          .fontColor(this.t().text)
           .fontFamily('HarmonyOS Sans')
       }
       .alignItems(HorizontalAlign.Start)
@@ -190,14 +231,14 @@ export struct ConnectPane {
 
       Column({ space: 6 }) {
         Row({ space: 6 }) {
-          Text('验证码')
+          Text('访问密码')
             .fontSize(12)
-            .fontColor('#8A9BB8')
+            .fontColor(this.t().textMuted)
             .layoutWeight(1)
           if (!this.editingPin) {
             Text('自定义')
               .fontSize(12)
-              .fontColor('#38BDF8')
+              .fontColor(this.t().accent)
               .onClick(() => {
                 this.pinDraft = this.myPin;
                 this.editingPin = true;
@@ -212,11 +253,11 @@ export struct ConnectPane {
               .height(42)
               .layoutWeight(1)
               .fontSize(16)
-              .fontColor('#EEF2F9')
-              .placeholderColor('#566B88')
-              .backgroundColor('#080C14')
-              .borderRadius(10)
-              .border({ width: 1, color: '#22314C' })
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
               .padding({ left: 14, right: 14 })
               .onChange((v: string) => { this.pinDraft = v.toUpperCase(); })
             Button('保存')
@@ -224,8 +265,8 @@ export struct ConnectPane {
               .width(72)
               .fontSize(13)
               .fontColor('#FFFFFF')
-              .backgroundColor('#2563EB')
-              .borderRadius(10)
+              .backgroundColor(this.t().accent)
+              .borderRadius(8)
               .onClick(() => { void this.savePin(); })
           }
           .width('100%')
@@ -233,7 +274,7 @@ export struct ConnectPane {
           Text(this.myPin)
             .fontSize(22)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#EEF2F9')
+            .fontColor(this.t().text)
             .fontFamily('HarmonyOS Sans')
         }
       }
@@ -241,10 +282,10 @@ export struct ConnectPane {
       .width('100%')
     }
     .width('100%')
-    .padding(18)
-    .backgroundColor('#0F1623')
-    .borderRadius(16)
-    .border({ width: 1, color: '#22314C' })
+    .padding(16)
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().border })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -319,7 +360,7 @@ export struct ConnectPane {
     this.promptPin = this.findSavedPin(id);
   }
 
-  private quickRemoteDevice(dev: RemoteDeviceInfo): void {
+  private quickRemoteDevice(dev: RemoteDeviceInfo, targetTab: string = 'screen'): void {
     this.deviceId = dev.deviceId;
     if (dev.lanEndpoints.length > 0) {
       this.mode = 'direct';
@@ -332,14 +373,14 @@ export struct ConnectPane {
     if (savedPin.length > 0) {
       this.pin = savedPin;
       this.onToast(`正在连接 ${dev.deviceName || dev.deviceId}...`);
-      this.onSubmitConnect();
+      this.onQuickConnect(targetTab);
       return;
     }
     this.promptDevice = dev;
     this.promptPin = this.pin;
   }
 
-  private quickRemoteRecent(item: RecentDeviceItem): void {
+  private quickRemoteRecent(item: RecentDeviceItem, targetTab: string = 'screen'): void {
     this.mode = item.mode;
     this.serverUrl = item.serverUrl || item.tunnelUrl || '';
     this.deviceId = item.deviceId;
@@ -358,13 +399,13 @@ export struct ConnectPane {
     }
     if (item.pin && item.pin.length > 0) {
       this.pin = item.pin;
-      this.onToast(`正在连接 ${item.deviceName || item.deviceId}...`);
-      this.onSubmitConnect();
+      this.onToast(`正在连接 ${item.alias || item.deviceName || item.deviceId}...`);
+      this.onQuickConnect(targetTab);
       return;
     }
     this.promptDevice = {
       deviceId: item.deviceId,
-      deviceName: item.deviceName || item.deviceId,
+      deviceName: item.alias || item.deviceName || item.deviceId,
       platform: 'win32',
       online: this.isDeviceOnline(item.deviceId),
       displays: [],
@@ -411,19 +452,19 @@ export struct ConnectPane {
             Circle({ width: 8, height: 8 })
               .fill(
                 this.tsnetStatus.tailscaleIp.length > 0
-                  ? '#10B981'
+                  ? '#22C55E'
                   : this.tsnetStatus.enabled
-                    ? '#F59E0B'
-                    : '#64748B'
+                    ? '#EAB308'
+                    : '#525763'
               )
             Text('组网')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#EEF2F9')
+              .fontColor('#ECEEF2')
           }
           Text(
             this.tsnetStatus.tailscaleIp.length > 0
-              ? `已组网 · 在线节点 ${this.tsnetStatus.peers.filter((p) => p.online).length}`
+              ? `已组网 在线节点 ${this.tsnetStatus.peers.filter((p) => p.online).length}`
               : this.tsnetStatus.authUrl.length > 0
                 ? '等待在浏览器登录授权同账号'
                 : this.tsnetStatus.enabled
@@ -431,7 +472,7 @@ export struct ConnectPane {
                   : '无需额外软件'
           )
             .fontSize(12)
-            .fontColor('#8A9BB8')
+            .fontColor('#8B909A')
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -440,9 +481,9 @@ export struct ConnectPane {
           .height(34)
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .backgroundColor(this.tsnetStatus.enabled ? '#451A22' : '#2563EB')
+          .backgroundColor(this.tsnetStatus.enabled ? '#2D1A1C' : '#3B82F6')
           .fontColor(this.tsnetStatus.enabled ? '#FCA5A5' : '#FFFFFF')
-          .borderRadius(9)
+          .borderRadius(8)
           .onClick(() => {
             this.showTsnetCard = true;
             this.onToggleTsnet(!this.tsnetStatus.enabled, this.tsnetAuthKeyInput);
@@ -456,9 +497,9 @@ export struct ConnectPane {
             .width('100%')
             .fontSize(11)
             .fontColor('#FCA5A5')
-            .backgroundColor('#3A1620')
-            .borderRadius(8)
-            .border({ width: 1, color: '#6B2436' })
+            .backgroundColor('#2D1A1C')
+            .borderRadius(6)
+            .border({ width: 1, color: '#5F252B' })
             .padding(10)
         }
 
@@ -466,7 +507,7 @@ export struct ConnectPane {
           Column({ space: 8 }) {
             Text('请用浏览器打开下方链接，登录与电脑端相同的 Tailscale 账号完成一次绑定：')
               .fontSize(12)
-              .fontColor('#CBD5E1')
+              .fontColor('#ECEEF2')
               .width('100%')
             Row({ space: 8 }) {
               Button('打开授权登录')
@@ -474,19 +515,19 @@ export struct ConnectPane {
                 .height(36)
                 .fontSize(12)
                 .fontWeight(FontWeight.Bold)
-                .backgroundColor('#2563EB')
+                .backgroundColor('#3B82F6')
                 .fontColor('#FFFFFF')
-                .borderRadius(9)
+                .borderRadius(8)
                 .onClick(() => {
                   this.openExternalUrl(this.tsnetStatus.authUrl);
                 })
               Button('复制链接')
                 .height(36)
                 .fontSize(12)
-                .backgroundColor('#162032')
-                .fontColor('#EEF2F9')
-                .borderRadius(9)
-                .border({ width: 1, color: '#22314C' })
+                .backgroundColor('#222429')
+                .fontColor('#ECEEF2')
+                .borderRadius(8)
+                .border({ width: 1, color: '#2A2D34' })
                 .onClick(() => {
                   this.copyUrlToClipboard(this.tsnetStatus.authUrl, 'Tailscale 登录链接');
                 })
@@ -495,9 +536,9 @@ export struct ConnectPane {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor('#080C14')
-          .borderRadius(10)
-          .border({ width: 1, color: '#22314C' })
+          .backgroundColor('#111214')
+          .borderRadius(8)
+          .border({ width: 1, color: '#2A2D34' })
         }
 
         if (this.tsnetStatus.tailscaleIp.length === 0) {
@@ -509,21 +550,21 @@ export struct ConnectPane {
               .layoutWeight(1)
               .height(38)
               .fontSize(12)
-              .fontColor('#EEF2F9')
-              .placeholderColor('#64748B')
-              .backgroundColor('#080C14')
-              .borderRadius(9)
-              .border({ width: 1, color: '#22314C' })
+              .fontColor('#ECEEF2')
+              .placeholderColor('#5B616E')
+              .backgroundColor('#111214')
+              .borderRadius(8)
+              .border({ width: 1, color: '#2A2D34' })
               .onChange((val: string) => {
                 this.tsnetAuthKeyInput = val.trim();
               })
             Button('应用')
               .height(38)
               .fontSize(12)
-              .backgroundColor('#162032')
-              .fontColor('#38BDF8')
-              .borderRadius(9)
-              .border({ width: 1, color: '#22314C' })
+              .backgroundColor('#222429')
+              .fontColor('#ECEEF2')
+              .borderRadius(8)
+              .border({ width: 1, color: '#2A2D34' })
               .onClick(() => {
                 this.onToggleTsnet(true, this.tsnetAuthKeyInput);
               })
@@ -534,19 +575,19 @@ export struct ConnectPane {
             ForEach(this.tsnetStatus.peers.slice(0, 5), (peer: TsnetPeer) => {
               Row({ space: 8 }) {
                 Circle({ width: 7, height: 7 })
-                  .fill(peer.online ? '#10B981' : '#64748B')
+                  .fill(peer.online ? '#22C55E' : '#525763')
                 Text(peer.name)
                   .fontSize(12)
-                  .fontColor('#CBD5E1')
+                  .fontColor('#ECEEF2')
                   .layoutWeight(1)
                 Text(peer.online ? '在线' : '离线')
                   .fontSize(11)
-                  .fontColor(peer.online ? '#10B981' : '#8A9BB8')
+                  .fontColor(peer.online ? '#22C55E' : '#8B909A')
               }
               .width('100%')
               .padding({ top: 6, bottom: 6, left: 8, right: 8 })
-              .backgroundColor('#080C14')
-              .borderRadius(8)
+              .backgroundColor('#111214')
+              .borderRadius(6)
             }, (peer: TsnetPeer) => `${peer.id}-${peer.ip}`)
 
             Row({ space: 8 }) {
@@ -554,20 +595,20 @@ export struct ConnectPane {
                 .layoutWeight(1)
                 .height(32)
                 .fontSize(12)
-                .backgroundColor('#162032')
-                .fontColor('#38BDF8')
-                .borderRadius(8)
-                .border({ width: 1, color: '#22314C' })
+                .backgroundColor('#222429')
+                .fontColor('#ECEEF2')
+                .borderRadius(6)
+                .border({ width: 1, color: '#2A2D34' })
                 .onClick(() => {
                   this.onScanLan();
                 })
               Button('退出账号')
                 .height(32)
                 .fontSize(12)
-                .backgroundColor('#162032')
+                .backgroundColor('#222429')
                 .fontColor('#FCA5A5')
-                .borderRadius(8)
-                .border({ width: 1, color: '#22314C' })
+                .borderRadius(6)
+                .border({ width: 1, color: '#2A2D34' })
                 .onClick(() => {
                   this.onLogoutTsnet();
                 })
@@ -580,9 +621,9 @@ export struct ConnectPane {
     }
     .width('100%')
     .padding(16)
-    .backgroundColor('#0F1623')
-    .borderRadius(14)
-    .border({ width: 1, color: this.tsnetStatus.tailscaleIp.length > 0 ? '#1E5B45' : '#22314C' })
+    .backgroundColor('#18191C')
+    .borderRadius(10)
+    .border({ width: 1, color: this.tsnetStatus.tailscaleIp.length > 0 ? '#22C55E' : '#2A2D34' })
   }
 
   @Builder
@@ -594,14 +635,14 @@ export struct ConnectPane {
             Text('手机投屏')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#EEF2F9')
+              .fontColor(this.t().text)
             if (this.phoneShareStatus.running) {
               Text(this.phoneShareStatus.capturing ? '传输中' : '等待授权')
                 .fontSize(10)
-                .fontColor(this.phoneShareStatus.capturing ? '#10B981' : '#F59E0B')
-                .backgroundColor(this.phoneShareStatus.capturing ? '#0E2A24' : '#2B210B')
+                .fontColor(this.phoneShareStatus.capturing ? this.t().ok : this.t().warn)
+                .backgroundColor(this.t().bgSubtle)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .borderRadius(6)
+                .borderRadius(4)
             }
           }
         }
@@ -612,9 +653,9 @@ export struct ConnectPane {
           .height(34)
           .fontSize(12)
           .fontWeight(FontWeight.Bold)
-          .backgroundColor(this.phoneShareStatus.running ? '#7F1D1D' : '#0EA5E9')
-          .fontColor('#FFFFFF')
-          .borderRadius(9)
+          .backgroundColor(this.phoneShareStatus.running ? this.t().dangerBg : this.t().accent)
+          .fontColor(this.phoneShareStatus.running ? this.t().danger : '#FFFFFF')
+          .borderRadius(8)
           .onClick(() => {
             this.onTogglePhoneShare(!this.phoneShareStatus.running);
           })
@@ -623,27 +664,26 @@ export struct ConnectPane {
 
       if (this.phoneShareStatus.running) {
         Text(
-          `端口 ${this.phoneShareStatus.port} · ${this.phoneShareStatus.width}x${this.phoneShareStatus.height}` +
-          ` · 已编码 ${this.phoneShareStatus.frames} 帧 · 已连接电脑 ${this.phoneShareStatus.clients} 台` +
-          (this.tsnetStatus.tailscaleIp.length > 0 ? ' · 已组网' : '')
+          `端口 ${this.phoneShareStatus.port}  ${this.phoneShareStatus.width}x${this.phoneShareStatus.height}` +
+          `  已编码 ${this.phoneShareStatus.frames} 帧  连接 ${this.phoneShareStatus.clients} 台`
         )
           .fontSize(11)
-          .fontColor('#CBD5E1')
+          .fontColor(this.t().textMuted)
           .width('100%')
       }
 
       if (this.phoneShareStatus.lastError.length > 0) {
         Text(this.phoneShareStatus.lastError)
           .fontSize(11)
-          .fontColor('#FCA5A5')
+          .fontColor(this.t().danger)
           .width('100%')
       }
     }
     .width('100%')
     .padding(16)
-    .backgroundColor('#0F1623')
-    .borderRadius(14)
-    .border({ width: 1, color: this.phoneShareStatus.capturing ? '#0EA5E9' : '#22314C' })
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.phoneShareStatus.capturing ? this.t().accent : this.t().border })
   }
 
   @Builder
@@ -653,7 +693,7 @@ export struct ConnectPane {
         Text('连接')
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#EEF2F9')
+          .fontColor(this.t().text)
           .fontFamily('HarmonyOS Sans')
           .layoutWeight(1)
 
@@ -662,10 +702,10 @@ export struct ConnectPane {
           .padding({ left: 12, right: 12 })
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .backgroundColor('#0E2A24')
-          .fontColor('#10B981')
-          .borderRadius(8)
-          .border({ width: 1, color: '#1B4D3E' })
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().text)
+          .borderRadius(6)
+          .border({ width: 1, color: this.t().border })
           .onClick(() => {
             void this.handleScanQr();
           })
@@ -673,20 +713,20 @@ export struct ConnectPane {
       .width('100%')
 
       Column({ space: 6 }) {
-        Text('对方设备代码')
+        Text('对方设备识别码')
           .fontSize(12)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
         TextInput({
           text: this.deviceId,
           placeholder: 'RD-0000-0000',
         })
-          .height(44)
+          .height(42)
           .fontSize(15)
-          .fontColor('#EEF2F9')
-          .placeholderColor('#64748B')
-          .backgroundColor('#080C14')
-          .borderRadius(10)
-          .border({ width: 1, color: '#22314C' })
+          .fontColor(this.t().text)
+          .placeholderColor(this.t().textDim)
+          .backgroundColor(this.t().bgInset)
+          .borderRadius(8)
+          .border({ width: 1, color: this.t().border })
           .onChange((val: string) => {
             const trimmed = val.trim();
             if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
@@ -711,24 +751,24 @@ export struct ConnectPane {
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 6 }) {
-        Text('密码')
+        Text('访问密码 (支持临时密码或固定密码)')
           .fontSize(12)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
         TextInput({
           text: this.pin,
-          placeholder: '8 位密码',
+          placeholder: '输入访问密码',
         })
           .type(InputType.Password)
           .showPasswordIcon(false)
-          .height(44)
+          .height(42)
           .fontSize(15)
-          .fontColor('#EEF2F9')
-          .placeholderColor('#64748B')
-          .backgroundColor('#080C14')
-          .borderRadius(10)
-          .border({ width: 1, color: '#22314C' })
+          .fontColor(this.t().text)
+          .placeholderColor(this.t().textDim)
+          .backgroundColor(this.t().bgInset)
+          .borderRadius(8)
+          .border({ width: 1, color: this.t().border })
           .onChange((val: string) => {
-            this.pin = val.toUpperCase();
+            this.pin = val;
           })
       }
       .width('100%')
@@ -738,103 +778,145 @@ export struct ConnectPane {
         Text(this.errorMsg)
           .width('100%')
           .fontSize(12)
-          .fontColor('#FCA5A5')
-          .backgroundColor('#3A1620')
-          .borderRadius(8)
+          .fontColor(this.t().danger)
+          .backgroundColor(this.t().dangerBg)
+          .borderRadius(6)
           .padding(10)
       }
 
-      Button(this.connecting ? '连接中...' : '连接')
+      Button(this.connecting ? '连接中...' : '立即连接')
         .width('100%')
-        .height(46)
+        .height(44)
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
-        .backgroundColor('#2563EB')
+        .backgroundColor(this.t().accent)
         .fontColor('#FFFFFF')
-        .borderRadius(11)
+        .borderRadius(8)
         .enabled(!this.connecting)
         .onClick(() => {
-          this.onSubmitConnect();
+          this.onQuickConnect('screen');
         })
-
-      if (this.logs.length > 0) {
-        Column({ space: 4 }) {
-          ForEach(this.logs.slice(-4), (line: string, idx: number) => {
-            Text(line)
-              .fontSize(11)
-              .fontColor('#8A9BB8')
-              .width('100%')
-          }, (line: string, idx: number) => `${idx}-${line}`)
-        }
-        .width('100%')
-        .padding(10)
-        .backgroundColor('#080C14')
-        .borderRadius(8)
-        .border({ width: 1, color: '#22314C' })
-      }
     }
     .width('100%')
     .padding(16)
-    .backgroundColor('#0F1623')
-    .borderRadius(14)
-    .border({ width: 1, color: '#22314C' })
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().border })
   }
 
   @Builder
   private buildRecentCard() {
     if (this.recentDevices.length > 0) {
       Column({ space: 10 }) {
-        Text('最近连接')
-          .fontSize(14)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#EEF2F9')
-          .width('100%')
+        Row({ space: 8 }) {
+          Text('地址簿与历史')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.t().text)
+            .layoutWeight(1)
+
+          Button('全部')
+            .height(26)
+            .fontSize(11)
+            .backgroundColor(this.listFilterTab === 'recent' ? this.t().accentSoft : this.t().bgSubtle)
+            .fontColor(this.listFilterTab === 'recent' ? this.t().accent : this.t().textMuted)
+            .borderRadius(6)
+            .onClick(() => { this.listFilterTab = 'recent'; })
+
+          Button('收藏')
+            .height(26)
+            .fontSize(11)
+            .backgroundColor(this.listFilterTab === 'fav' ? this.t().accentSoft : this.t().bgSubtle)
+            .fontColor(this.listFilterTab === 'fav' ? this.t().accent : this.t().textMuted)
+            .borderRadius(6)
+            .onClick(() => { this.listFilterTab = 'fav'; })
+        }
+        .width('100%')
 
         Column({ space: 8 }) {
-          ForEach(this.recentDevices.slice(0, 6), (item: RecentDeviceItem) => {
-            Row({ space: 10 }) {
-              Circle({ width: 8, height: 8 })
-                .fill(this.isDeviceOnline(item.deviceId) ? '#10B981' : '#64748B')
-              Column({ space: 2 }) {
-                Text(item.deviceName || item.deviceId)
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#EEF2F9')
-                Text(item.deviceId)
-                  .fontSize(11)
-                  .fontColor('#8A9BB8')
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
+          ForEach(this.filteredRecent(), (item: RecentDeviceItem) => {
+            Column({ space: 8 }) {
+              Row({ space: 10 }) {
+                Circle({ width: 8, height: 8 })
+                  .fill(this.isDeviceOnline(item.deviceId) ? this.t().ok : this.t().textDim)
+                Column({ space: 2 }) {
+                  Text(item.alias || item.deviceName || item.deviceId)
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.t().text)
+                  Text(item.deviceId + (item.note ? `  ${item.note}` : ''))
+                    .fontSize(11)
+                    .fontColor(this.t().textMuted)
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
 
-              Button('连接')
-                .height(30)
-                .fontSize(12)
-                .backgroundColor('#162032')
-                .fontColor('#38BDF8')
-                .borderRadius(8)
-                .border({ width: 1, color: '#22314C' })
-                .onClick(() => {
-                  this.quickRemoteRecent(item);
-                })
+                Text(item.favorite ? '★' : '☆')
+                  .fontSize(16)
+                  .fontColor(item.favorite ? '#F59E0B' : this.t().textDim)
+                  .padding({ left: 6, right: 6 })
+                  .onClick(() => { void this.toggleFav(item.deviceId); })
+
+                Button('编辑')
+                  .height(28)
+                  .fontSize(11)
+                  .backgroundColor(this.t().bgSubtle)
+                  .fontColor(this.t().textMuted)
+                  .borderRadius(6)
+                  .onClick(() => {
+                    this.editTarget = item;
+                    this.editAlias = item.alias || '';
+                    this.editNote = item.note || '';
+                    this.editTags = (item.tags || []).join(', ');
+                    this.editMac = item.mac || '';
+                  })
+              }
+              .width('100%')
+
+              Row({ space: 6 }) {
+                Button('桌面')
+                  .layoutWeight(1)
+                  .height(28)
+                  .fontSize(11)
+                  .backgroundColor(this.t().accent)
+                  .fontColor('#FFFFFF')
+                  .borderRadius(6)
+                  .onClick(() => { this.quickRemoteRecent(item, 'screen'); })
+
+                Button('文件')
+                  .height(28)
+                  .fontSize(11)
+                  .backgroundColor(this.t().bgSubtle)
+                  .fontColor(this.t().text)
+                  .borderRadius(6)
+                  .border({ width: 1, color: this.t().border })
+                  .onClick(() => { this.quickRemoteRecent(item, 'files'); })
+
+                Button('终端')
+                  .height(28)
+                  .fontSize(11)
+                  .backgroundColor(this.t().bgSubtle)
+                  .fontColor(this.t().text)
+                  .borderRadius(6)
+                  .border({ width: 1, color: this.t().border })
+                  .onClick(() => { this.quickRemoteRecent(item, 'terminal'); })
+              }
+              .width('100%')
             }
             .width('100%')
             .padding(11)
-            .backgroundColor('#080C14')
-            .borderRadius(10)
-            .border({ width: 1, color: '#22314C' })
-            .onClick(() => {
-              this.quickRemoteRecent(item);
-            })
+            .backgroundColor(this.t().bgInset)
+            .borderRadius(8)
+            .border({ width: 1, color: this.t().border })
           }, (item: RecentDeviceItem) => `${item.mode}-${item.deviceId}-${item.serverUrl}`)
         }
         .width('100%')
       }
       .width('100%')
       .padding(16)
-      .backgroundColor('#0F1623')
-      .borderRadius(14)
-      .border({ width: 1, color: '#22314C' })
+      .backgroundColor(this.t().bgSurface)
+      .borderRadius(10)
+      .border({ width: 1, color: this.t().border })
     }
   }
 
@@ -846,7 +928,7 @@ export struct ConnectPane {
           Text('设备')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#EEF2F9')
+            .fontColor(this.t().text)
             .fontFamily('HarmonyOS Sans')
         }
         .layoutWeight(1)
@@ -855,10 +937,10 @@ export struct ConnectPane {
         Button(this.scanningLan ? '扫描中...' : '刷新')
           .height(32)
           .fontSize(12)
-          .backgroundColor('#162032')
-          .fontColor('#EEF2F9')
-          .borderRadius(8)
-          .border({ width: 1, color: '#22314C' })
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().text)
+          .borderRadius(6)
+          .border({ width: 1, color: this.t().border })
           .enabled(!this.scanningLan)
           .onClick(() => {
             this.onScanLan();
@@ -870,31 +952,31 @@ export struct ConnectPane {
         Column({ space: 6 }) {
           Text(this.scanningLan ? '扫描中...' : '没有设备')
             .fontSize(13)
-            .fontColor('#8A9BB8')
+            .fontColor(this.t().textMuted)
         }
         .width('100%')
         .padding(18)
-        .backgroundColor('#080C14')
-        .borderRadius(10)
-        .border({ width: 1, color: '#22314C' })
+        .backgroundColor(this.t().bgInset)
+        .borderRadius(8)
+        .border({ width: 1, color: this.t().border })
       } else {
         Column({ space: 8 }) {
           if (this.acctDevices.length > 0) {
             Text('我的设备')
               .fontSize(12)
-              .fontColor('#8A9BB8')
+              .fontColor(this.t().textMuted)
               .width('100%')
             ForEach(this.acctDevices, (dev: AcctDevice) => {
               Row({ space: 10 }) {
                 Circle({ width: 8, height: 8 })
-                  .fill(dev.online === true ? '#10B981' : '#64748B')
+                  .fill(dev.online === true ? this.t().ok : this.t().textDim)
                 Column({ space: 3 }) {
                   Text(dev.name ?? dev.deviceId ?? '')
                     .fontSize(14)
-                    .fontColor('#EEF2F9')
-                  Text(`${dev.deviceId ?? ''} · ${dev.online === true ? '在线' : '离线'}`)
+                    .fontColor(this.t().text)
+                  Text(`${dev.deviceId ?? ''} ${dev.online === true ? '在线' : '离线'}`)
                     .fontSize(11)
-                    .fontColor('#8A9BB8')
+                    .fontColor(this.t().textMuted)
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
@@ -902,26 +984,26 @@ export struct ConnectPane {
                 if (dev.deviceId === this.myCode) {
                   Text('本机')
                     .fontSize(12)
-                    .fontColor('#38BDF8')
+                    .fontColor(this.t().textMuted)
                     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                    .backgroundColor('#162032')
-                    .borderRadius(9)
+                    .backgroundColor(this.t().bgSubtle)
+                    .borderRadius(6)
                 } else {
                   Button('连接')
                     .height(32)
                     .fontSize(12)
                     .fontColor('#FFFFFF')
-                    .backgroundColor(dev.online === true ? '#2563EB' : '#162032')
-                    .borderRadius(9)
+                    .backgroundColor(dev.online === true ? this.t().accent : this.t().bgSubtle)
+                    .borderRadius(6)
                     .enabled(dev.online === true)
                     .onClick(() => { this.connectAccountDevice(dev.deviceId ?? ''); })
                 }
               }
               .width('100%')
               .padding(12)
-              .backgroundColor('#080C14')
-              .borderRadius(10)
-              .border({ width: 1, color: '#1B2740' })
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
             }, (dev: AcctDevice) => dev.deviceId ?? '')
           }
           ForEach(this.onlineDevices.filter((d) => !this.acctDevices.some((a) => a.deviceId === d.deviceId)), (dev: RemoteDeviceInfo) => {
@@ -929,40 +1011,55 @@ export struct ConnectPane {
               Column({ space: 4 }) {
                 Row({ space: 6 }) {
                   Circle({ width: 8, height: 8 })
-                    .fill(dev.online ? '#10B981' : '#64748B')
+                    .fill(dev.online ? this.t().ok : this.t().textDim)
                   Text(dev.deviceName || dev.deviceId)
                     .fontSize(15)
                     .fontWeight(FontWeight.Medium)
-                    .fontColor('#EEF2F9')
+                    .fontColor(this.t().text)
                 }
                 Text(dev.deviceId)
                   .fontSize(12)
-                  .fontColor('#8A9BB8')
+                  .fontColor(this.t().textMuted)
               }
               .layoutWeight(1)
               .alignItems(HorizontalAlign.Start)
 
+              Button('文件')
+                .height(32)
+                .fontSize(11)
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().text)
+                .borderRadius(6)
+                .border({ width: 1, color: this.t().border })
+                .onClick(() => { this.quickRemoteDevice(dev, 'files'); })
+
+              Button('终端')
+                .height(32)
+                .fontSize(11)
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().text)
+                .borderRadius(6)
+                .border({ width: 1, color: this.t().border })
+                .onClick(() => { this.quickRemoteDevice(dev, 'terminal'); })
+
               Button('连接')
-                .height(34)
+                .height(32)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .backgroundColor('#2563EB')
+                .backgroundColor(this.t().accent)
                 .fontColor('#FFFFFF')
-                .borderRadius(8)
+                .borderRadius(6)
                 .onClick(() => {
-                  this.quickRemoteDevice(dev);
+                  this.quickRemoteDevice(dev, 'screen');
                 })
             }
             .width('100%')
             .padding(13)
-            .backgroundColor('#080C14')
-            .borderRadius(10)
+            .backgroundColor(this.t().bgInset)
+            .borderRadius(8)
             .border({
               width: 1,
-              color: this.deviceId === dev.deviceId ? '#38BDF8' : '#22314C',
-            })
-            .onClick(() => {
-              this.quickRemoteDevice(dev);
+              color: this.deviceId === dev.deviceId ? this.t().accent : this.t().border,
             })
           }, (dev: RemoteDeviceInfo) => dev.deviceId)
         }
@@ -971,9 +1068,9 @@ export struct ConnectPane {
     }
     .width('100%')
     .padding(16)
-    .backgroundColor('#0F1623')
-    .borderRadius(14)
-    .border({ width: 1, color: '#22314C' })
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().border })
   }
 
   build() {
@@ -986,7 +1083,6 @@ export struct ConnectPane {
                 Column({ space: 14 }) {
                   this.buildSelfCard()
                   this.buildFormCard()
-                  this.buildTsnetCard()
                   this.buildPhoneShareCard()
                 }
                 .layoutWeight(1)
@@ -1008,11 +1104,12 @@ export struct ConnectPane {
                 this.buildDevicesCard()
                 this.buildPhoneShareCard()
                 this.buildRecentCard()
-              } else if (this.phoneSubTab === 'account') {
-                AccountPane({ onConnectDevice: (id: string) => { this.connectAccountDevice(id); } })
               } else {
-                this.buildTsnetCard()
-                this.buildPhoneShareCard()
+                AccountPane({
+                  isDark: this.isDark,
+                  onConnectDevice: (id: string) => { this.connectAccountDevice(id); },
+                  onToast: (msg: string) => { this.onToast(msg); },
+                })
               }
             }
           }
@@ -1031,9 +1128,9 @@ export struct ConnectPane {
               .height(40)
               .fontSize(13)
               .fontWeight(this.phoneSubTab === 'connect' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'connect' ? '#173054' : 'transparent')
-              .fontColor(this.phoneSubTab === 'connect' ? '#38BDF8' : '#8A9BB8')
-              .borderRadius(10)
+              .backgroundColor(this.phoneSubTab === 'connect' ? this.t().accentSoft : 'transparent')
+              .fontColor(this.phoneSubTab === 'connect' ? this.t().accent : this.t().textMuted)
+              .borderRadius(8)
               .onClick(() => {
                 this.phoneSubTab = 'connect';
               })
@@ -1043,28 +1140,11 @@ export struct ConnectPane {
               .height(40)
               .fontSize(13)
               .fontWeight(this.phoneSubTab === 'devices' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'devices' ? '#173054' : 'transparent')
-              .fontColor(this.phoneSubTab === 'devices' ? '#38BDF8' : '#8A9BB8')
-              .borderRadius(10)
+              .backgroundColor(this.phoneSubTab === 'devices' ? this.t().accentSoft : 'transparent')
+              .fontColor(this.phoneSubTab === 'devices' ? this.t().accent : this.t().textMuted)
+              .borderRadius(8)
               .onClick(() => {
                 this.phoneSubTab = 'devices';
-              })
-
-            Button('组网')
-              .layoutWeight(1)
-              .height(40)
-              .fontSize(13)
-              .fontWeight(this.phoneSubTab === 'mesh' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'mesh' ? '#173054' : 'transparent')
-              .fontColor(
-                this.phoneSubTab === 'mesh'
-                  ? '#38BDF8'
-                  : (this.tsnetStatus.tailscaleIp.length > 0 ? '#10B981' : '#8A9BB8')
-              )
-              .borderRadius(10)
-              .onClick(() => {
-                this.phoneSubTab = 'mesh';
-                this.showTsnetCard = true;
               })
 
             Button('我的')
@@ -1072,21 +1152,100 @@ export struct ConnectPane {
               .height(40)
               .fontSize(13)
               .fontWeight(this.phoneSubTab === 'account' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'account' ? '#173054' : 'transparent')
-              .fontColor(this.phoneSubTab === 'account' ? '#38BDF8' : '#8A9BB8')
-              .borderRadius(10)
+              .backgroundColor(this.phoneSubTab === 'account' ? this.t().accentSoft : 'transparent')
+              .fontColor(this.phoneSubTab === 'account' ? this.t().accent : this.t().textMuted)
+              .borderRadius(8)
               .onClick(() => {
                 this.phoneSubTab = 'account';
               })
           }
           .width('100%')
           .padding({ left: 10, right: 10, top: 6, bottom: 10 })
-          .backgroundColor('#0F1623')
-          .border({ width: { top: 1 }, color: '#22314C' })
+          .backgroundColor(this.t().bgSurface)
+          .border({ width: { top: 1 }, color: this.t().border })
         }
       }
       .width('100%')
       .height('100%')
+
+      if (this.editTarget !== null) {
+        Column() {
+          Column({ space: 10 }) {
+            Text(`编辑设备 (${this.editTarget.deviceId})`)
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.t().text)
+
+            TextInput({ text: this.editAlias, placeholder: '设备备注名' })
+              .height(40)
+              .fontSize(14)
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+              .onChange((v: string) => { this.editAlias = v; })
+
+            TextInput({ text: this.editTags, placeholder: '分组标签 (逗号分隔)' })
+              .height(40)
+              .fontSize(14)
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+              .onChange((v: string) => { this.editTags = v; })
+
+            TextInput({ text: this.editMac, placeholder: 'MAC 地址 (可选)' })
+              .height(40)
+              .fontSize(14)
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+              .onChange((v: string) => { this.editMac = v; })
+
+            TextInput({ text: this.editNote, placeholder: '备注说明' })
+              .height(40)
+              .fontSize(14)
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+              .onChange((v: string) => { this.editNote = v; })
+
+            Row({ space: 10 }) {
+              Button('取消')
+                .layoutWeight(1)
+                .height(38)
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().textMuted)
+                .borderRadius(8)
+                .onClick(() => { this.editTarget = null; })
+              Button('保存')
+                .layoutWeight(1)
+                .height(38)
+                .backgroundColor(this.t().accent)
+                .fontColor('#FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { void this.saveEditedMeta(); })
+            }
+            .width('100%')
+          }
+          .width('88%')
+          .constraintSize({ maxWidth: 380 })
+          .padding(18)
+          .backgroundColor(this.t().bgSurface)
+          .borderRadius(10)
+          .border({ width: 1, color: this.t().borderStrong })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#AA000000')
+        .justifyContent(FlexAlign.Center)
+      }
 
       if (this.promptDevice !== null) {
         Column() {
@@ -1094,24 +1253,24 @@ export struct ConnectPane {
             Text(`连接 ${this.promptDevice.deviceName || this.promptDevice.deviceId}`)
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#EEF2F9')
-            Text(`设备 ID: ${this.promptDevice.deviceId}`)
+              .fontColor(this.t().text)
+            Text(`设备代码: ${this.promptDevice.deviceId}`)
               .fontSize(12)
-              .fontColor('#8A9BB8')
+              .fontColor(this.t().textMuted)
 
             TextInput({
               text: this.promptPin,
-              placeholder: '8 位密码',
+              placeholder: '输入临时或固定密码',
             })
               .height(44)
               .fontSize(15)
-              .fontColor('#EEF2F9')
-              .placeholderColor('#64748B')
-              .backgroundColor('#080C14')
-              .borderRadius(10)
-              .border({ width: 1, color: '#22314C' })
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
               .onChange((val: string) => {
-                this.promptPin = val.toUpperCase();
+                this.promptPin = val;
               })
               .onSubmit(() => {
                 const p = this.promptPin.trim();
@@ -1125,19 +1284,19 @@ export struct ConnectPane {
               Button('取消')
                 .layoutWeight(1)
                 .height(40)
-                .backgroundColor('#162032')
-                .fontColor('#8A9BB8')
-                .borderRadius(9)
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().textMuted)
+                .borderRadius(8)
                 .onClick(() => {
                   this.promptDevice = null;
                 })
-              Button('立即远程')
+              Button('连接')
                 .layoutWeight(1)
                 .height(40)
-                .backgroundColor('#2563EB')
+                .backgroundColor(this.t().accent)
                 .fontColor('#FFFFFF')
                 .fontWeight(FontWeight.Bold)
-                .borderRadius(9)
+                .borderRadius(8)
                 .onClick(() => {
                   const p = this.promptPin.trim();
                   if (!p) {
@@ -1154,9 +1313,9 @@ export struct ConnectPane {
           .width('88%')
           .constraintSize({ maxWidth: 380 })
           .padding(18)
-          .backgroundColor('#0F1623')
-          .borderRadius(14)
-          .border({ width: 1, color: '#38BDF8' })
+          .backgroundColor(this.t().bgSurface)
+          .borderRadius(10)
+          .border({ width: 1, color: this.t().borderStrong })
         }
         .width('100%')
         .height('100%')

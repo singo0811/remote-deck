@@ -653,6 +653,20 @@ func isProcessElevated() bool {
 	return os.Geteuid() == 0
 }
 
+func videoCapabilities() map[string]any {
+	return map[string]any{
+		"h264":      videoEncoderAvailable(),
+		"hevc":      false,
+		"chroma444": false,
+	}
+}
+
+func setDisplayMode(_, _, _ int) (map[string]any, error) {
+	return nil, fmt.Errorf("display mode switching is only supported on Windows")
+}
+
+func restoreAllDisplayModes() {}
+
 type ptySession struct {
 	id        string
 	cmd       *exec.Cmd

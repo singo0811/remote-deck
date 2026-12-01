@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { MSG } from '../lib/protocol.js';
 import { QUICK_HOTKEYS, eventToVk } from '../lib/keymap.js';
 
@@ -11,6 +11,10 @@ export function RemoteCanvas({
   frameTick,
   videoRef,
   canControl,
+  viewMode = 'fit',
+  sharpenEnabled = false,
+  onViewportSize = null,
+  canvasRefExternal = null,
   immersive = false,
   onToggleImmersive,
   onDisconnect,
@@ -50,6 +54,10 @@ export function RemoteCanvas({
   const [cursorShape, setCursorShape] = useState(null);
   const [dragOverFiles, setDragOverFiles] = useState(false);
   const [pointerLocked, setPointerLocked] = useState(false);
+  const [canvasDim, setCanvasDim] = useState({ w: 0, h: 0 });
+  const [dpr, setDpr] = useState(() => (typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1));
+  const rawId = useId();
+  const sharpFilterId = `rd-sharp-${String(rawId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   const stageRef = useRef(null);
   const roiTimerRef = useRef(0);
@@ -118,10 +126,51 @@ export function RemoteCanvas({
     setPan({ x: 0, y: 0 });
   }, [tier]);
 
-  // Hand the canvas to the H.264 decoder (it draws decoded frames directly).
+  // Hand the canvas to the H.264/HEVC decoder and track size transitions.
   useEffect(() => {
-    videoRef?.current?.attach(canvasRef.current);
+    const player = videoRef?.current;
+    if (!player) return;
+    player.attach(canvasRef.current);
+    player.onCanvasResize = (w, h) => {
+      setCanvasDim((cur) => (cur.w === w && cur.h === h ? cur : { w, h }));
+    };
+    return () => {
+      if (player.onCanvasResize) player.onCanvasResize = null;
+    };
   }, [videoRef]);
+
+  // Report physical stage dimensions for adaptive native-resolution capture.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return undefined;
+    let timer = 0;
+    const publish = () => {
+      const nextDpr = window.devicePixelRatio || 1;
+      setDpr(nextDpr);
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      onViewportSize?.({
+        physicalWidth: Math.round(rect.width * nextDpr),
+        physicalHeight: Math.round(rect.height * nextDpr),
+        cssWidth: Math.round(rect.width),
+        cssHeight: Math.round(rect.height),
+        dpr: nextDpr,
+      });
+    };
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(publish, 280);
+    };
+    publish();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    ro?.observe(stage);
+    window.addEventListener('resize', schedule);
+    return () => {
+      window.clearTimeout(timer);
+      ro?.disconnect();
+      window.removeEventListener('resize', schedule);
+    };
+  }, [onViewportSize]);
 
   useEffect(() => {
     const onLockChange = () => {
@@ -166,9 +215,10 @@ export function RemoteCanvas({
       if (meta?.cursorShape && meta.cursorShape.png) {
         setCursorShape(meta.cursorShape);
       }
-      // H.264 or unchanged cursor-only frames carry no JPEG.
+      // H.264/HEVC or unchanged cursor-only frames carry no image payload.
       if (!jpegBytes || jpegBytes.byteLength === 0) return;
-      const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+      const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
+      const blob = new Blob([jpegBytes], { type: mime });
       const drawAt = (drawable) => {
         const dirty = meta?.dirty;
         // A patch for a different frame size (scale/zoom changed) cannot be
@@ -177,6 +227,7 @@ export function RemoteCanvas({
           canvas.width = meta.width;
           canvas.height = meta.height;
           canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+          setCanvasDim({ w: canvas.width, h: canvas.height });
         }
         if (
           dirty &&
@@ -192,6 +243,7 @@ export function RemoteCanvas({
           if (canvas.width !== meta.fullWidth || canvas.height !== meta.fullHeight) {
             canvas.width = meta.fullWidth;
             canvas.height = meta.fullHeight;
+            setCanvasDim({ w: canvas.width, h: canvas.height });
           }
           canvas.getContext('2d').drawImage(
             drawable,
@@ -207,6 +259,7 @@ export function RemoteCanvas({
         if (canvas.width !== targetW || canvas.height !== targetH) {
           canvas.width = targetW;
           canvas.height = targetH;
+          setCanvasDim({ w: canvas.width, h: canvas.height });
         }
         canvas.getContext('2d').drawImage(drawable, 0, 0);
       };
@@ -353,7 +406,7 @@ export function RemoteCanvas({
     }
   }, []);
 
-  const showRippleAtClient = (clientX, clientY, color = '#38BDF8') => {
+  const showRippleAtClient = (clientX, clientY, color = '#3B82F6') => {
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
@@ -365,7 +418,7 @@ export function RemoteCanvas({
     }, 240);
   };
 
-  const showRippleAtCursor = (color = '#38BDF8') => {
+  const showRippleAtCursor = (color = '#3B82F6') => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -698,10 +751,10 @@ export function RemoteCanvas({
         virtualCursorRef.current = { x, y };
         setCursorUi({ x, y });
         transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'left' });
-        showRippleAtClient(g.startX, g.startY, '#38BDF8');
+        showRippleAtClient(g.startX, g.startY, '#3B82F6');
       } else {
         transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'left' });
-        showRippleAtCursor('#38BDF8');
+        showRippleAtCursor('#3B82F6');
       }
       gestureRef.current = { lastTapAt: now, lastTapX: g.startX, lastTapY: g.startY };
       return;
@@ -815,9 +868,23 @@ export function RemoteCanvas({
   };
 
   const hasFrame = Boolean(frameRef.current);
+  const originalCssStyle = viewMode === 'original' && canvasDim.w > 0 && canvasDim.h > 0
+    ? { width: `${canvasDim.w / dpr}px`, height: `${canvasDim.h / dpr}px`, imageRendering: 'pixelated' }
+    : { imageRendering: zoom >= 2 ? 'pixelated' : 'auto' };
+  const canvasInlineStyle = {
+    ...originalCssStyle,
+    ...(sharpenEnabled ? { filter: `url(#${sharpFilterId})` } : null),
+  };
 
   return (
     <div className={`canvas-workspace tier-${tier}`} ref={containerRef}>
+      <svg width="0" height="0" style={{ position: 'absolute', pointerEvents: 'none' }} aria-hidden="true">
+        <defs>
+          <filter id={sharpFilterId}>
+            <feConvolveMatrix order="3" kernelMatrix="0 -0.32 0 -0.32 2.28 -0.32 0 -0.32 0" preserveAlpha="true" />
+          </filter>
+        </defs>
+      </svg>
       <textarea
         ref={imeRef}
         className="remote-ime-input"
@@ -845,7 +912,7 @@ export function RemoteCanvas({
       />
       <div
         ref={stageRef}
-        className="canvas-stage"
+        className={`canvas-stage view-${viewMode}`}
         onContextMenu={(e) => e.preventDefault()}
         onDragOver={(e) => {
           if (e.dataTransfer?.types?.includes('Files')) {
@@ -880,7 +947,7 @@ export function RemoteCanvas({
         )}
         {pointerLocked && (
           <div className="rd-pointer-lock-pill">
-            <span>鼠标相对锁定中（游戏视角模式）· 按 Esc 退出</span>
+            <span>鼠标相对锁定中（按 Esc 退出）</span>
           </div>
         )}
         {dropUploadProgress && (
@@ -913,9 +980,13 @@ export function RemoteCanvas({
           }}
         >
           <canvas
-            ref={canvasRef}
+            ref={(node) => {
+              canvasRef.current = node;
+              if (canvasRefExternal) canvasRefExternal.current = node;
+            }}
             tabIndex={0}
             className={`remote-canvas ${canControl && cursorShape?.png && !isTouch && touchMode !== 'trackpad' ? 'has-remote-cursor' : ''}`}
+            style={canvasInlineStyle}
             onMouseMove={handleMouseMove}
             onMouseDown={handleMouseDown}
             onMouseUp={handleMouseUp}
@@ -955,7 +1026,7 @@ export function RemoteCanvas({
 
         {directKeyboard && (
           <div className="ime-mode-chip" onTouchStart={(e) => e.stopPropagation()}>
-            <span>键盘直连中 · 直接在画面上打字，中文输入法也可用，无需点发送</span>
+            <span>键盘直连中，可直接输入中英文</span>
             <button type="button" className="btn-ghost" onClick={blurIme}>
               关闭
             </button>
@@ -964,10 +1035,10 @@ export function RemoteCanvas({
 
         {showGuide && (
           <div className="gesture-guide-card" onTouchStart={(e) => e.stopPropagation()}>
-            <strong>触控操作指南</strong>
-            <p>单指轻点：左键点击 · 长按 / 双指轻点：右键</p>
-            <p>单指上下滑：滚轮滚动（放大后拖动平移）</p>
-            <p>双指捏合：缩放画面 · 「拖曳」按钮：拖窗口/框选</p>
+            <strong>触控操作</strong>
+            <p>单指轻点左键，长按或双指轻点右键</p>
+            <p>单指上下滑动滚轮，双指捏合缩放</p>
+            <p>开启「拖曳」可用于移动窗口或框选</p>
             <button
               type="button"
               className="btn-primary"
@@ -1070,9 +1141,18 @@ export function RemoteCanvas({
               type="button"
               className="floating-orb-btn"
               onClick={() => setOrbOpen((v) => !v)}
-              title="快捷悬浮球"
+              title="工具菜单"
+              aria-label="工具菜单"
             >
-              {orbOpen ? '×' : '球'}
+              {orbOpen ? (
+                '×'
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <circle cx="3" cy="8" r="1.4" />
+                  <circle cx="8" cy="8" r="1.4" />
+                  <circle cx="13" cy="8" r="1.4" />
+                </svg>
+              )}
             </button>
           </div>
         )}
@@ -1225,41 +1305,6 @@ export function RemoteCanvas({
               </button>
             )}
           </div>
-        </div>
-      )}
-
-      {tier === 'desktop' && !isTouch && !showVirtualKeys && !showTextBridge && (
-        <div
-          className="desktop-floating-tools"
-          onMouseDown={(e) => {
-            if (directKeyboard) e.preventDefault();
-          }}
-        >
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => {
-              const nz = zoomRef.current >= 2 ? 1 : Number((zoomRef.current + 0.5).toFixed(2));
-              zoomRef.current = nz;
-              setZoom(nz);
-              if (nz <= 1.02) {
-                panRef.current = { x: 0, y: 0 };
-                setPan({ x: 0, y: 0 });
-              }
-            }}
-            title="Ctrl+滚轮缩放视口（放大自动启用超清 ROI）"
-          >
-            {zoom > 1.02 ? `${zoom}×` : '放大'}
-          </button>
-          <button type="button" className="btn-ghost" onClick={() => focusIme()} title="直接在画面上输入文字">
-            键盘
-          </button>
-          <button type="button" className="btn-ghost" onClick={() => setShowVirtualKeys(true)}>
-            组合键
-          </button>
-          <button type="button" className="btn-ghost" onClick={() => setShowTextBridge(true)}>
-            粘贴文本
-          </button>
         </div>
       )}
     </div>

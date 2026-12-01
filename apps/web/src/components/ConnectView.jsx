@@ -1,88 +1,69 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { toHttpBase } from '../lib/transport.js';
-import {
-  HostHeroPanel,
-  HostNetworkPanel,
-  HostSettingsPanel,
-  useHostDesk,
-} from './HostDeskCard.jsx';
-import { DeskHubView } from './DeskHubView.jsx';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { toHttpBase, toWsUrl } from '../lib/transport.js';
+import { HostHeroPanel, HostSettingsPanel, useHostDesk } from './HostDeskCard.jsx';
 import { PhoneMirrorPane } from './PhoneMirrorPane.jsx';
 import AccountPane from './AccountPane.jsx';
 import { accountApiBase, setAccountApiBase } from '../lib/account.js';
-
-const STORAGE_RECENT_KEY = 'remotedeck.recent.v1';
-
-function loadRecent() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_RECENT_KEY) || '[]');
-  } catch {
-    return [];
-  }
-}
+import {
+  getAllTags,
+  getDeviceThumbnail,
+  loadAddressBook,
+  removeDeviceRecord,
+  toggleDeviceFavorite,
+  updateDeviceMeta,
+  upsertDeviceRecord,
+} from '../lib/addressbook.js';
 
 export function saveRecentDevice(entry) {
-  try {
-    const list = loadRecent().filter((item) => item.deviceId !== entry.deviceId);
-    list.unshift({ ...entry, updatedAt: Date.now() });
-    localStorage.setItem(STORAGE_RECENT_KEY, JSON.stringify(list.slice(0, 8)));
-  } catch {}
+  upsertDeviceRecord({
+    mode: entry.mode === 'relay' ? 'relay' : 'lan',
+    serverUrl: entry.serverUrl || '',
+    directUrl: entry.mode === 'direct' ? entry.serverUrl || '' : '',
+    deviceId: entry.deviceId || '',
+    name: entry.deviceName || entry.name || '',
+    savedPin: entry.pin || '',
+    mac: entry.mac || '',
+    lastAt: Date.now(),
+  });
 }
 
-function NavIcon({ name }) {
+function platformLabel(platform) {
+  const p = String(platform || '').toLowerCase();
+  if (p.includes('darwin') || p.includes('mac')) return 'macOS';
+  if (p.includes('win')) return 'Windows';
+  if (p.includes('harmony')) return 'HarmonyOS';
+  if (p.includes('linux')) return 'Linux';
+  return '主机';
+}
+
+function RailIcon({ name }) {
   switch (name) {
     case 'home':
       return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
           <rect x="2" y="4" width="20" height="14" rx="2.5" />
           <path d="M8 21h8M12 18v3" />
         </svg>
       );
-    case 'devices':
+    case 'settings':
       return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="3" y="4" width="13" height="10" rx="2" />
-          <path d="M7 18h5M9.5 14v4" />
-          <rect x="16" y="9" width="5" height="11" rx="1.2" />
-        </svg>
-      );
-    case 'deskhub':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="3" y="3" width="8" height="8" rx="1.6" />
-          <rect x="13" y="3" width="8" height="8" rx="1.6" />
-          <rect x="3" y="13" width="8" height="8" rx="1.6" />
-          <rect x="13" y="13" width="8" height="8" rx="1.6" />
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3L12 3z" />
+          <circle cx="12" cy="12" r="3" />
         </svg>
       );
     case 'phones':
       return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
           <rect x="7" y="2" width="10" height="20" rx="2" />
           <path d="M11 18h2" />
         </svg>
       );
     case 'account':
       return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
           <circle cx="12" cy="8" r="3.6" />
           <path d="M4.5 20c1.6-3.4 4.3-5 7.5-5s5.9 1.6 7.5 5" />
-        </svg>
-      );
-    case 'network':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="5" r="2.5" />
-          <circle cx="5" cy="18" r="2.5" />
-          <circle cx="19" cy="18" r="2.5" />
-          <path d="M10.8 7.2L6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9" />
-        </svg>
-      );
-    case 'settings':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="12" r="3" />
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
         </svg>
       );
     default:
@@ -92,100 +73,72 @@ function NavIcon({ name }) {
 
 export function ConnectView({
   tier,
-  onConnect,
-  connecting,
-  errorMsg,
-  logs,
+  themeMode,
+  effectiveTheme,
+  onChangeTheme,
+  onOpenSession,
   layoutOverride,
   onChangeLayoutOverride,
   desktopApi,
+  updateState = null,
+  thumbTick = 0,
+  focusSignal = 0,
 }) {
   const initialQuery = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const initialMode = initialQuery?.get('mode') === 'direct' ? 'direct' : 'relay';
-  const initialDeviceId = initialQuery?.get('id') || '';
-  const initialPin = initialQuery?.get('pin') || '';
-  const [mode, setMode] = useState(initialMode);
-  const [serverUrl, setServerUrl] = useState(() =>
-    typeof window !== 'undefined' ? window.location.origin : '',
-  );
-  const [deviceId, setDeviceId] = useState(initialDeviceId);
-  const [pin, setPin] = useState(initialPin);
-  const [devices, setDevices] = useState([]);
+  const [railTab, setRailTab] = useState('home'); // 'home' | 'settings' | 'phones' | 'account'
+  const [settingsSection, setSettingsSection] = useState('general');
+
+  const [deviceId, setDeviceId] = useState(initialQuery?.get('id') || '');
+  const [pin, setPin] = useState(initialQuery?.get('pin') || '');
+  const [showPinInput, setShowPinInput] = useState(false);
+  const [defaultLaunchTab, setDefaultLaunchTab] = useState('screen');
+
+  const [deviceSubTab, setDeviceSubTab] = useState('recent'); // 'recent' | 'favorites' | 'book' | 'lan' | 'account'
+  const [book, setBook] = useState(() => loadAddressBook());
+  const [lanDevices, setLanDevices] = useState([]);
+  const [accountDevices, setAccountDevices] = useState([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
-  const [deviceSearch, setDeviceSearch] = useState('');
-  const [recent, setRecent] = useState(() => loadRecent());
-  const [recentOnlineMap, setRecentOnlineMap] = useState({});
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTag, setSelectedTag] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
+
   const [promptTarget, setPromptTarget] = useState(null);
   const [promptPin, setPromptPin] = useState('');
-  const [workspaceTab, setWorkspaceTab] = useState('home'); // 'home' | 'devices' | 'deskhub' | 'network' | 'settings'
-  const [showAdvancedRelay, setShowAdvancedRelay] = useState(false);
+  const [promptRemember, setPromptRemember] = useState(true);
 
+  const [editModal, setEditModal] = useState(null); // null or record object
+  const [formError, setFormError] = useState('');
+
+  const connectInputRef = useRef(null);
+  const pastedHintsRef = useRef(null);
   const hostState = useHostDesk(desktopApi);
 
-  // The server field is intentionally hidden: the page origin is the server.
-  // Inside the desktop app the origin is loopback, so fall back to the relay the
-  // host itself is connected to (and remember it for account calls).
+  useEffect(() => {
+    if (focusSignal > 0) {
+      setRailTab('home');
+      setTimeout(() => connectInputRef.current?.focus(), 40);
+    }
+  }, [focusSignal]);
+
+  useEffect(() => {
+    setBook(loadAddressBook());
+  }, [thumbTick]);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const isLoopback = /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname);
     if (!isLoopback) return;
     const relay = hostState.hostStatus?.relayUrl;
     if (!relay) return;
-    const http = String(relay).replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:').replace(/\/ws$/i, '');
-    setAccountApiBase(http);
-    setServerUrl((cur) => (cur && !/^(https?:\/\/)?(127\.0\.0\.1|localhost)(:|\/|$)/i.test(cur) ? cur : http));
+    setAccountApiBase(toHttpBase(relay));
   }, [hostState.hostStatus?.relayUrl]);
 
-  useEffect(() => {
-    if (initialPin && typeof window !== 'undefined') {
-      try {
-        const cleanUrl = new URL(window.location.href);
-        cleanUrl.searchParams.delete('pin');
-        window.history.replaceState({}, '', cleanUrl.toString());
-      } catch {}
-      if (initialMode === 'direct' || initialDeviceId) {
-        onConnect({
-          mode: initialMode,
-          serverUrl: window.location.origin,
-          deviceId: initialDeviceId.trim(),
-          pin: initialPin.trim(),
-        });
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const probeRecentStatus = async (recentList) => {
-    if (!Array.isArray(recentList) || recentList.length === 0) return;
-    const entries = await Promise.all(
-      recentList.map(async (item) => {
-        const candidates = [item?.serverUrl, item?.tunnelUrl].filter(Boolean);
-        for (const url of candidates) {
-          try {
-            const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 1800);
-            const base = toHttpBase(url);
-            const res = await fetch(`${base}/api/devices`, { signal: ctrl.signal });
-            clearTimeout(t);
-            if (!res.ok) continue;
-            const data = await res.json();
-            const hit = (data.devices || []).find((d) => d.deviceId === item.deviceId);
-            if (hit && hit.online !== false) {
-              return [item.deviceId, true];
-            }
-          } catch {}
-        }
-        return [item?.deviceId, false];
-      }),
-    );
-    const nextMap = {};
-    for (const [id, ok] of entries) {
-      if (id) nextMap[id] = ok;
-    }
-    setRecentOnlineMap(nextMap);
+  const flashNotice = (msg) => {
+    setStatusNotice(msg);
+    setTimeout(() => setStatusNotice((cur) => (cur === msg ? '' : cur)), 2800);
   };
 
-  const fetchDevices = async () => {
+  const fetchLanDevices = async () => {
     setLoadingDevices(true);
     try {
       let selfId = '';
@@ -195,31 +148,32 @@ export function ConnectView({
           selfId = st?.deviceId || '';
         } catch {}
       }
-      const base = toHttpBase(serverUrl);
+      const base = typeof window !== 'undefined' ? window.location.origin : '';
       const endpoint = desktopApi ? `${base}/api/lan-devices` : `${base}/api/devices`;
       const res = await fetch(endpoint);
       if (res.ok) {
         const data = await res.json();
         const rawList = data.devices || [];
         const list = selfId ? rawList.filter((d) => d.deviceId !== selfId) : rawList;
-        setDevices(list);
-        if (data.service === 'remote-deck-host' && !initialQuery?.get('mode')) {
-          setMode('direct');
-        }
-        if (list.length === 1 && !deviceId) {
-          setDeviceId(list[0].deviceId);
-        }
+        setLanDevices(list);
       }
     } catch {
-      setDevices([]);
+      setLanDevices([]);
     } finally {
       setLoadingDevices(false);
     }
-    probeRecentStatus(recent);
   };
 
   useEffect(() => {
-    fetchDevices();
+    fetchLanDevices();
+    const token = typeof window !== 'undefined' ? localStorage.getItem('rd_account_token') : '';
+    if (!token) return;
+    fetch(`${accountApiBase()}/api/auth/devices`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+      .then((r) => r.json())
+      .then((data) => { if (data?.ok) setAccountDevices(data.devices || []); })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -228,738 +182,789 @@ export function ConnectView({
     return s.startsWith('http://') || s.startsWith('https://') || s.startsWith('ws://') || s.startsWith('wss://') || s.includes('.') || s.includes(':');
   };
 
-  const relayBase = () => {
-    const base = (typeof accountApiBase === 'function' ? accountApiBase() : '') || serverUrl.trim();
-    return String(base || '').replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:').replace(/\/ws$/i, '');
+  const normalizeDeviceIdInput = (raw) => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (looksLikeAddress(trimmed)) return trimmed;
+    const digitsMatch = trimmed.match(/^(\d{4})-?(\d{4})$/);
+    if (digitsMatch) return `RD-${digitsMatch[1]}-${digitsMatch[2]}`;
+    return trimmed.toUpperCase();
   };
 
-  /** LAN address for a device when we can reach it directly, otherwise empty. */
-  const lanUrlFor = (dev) => {
-    const eps = dev?.lanEndpoints || [];
-    if (!eps.length) return '';
-    const host = (() => {
-      try {
-        return new URL(toHttpBase(serverUrl || window.location.origin)).hostname;
-      } catch {
-        return window.location.hostname;
+  const resolveRelayUrl = () => {
+    const hostRelay = hostState.hostStatus?.relayUrl;
+    if (hostRelay) return toHttpBase(hostRelay);
+    const acctBase = typeof accountApiBase === 'function' ? accountApiBase() : '';
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const isLoopback = (u) => /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(String(u || ''));
+    if (acctBase && (!desktopApi || !isLoopback(acctBase))) return toHttpBase(acctBase);
+    if (!desktopApi && origin && !isLoopback(origin)) return toHttpBase(origin);
+    return '';
+  };
+
+  const buildAutoRoute = (targetDeviceId, bookItem = null, lanItem = null) => {
+    const seen = new Set();
+    const lanCandidates = [];
+    const pushCandidate = (c) => {
+      const rawUrl = typeof c === 'string' ? c.trim() : (c?.httpUrl || c?.wsUrl || '').trim();
+      if (!rawUrl || seen.has(rawUrl)) return;
+      seen.add(rawUrl);
+      if (typeof c === 'string') {
+        lanCandidates.push({ httpUrl: rawUrl, wsUrl: toWsUrl(rawUrl), kind: 'lan' });
+      } else {
+        lanCandidates.push({ ...c, wsUrl: c.wsUrl || toWsUrl(rawUrl) });
       }
-    })();
-    const sameSubnet = eps.find((ep) => {
-      if (!ep.ip || ep.virtual) return false;
-      const a = ep.ip.split('.');
-      const b = String(host || '').split('.');
-      return a.length === 4 && b.length === 4 && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+    };
+
+    const eps = lanItem?.lanEndpoints || [];
+    for (const e of eps) {
+      if (!e?.virtual) pushCandidate(e);
+    }
+    for (const e of eps) {
+      if (e?.virtual) pushCandidate(e);
+    }
+    if (bookItem?.directUrl) pushCandidate(bookItem.directUrl);
+    if (pastedHintsRef.current?.deviceId === targetDeviceId && pastedHintsRef.current?.origin) {
+      pushCandidate(pastedHintsRef.current.origin);
+    }
+
+    const tunnelUrl = lanItem?.tunnelUrl || bookItem?.tunnelUrl || '';
+    const relayUrl = resolveRelayUrl();
+    return {
+      mode: 'auto',
+      deviceId: targetDeviceId,
+      lanCandidates,
+      tunnelUrl,
+      relayUrl,
+      serverUrl: relayUrl || lanCandidates[0]?.httpUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
+    };
+  };
+
+  const launchConnect = (req) => {
+    setFormError('');
+    const nextList = upsertDeviceRecord({
+      mode: req.mode === 'direct' ? 'direct' : 'auto',
+      deviceId: req.deviceId,
+      directUrl: req.lanCandidates?.[0]?.httpUrl || (req.mode === 'direct' ? req.serverUrl : ''),
+      serverUrl: req.serverUrl,
+      name: req.deviceName,
+      alias: req.alias,
+      mac: req.mac,
+      platform: req.platform,
+      lastAt: Date.now(),
     });
-    if (sameSubnet) return sameSubnet.httpUrl || sameSubnet.wsUrl || '';
-    const nonVirtual = eps.find((ep) => !ep.virtual);
-    // A device on the same LAN answers on a plain IP; anything else goes relay.
-    return nonVirtual && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.)/.test(nonVirtual.ip || '')
-      ? (nonVirtual.httpUrl || nonVirtual.wsUrl || '')
-      : '';
+    setBook(nextList);
+    onOpenSession?.(req);
   };
 
-  const routeFor = (dev) => {
-    const lan = lanUrlFor(dev);
-    if (lan) return { mode: 'direct', serverUrl: lan, fallbackUrl: dev?.tunnelUrl || relayBase() };
-    if (dev?.tunnelUrl) return { mode: 'direct', serverUrl: dev.tunnelUrl, fallbackUrl: relayBase() };
-    return { mode: 'relay', serverUrl: relayBase(), fallbackUrl: '' };
-  };
-
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    const rawId = deviceId.trim();
+  const handleSubmitConnect = (e, launchTab = defaultLaunchTab) => {
+    e?.preventDefault?.();
+    const normId = normalizeDeviceIdInput(deviceId);
     const rawPin = pin.trim();
-    if (!rawPin) return;
+    if (!normId) { setFormError('请输入对方识别码'); return; }
+    if (!rawPin) { setFormError('请输入访问密码'); return; }
+    if (normId !== deviceId) setDeviceId(normId);
 
-    if (looksLikeAddress(rawId)) {
-      onConnect({
+    if (looksLikeAddress(normId)) {
+      launchConnect({
         mode: 'direct',
-        serverUrl: rawId,
+        serverUrl: normId,
         deviceId: '',
         pin: rawPin,
+        initialTab: launchTab,
       });
       return;
     }
 
-    const matchedDev = devices.find((d) => d.deviceId === rawId);
-    const matchedRecent = recent.find((r) => r.deviceId === rawId);
-    const route = matchedDev
-      ? routeFor(matchedDev)
-      : matchedRecent
-        ? {
-            mode: matchedRecent.mode === 'direct' && matchedRecent.serverUrl ? 'direct' : 'relay',
-            serverUrl: matchedRecent.serverUrl || relayBase(),
-            fallbackUrl: matchedRecent.tunnelUrl || '',
-          }
-        : { mode: 'relay', serverUrl: relayBase(), fallbackUrl: '' };
+    const matchedLan = lanDevices.find((d) => d.deviceId === normId);
+    const matchedBook = book.find((b) => b.deviceId === normId);
+    const route = buildAutoRoute(normId, matchedBook, matchedLan);
 
-    if (!route.serverUrl) return;
-    setMode(route.mode);
-    setServerUrl(route.serverUrl);
-    onConnect({
-      mode: route.mode,
-      serverUrl: route.serverUrl,
-      deviceId: rawId,
+    launchConnect({
+      ...route,
       pin: rawPin,
-      fallbackUrl: route.fallbackUrl,
+      alias: matchedBook?.alias || '',
+      deviceName: matchedLan?.deviceName || matchedBook?.name || normId,
+      mac: matchedLan?.mac || matchedBook?.mac || '',
+      platform: matchedLan?.platform || matchedBook?.platform || 'win32',
+      initialTab: launchTab,
     });
   };
 
-  const handlePickDevice = (dev) => {
-    const nextId = dev.deviceId;
-    setDeviceId(nextId);
-    const route = routeFor(dev);
-    const nextMode = route.mode;
-    const nextServer = route.serverUrl || serverUrl;
-    setMode(nextMode);
-    if (nextServer) setServerUrl(nextServer);
-    const savedPin =
-      (deviceId === nextId && pin.trim()) ||
-      recent.find((r) => r.deviceId === nextId && r.pin)?.pin ||
-      '';
-    if (savedPin) {
-      setPin(savedPin);
-      onConnect({
-        mode: nextMode,
-        serverUrl: nextServer.trim(),
-        deviceId: nextId,
-        pin: savedPin,
-        fallbackUrl: dev.tunnelUrl || '',
+  const connectWithItem = (item, launchTab = 'screen') => {
+    const targetId = item.deviceId || '';
+    const matchedLan = lanDevices.find((d) => d.deviceId && d.deviceId === targetId);
+    const route = targetId
+      ? buildAutoRoute(targetId, item, matchedLan)
+      : {
+          mode: 'direct',
+          serverUrl: item.directUrl || item.serverUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
+          deviceId: '',
+          lanCandidates: [],
+          tunnelUrl: '',
+          relayUrl: '',
+        };
+
+    const usePin = item.savedPin || (normalizeDeviceIdInput(deviceId) === targetId && pin.trim()) || '';
+    if (usePin) {
+      launchConnect({
+        ...route,
+        pin: usePin,
+        deviceName: item.name || item.alias || targetId,
+        alias: item.alias || '',
+        mac: item.mac || matchedLan?.mac || '',
+        platform: item.platform || matchedLan?.platform || 'win32',
+        initialTab: launchTab,
       });
       return;
     }
+
     setPromptPin(pin);
+    setPromptRemember(true);
     setPromptTarget({
-      deviceId: nextId,
-      deviceName: dev.deviceName || nextId,
-      mode: nextMode,
-      serverUrl: nextServer.trim(),
-      fallbackUrl: dev.tunnelUrl || '',
+      ...route,
+      key: item.key,
+      deviceName: item.alias || item.name || targetId || route.serverUrl,
+      mac: item.mac || matchedLan?.mac || '',
+      platform: item.platform || matchedLan?.platform || 'win32',
+      initialTab: launchTab,
     });
   };
 
-  const handlePickRecent = (item) => {
-    const nextMode = item.mode || 'relay';
-    const nextServer = item.serverUrl || item.tunnelUrl || serverUrl;
-    const nextId = item.deviceId || '';
-    const fallbackUrl = item.tunnelUrl || '';
-    setMode(nextMode);
-    if (item.serverUrl) setServerUrl(item.serverUrl);
-    if (item.deviceId) setDeviceId(item.deviceId);
-    if (item.pin) {
-      setPin(item.pin);
-      onConnect({
-        mode: nextMode,
-        serverUrl: nextServer.trim(),
-        deviceId: nextId,
-        pin: item.pin,
-        fallbackUrl,
-      });
+  const handleWol = async (item) => {
+    if (!item.mac) {
+      flashNotice('请先在设备编辑中填写 MAC 地址');
       return;
     }
-    setPromptPin(pin);
-    setPromptTarget({
-      deviceId: nextId,
-      deviceName: item.deviceName || nextId,
-      mode: nextMode,
-      serverUrl: nextServer.trim(),
-      fallbackUrl,
-    });
-  };
-
-  const navItems = useMemo(() => {
-    const items = [
-      { id: 'home', label: '远程控制', badge: null },
-      { id: 'devices', label: '设备列表', badge: devices.length > 0 ? devices.length : null },
-      { id: 'deskhub', label: '桌面墙', badge: Math.max(devices.length, recent.length) || null },
-      { id: 'phones', label: '手机反控', badge: null },
-      { id: 'account', label: '我的', badge: null },
-    ];
-    if (desktopApi) {
-      items.push({
-        id: 'network',
-        label: '连接方式',
-        dotOnline: Boolean(hostState.hostStatus?.tsnet?.tailscaleIp || hostState.hostStatus?.tunnelState === 'ready' || hostState.hostStatus?.relayConnected),
-      });
-      items.push({ id: 'settings', label: '设置与 AI', badge: null });
-    }
-    return items;
-  }, [desktopApi, devices.length, recent.length, hostState.hostStatus]);
-
-  const [accountDevices, setAccountDevices] = useState([]);
-
-  useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('rd_account_token') : '';
-    if (!token) { setAccountDevices([]); return undefined; }
-    let alive = true;
-    const load = async () => {
-      try {
-        const res = await fetch(`${accountApiBase()}/api/auth/devices`, {
-          headers: { authorization: `Bearer ${token}` },
+    try {
+      let res;
+      if (desktopApi?.sendWol) {
+        res = await desktopApi.sendWol({ mac: item.mac, broadcast: item.broadcastIp || '255.255.255.255' });
+      } else {
+        const base = typeof window !== 'undefined' ? window.location.origin : '';
+        const r = await fetch(`${base}/api/host/wol`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mac: item.mac, broadcast: item.broadcastIp || '255.255.255.255' }),
         });
-        const data = await res.json();
-        if (alive && data.ok) setAccountDevices(data.devices || []);
-      } catch {}
-    };
-    load();
-    const timer = setInterval(load, 15000);
-    return () => { alive = false; clearInterval(timer); };
-  }, []);
+        res = await r.json();
+      }
+      flashNotice(res?.ok ? `已发送网络唤醒包到 ${item.mac}` : `唤醒失败: ${res?.error || '未知错误'}`);
+    } catch {
+      flashNotice('发送唤醒指令失败');
+    }
+  };
 
-  const filteredDevices = useMemo(() => {
-    const q = deviceSearch.trim().toLowerCase();
-    const acctIds = new Set(accountDevices.map((d) => d.deviceId));
-    let list = devices.filter((d) => !acctIds.has(d.deviceId));
-    if (!q) return list;
-    return list.filter(
-      (d) =>
-        (d.deviceName || '').toLowerCase().includes(q) ||
-        (d.deviceId || '').toLowerCase().includes(q) ||
-        (d.platform || '').toLowerCase().includes(q),
-    );
-  }, [devices, deviceSearch, accountDevices]);
+  const allTags = useMemo(() => getAllTags(book), [book]);
 
-  const renderConnectControlCard = () => (
-    <section className="rd-card rd-connect-hero">
-      <div className="rd-card-head">
-        <div className="rd-title-group">
-          <div>
-            <h2>连接</h2>
-          </div>
-        </div>
-        <div className="qr-tabs" style={{ width: 'auto' }}>
-          <button type="button" className="qr-tab" onClick={fetchDevices}>
-            刷新
-          </button>
-        </div>
-      </div>
+  const unifiedCards = useMemo(() => {
+    const onlineSet = new Map(lanDevices.map((d) => [d.deviceId, d]));
+    const q = searchQuery.trim().toLowerCase();
 
-      <form className="connect-form" onSubmit={handleSubmit}>
-        <label className="field">
-          <span>设备识别码或口令</span>
-          <input
-            type="text"
-            className="rd-hero-input"
-            value={deviceId}
-            onChange={(e) => {
-              const v = e.target.value;
-              if (v.includes('://') && v.includes('?')) {
-                try {
-                  const u = new URL(v.trim());
-                  const m = u.searchParams.get('mode');
-                  const id = u.searchParams.get('id');
-                  const p = u.searchParams.get('pin');
-                  setServerUrl(u.origin);
-                  if (m === 'direct' || m === 'relay') setMode(m);
-                  if (id) setDeviceId(id.toUpperCase());
-                  else setDeviceId(u.origin);
-                  if (p) setPin(p.toUpperCase());
-                  return;
-                } catch {}
-              }
-              setDeviceId(looksLikeAddress(v) ? v.trim() : v.toUpperCase());
-            }}
-            placeholder="RD-0000-0000"
-            required={mode === 'relay'}
-          />
-        </label>
+    let source = [];
+    if (deviceSubTab === 'lan') {
+      source = lanDevices.map((d) => {
+        const saved = book.find((b) => b.deviceId === d.deviceId) || {};
+        return {
+          key: saved.key || `lan::${d.deviceId}`,
+          mode: 'lan',
+          deviceId: d.deviceId,
+          name: d.deviceName || d.deviceId,
+          alias: saved.alias || '',
+          note: saved.note || '',
+          tags: saved.tags || [],
+          favorite: Boolean(saved.favorite),
+          savedPin: saved.savedPin || '',
+          mac: saved.mac || d.mac || '',
+          platform: d.platform || 'win32',
+          online: d.online !== false,
+          lanEndpoints: d.lanEndpoints || [],
+          tunnelUrl: d.tunnelUrl || '',
+        };
+      });
+    } else if (deviceSubTab === 'account') {
+      source = accountDevices
+        .filter((d) => d.deviceId !== hostState.hostStatus?.deviceId)
+        .map((d) => {
+          const saved = book.find((b) => b.deviceId === d.deviceId) || {};
+          return {
+            key: saved.key || `relay::${d.deviceId}`,
+            mode: 'relay',
+            deviceId: d.deviceId,
+            name: d.name || d.deviceId,
+            alias: saved.alias || '',
+            note: saved.note || '',
+            tags: saved.tags || [],
+            favorite: Boolean(saved.favorite),
+            savedPin: saved.savedPin || '',
+            mac: saved.mac || '',
+            platform: d.platform || 'win32',
+            online: Boolean(d.online),
+            serverUrl: resolveRelayUrl(),
+          };
+        });
+    } else {
+      source = book.map((b) => {
+        const lanMatch = onlineSet.get(b.deviceId);
+        return {
+          ...b,
+          online: Boolean(lanMatch),
+          lanEndpoints: lanMatch?.lanEndpoints || [],
+          tunnelUrl: lanMatch?.tunnelUrl || '',
+          mac: b.mac || lanMatch?.mac || '',
+        };
+      });
+      if (deviceSubTab === 'favorites') {
+        source = source.filter((item) => item.favorite);
+      } else if (deviceSubTab === 'recent') {
+        source = source.filter((item) => item.lastAt > 0).sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+      }
+    }
 
-        <label className="field">
-          <span>访问密码</span>
-          <input
-            type="password"
-            className="rd-hero-input"
-            value={pin}
-            onChange={(e) => setPin(e.target.value.toUpperCase())}
-            placeholder="8 位密码"
-            autoComplete="current-password"
-            required
-          />
-        </label>
+    if (selectedTag && deviceSubTab !== 'lan' && deviceSubTab !== 'account') {
+      source = source.filter((item) => (item.tags || []).includes(selectedTag));
+    }
 
-        {errorMsg && <div className="alert-error">{errorMsg}</div>}
+    if (q) {
+      source = source.filter((item) =>
+        `${item.alias} ${item.name} ${item.deviceId} ${item.note} ${(item.tags || []).join(' ')}`
+          .toLowerCase()
+          .includes(q),
+      );
+    }
 
-        <button type="submit" className="btn-primary btn-lg rd-connect-cta" disabled={connecting}>
-          {connecting ? '连接中...' : '连接'}
-        </button>
-      </form>
+    return source;
+  }, [deviceSubTab, book, lanDevices, accountDevices, searchQuery, selectedTag, hostState.hostStatus?.deviceId]);
 
-      {logs.length > 0 && (
-        <div className="connect-logs">
-          {logs.slice(-4).map((line, i) => (
-            <div key={i} className="log-line">{line}</div>
-          ))}
-        </div>
-      )}
-
-      {recent.length > 0 && (
-        <div className="recent-section">
-          <div className="rd-recent-head">
-            <h3>最近控制过</h3>
-            <button type="button" className="btn-ghost btn-xs" onClick={() => setWorkspaceTab('devices')}>
-              全部设备 →
-            </button>
-          </div>
-          <div className="recent-chips">
-            {recent.slice(0, 5).map((item) => (
-              <button
-                key={item.deviceId}
-                type="button"
-                className="chip-btn"
-                onClick={() => handlePickRecent(item)}
-              >
-                <span className={`dot ${recentOnlineMap[item.deviceId] ? 'online' : ''}`} />
-                <span>{item.deviceName || item.deviceId}</span>
-                <small className="rd-chip-id">{item.deviceId}</small>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-    </section>
-  );
-
-  const renderDeviceCard = (dev) => (
-    <article
-      key={dev.deviceId}
-      className={`rd-device-card ${deviceId === dev.deviceId ? 'selected' : ''}`}
-      onClick={() => handlePickDevice(dev)}
-    >
-      <div className="rd-device-card-top">
-        <div className="rd-device-title-col">
-          <div className="device-title">
-            <span className={`dot ${dev.online ? 'online' : ''}`} />
-            <strong>{dev.deviceName || dev.deviceId}</strong>
-          </div>
-          <div className="device-sub">
-            <span>{dev.deviceId}</span>
-          </div>
-        </div>
-      </div>
-
-      <div className="rd-device-card-foot">
-        <span className="rd-device-status-txt">{dev.online !== false ? '在线' : '离线'}</span>
-        <button
-          type="button"
-          className="btn-primary btn-xs"
-          onClick={(e) => {
-            e.stopPropagation();
-            handlePickDevice(dev);
-          }}
-        >
-          立即远程
-        </button>
-      </div>
-    </article>
-  );
+  const hasHostColumn = Boolean(desktopApi && hostState.hostStatus);
 
   return (
-    <div className={`connect-shell rd-app-shell tier-${tier}`}>
-      <aside className="rd-sidebar">
-        <div className="rd-brand">
-          <img src="/icon.svg" alt="RemoteDeck" className="brand-icon" />
-          <div className="rd-brand-text">
-            <strong>RemoteDeck</strong>
-            <span>远程控制</span>
-          </div>
-        </div>
+    <div className={`home-shell tier-${tier}`}>
+      <nav className="rd-rail" aria-label="侧边导航">
+        {[
+          ['home', '远程'],
+          ['settings', '设置'],
+          ['phones', '手机'],
+          ['account', '账号'],
+        ].map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={`rail-btn ${railTab === id ? 'active' : ''}`}
+            onClick={() => setRailTab(id)}
+          >
+            <RailIcon name={id} />
+            <span>{label}</span>
+          </button>
+        ))}
 
-        <nav className="rd-nav" aria-label="主导航">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`rd-nav-item ${workspaceTab === item.id ? 'active' : ''}`}
-              onClick={() => setWorkspaceTab(item.id)}
-            >
-              <span className="rd-nav-icon">
-                <NavIcon name={item.id} />
-              </span>
-              <span className="rd-nav-label">{item.label}</span>
-              {item.badge != null && <span className="rd-nav-badge">{item.badge}</span>}
-              {item.dotOnline && <span className="dot online" />}
-            </button>
-          ))}
-        </nav>
+        <div className="rail-spacer" />
 
-        <div className="rd-sidebar-foot">
-          {hostState.hostStatus ? (
-            <div className="rd-self-pill">
-              <span className="dot online" />
-              <div className="rd-self-info">
-                <strong>{hostState.hostStatus.deviceId}</strong>
-                <small>{hostState.hostStatus.elevated ? '管理员模式' : '标准权限'}</small>
-              </div>
-            </div>
+        <button
+          type="button"
+          className="rail-btn"
+          title="切换浅色/深色主题"
+          onClick={() => onChangeTheme?.(effectiveTheme === 'dark' ? 'light' : 'dark')}
+        >
+          {effectiveTheme === 'dark' ? (
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+            </svg>
           ) : (
-            <div className="rd-self-pill">
-              <span className="dot online" />
-              <div className="rd-self-info">
-                <strong>Web 控制端</strong>
-                <small>在线</small>
-              </div>
-            </div>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85">
+              <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+            </svg>
           )}
+          <span>{effectiveTheme === 'dark' ? '浅色' : '深色'}</span>
+        </button>
+      </nav>
 
-          <div className="rd-tier-row">
-            <select
-              className="compact-select"
-              value={layoutOverride}
-              onChange={(e) => onChangeLayoutOverride(e.target.value)}
-              aria-label="界面适配模式"
-            >
-              <option value="auto">自适应</option>
-              <option value="desktop">桌面</option>
-              <option value="tablet">平板</option>
-              <option value="phone">手机</option>
-            </select>
-          </div>
-        </div>
-      </aside>
+      <main className="home-scroll">
+        {railTab === 'home' && (
+          <div className="home-split" style={hasHostColumn ? undefined : { gridTemplateColumns: '1fr' }}>
+            {hasHostColumn && (
+              <HostHeroPanel
+                desktopApi={desktopApi}
+                state={hostState}
+                onOpenSettings={(sec) => {
+                  setSettingsSection(sec || 'general');
+                  setRailTab('settings');
+                }}
+              />
+            )}
 
-      <main className="rd-main">
-        {tier === 'phone' && (
-          <header className="rd-mobile-header">
-            <div className="brand-row">
-              <img src="/icon.svg" alt="RemoteDeck" className="brand-icon" />
-              <div>
-                <h1>RemoteDeck</h1>
-                <p>远程控制</p>
-              </div>
-            </div>
-            <div className="tier-pill-group">
-              <span className="tier-badge">{tier.toUpperCase()}</span>
-              <select
-                className="compact-select"
-                value={layoutOverride}
-                onChange={(e) => onChangeLayoutOverride(e.target.value)}
-                aria-label="界面适配模式"
-              >
-                <option value="auto">自动</option>
-                <option value="desktop">桌面</option>
-                <option value="tablet">平板</option>
-                <option value="phone">手机</option>
-              </select>
-            </div>
-          </header>
-        )}
-
-        <div className="rd-main-scroll">
-          {workspaceTab === 'home' && (
-            <div className="rd-section-stack">
-              <div className={`rd-hero-grid ${desktopApi ? 'has-host' : 'client-only'}`}>
-                {desktopApi ? (
-                  <HostHeroPanel
-                    desktopApi={desktopApi}
-                    state={hostState}
-                    onOpenSection={(sec) => setWorkspaceTab(sec)}
+            <div className="home-main">
+              <form className="connect-panel" onSubmit={(e) => handleSubmitConnect(e, defaultLaunchTab)}>
+                <div className="connect-row">
+                  <input
+                    ref={connectInputRef}
+                    type="text"
+                    className="input-control mono"
+                    value={deviceId}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v.includes('://') && v.includes('?')) {
+                        try {
+                          const u = new URL(v.trim());
+                          const id = u.searchParams.get('id');
+                          const p = u.searchParams.get('pin');
+                          const norm = id ? normalizeDeviceIdInput(id) : u.origin;
+                          pastedHintsRef.current = {
+                            deviceId: norm,
+                            origin: u.origin,
+                            mode: u.searchParams.get('mode') || 'auto',
+                          };
+                          setDeviceId(norm);
+                          if (p) setPin(p.toUpperCase());
+                          return;
+                        } catch {}
+                      }
+                      pastedHintsRef.current = null;
+                      setDeviceId(looksLikeAddress(v) ? v.trim() : v.toUpperCase());
+                    }}
+                    placeholder="输入对方识别码 (如 RD-1234-5678)"
                   />
-                ) : (
-                  <section className="rd-card devices-card">
-                    <div className="rd-card-head">
-                      <div className="rd-title-group">
-                        <div>
-                          <h2>设备 ({devices.length})</h2>
-                        </div>
-                      </div>
-                      <button type="button" className="btn-secondary btn-xs" onClick={fetchDevices}>
-                        {loadingDevices ? '扫描中...' : '刷新'}
-                      </button>
-                    </div>
-                    {devices.length === 0 ? (
-                      <div className="empty-box">
-                        <p>没有在线设备</p>
-                        <small>输入设备 ID 或扫码</small>
-                      </div>
-                    ) : (
-                      <div className="device-list">
-                        {devices.map((dev) => (
-                          <div
-                            key={dev.deviceId}
-                            className={`device-item ${deviceId === dev.deviceId ? 'selected' : ''}`}
-                            onClick={() => handlePickDevice(dev)}
-                          >
-                            <div className="device-main">
-                              <div className="device-title">
-                                <span className={`dot ${dev.online ? 'online' : ''}`} />
-                                <strong>{dev.deviceName || dev.deviceId}</strong>
-                              </div>
-                              <div className="device-sub">
-                                <span>{dev.deviceId}</span>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn-primary btn-xs"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handlePickDevice(dev);
-                              }}
-                            >
-                              连接
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </section>
-                )}
 
-                {renderConnectControlCard()}
-              </div>
-
-              {desktopApi && (
-                <section className="rd-card rd-quick-devices">
-                  <div className="rd-card-head">
-                    <div className="rd-title-group">
-                      <div>
-                        <h3>设备 ({devices.length})</h3>
-                      </div>
-                    </div>
-                    <div className="rd-head-actions">
-                      <button type="button" className="btn-secondary btn-xs" onClick={fetchDevices}>
-                        {loadingDevices ? '扫描中...' : '扫描'}
-                      </button>
-                      <button type="button" className="btn-ghost btn-xs" onClick={() => setWorkspaceTab('devices')}>
-                        查看全部 →
-                      </button>
-                    </div>
+                  <div className="pin-input-wrap">
+                    <input
+                      type={showPinInput ? 'text' : 'password'}
+                      className="input-control mono"
+                      style={{ paddingRight: '32px' }}
+                      value={pin}
+                      onChange={(e) => setPin(e.target.value)}
+                      placeholder="临时或固定密码"
+                    />
+                    <button
+                      type="button"
+                      className="pin-eye-btn"
+                      aria-label="切换密码显示"
+                      onClick={() => setShowPinInput((v) => !v)}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+                        <circle cx="12" cy="12" r="3" />
+                      </svg>
+                    </button>
                   </div>
-                  {devices.length === 0 ? (
-                    <div className="empty-box rd-compact-empty">
-                      <span>暂未发现其他在线主机；可直接把左侧设备代码发给控制端，或在上方输入目标识别码发起远控。</span>
-                    </div>
-                  ) : (
-                    <div className="rd-device-grid">
-                      {devices.slice(0, 4).map(renderDeviceCard)}
-                    </div>
-                  )}
-                </section>
-              )}
-            </div>
-          )}
 
-          {workspaceTab === 'devices' && (
-            <div className="rd-section-stack">
-              <div className="rd-page-head">
-                <div>
-                  <h2>设备与历史</h2>
+                  <button type="submit" className="btn-primary">
+                    立即连接
+                  </button>
                 </div>
-                <div className="rd-head-actions">
+
+                <div className="connect-subrow">
+                  <div className="connect-quick-modes">
+                    <span className="muted" style={{ marginRight: '4px' }}>直达模式:</span>
+                    {[
+                      ['screen', '桌面控制'],
+                      ['files', '文件传输'],
+                      ['terminal', '远程终端'],
+                    ].map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={`tag-chip ${defaultLaunchTab === k ? 'active' : ''}`}
+                        onClick={() => setDefaultLaunchTab(k)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {formError && <div className="alert-error">{formError}</div>}
+                {statusNotice && <div className="alert-info">{statusNotice}</div>}
+              </form>
+
+              <div className="devices-toolbar">
+                <div className="tab-pills" role="tablist">
+                  {[
+                    ['recent', `最近 (${book.filter((x) => x.lastAt > 0).length})`],
+                    ['favorites', `收藏 (${book.filter((x) => x.favorite).length})`],
+                    ['book', `地址簿 (${book.length})`],
+                    ['lan', `附近 (${lanDevices.length})`],
+                    ['account', `我的设备 (${accountDevices.length})`],
+                  ].map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`tab-pill ${deviceSubTab === k ? 'active' : ''}`}
+                      onClick={() => setDeviceSubTab(k)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                   <input
                     type="search"
-                    className="deskhub-search"
-                    value={deviceSearch}
-                    onChange={(e) => setDeviceSearch(e.target.value)}
-                    placeholder="搜索设备名 / ID / 平台..."
+                    className="input-control"
+                    style={{ width: '170px', height: '30px', fontSize: '12px' }}
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="搜索备注 / ID / 标签..."
                   />
-                  <button type="button" className="btn-primary btn-xs" onClick={fetchDevices}>
-                    {loadingDevices ? '扫描中...' : '刷新扫描'}
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() =>
+                      setEditModal({
+                        isNew: true,
+                        mode: 'lan',
+                        deviceId: '',
+                        directUrl: '',
+                        alias: '',
+                        note: '',
+                        tagsText: '',
+                        savedPin: '',
+                        mac: '',
+                        broadcastIp: '255.255.255.255',
+                        favorite: false,
+                      })
+                    }
+                  >
+                    + 添加设备
+                  </button>
+                  <button type="button" className="btn-secondary btn-sm" onClick={fetchLanDevices}>
+                    {loadingDevices ? '扫描中...' : '扫描'}
                   </button>
                 </div>
               </div>
 
-              {accountDevices.length > 0 && (
-                <section className="rd-card">
-                  <div className="rd-card-head">
-                    <h3>我的设备 ({accountDevices.length})</h3>
-                  </div>
-                  <div className="device-list">
-                    {accountDevices.map((dev) => (
-                      <div key={dev.deviceId} className="device-item">
-                        <div className="device-main">
-                          <div className="device-title">
-                            <span className={`dot ${dev.online ? 'online' : ''}`} />
-                            <strong>{dev.name || dev.deviceId}</strong>
-                          </div>
-                          <div className="device-sub">
-                            <span>{dev.deviceId}</span>
-                            <span>{dev.online ? '在线' : '离线'}</span>
-                          </div>
-                        </div>
-                        {dev.deviceId === hostState.hostStatus?.deviceId ? (
-                          <span className="rd-self-badge">本机</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn-primary btn-xs"
-                            disabled={!dev.online}
-                            onClick={() => {
-                              setDeviceId(dev.deviceId);
-                              setPromptTarget({ deviceId: dev.deviceId, deviceName: dev.name || dev.deviceId, mode: 'relay', serverUrl: serverUrl.trim(), fallbackUrl: '' });
-                            }}
-                          >
-                            连接
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </section>
+              {allTags.length > 0 && deviceSubTab !== 'lan' && deviceSubTab !== 'account' && (
+                <div className="tag-filter-row">
+                  <button
+                    type="button"
+                    className={`tag-chip ${selectedTag === '' ? 'active' : ''}`}
+                    onClick={() => setSelectedTag('')}
+                  >
+                    全部标签
+                  </button>
+                  {allTags.map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      className={`tag-chip ${selectedTag === tag ? 'active' : ''}`}
+                      onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
+                    >
+                      {tag}
+                    </button>
+                  ))}
+                </div>
               )}
 
-              {filteredDevices.length === 0 ? (
-                <div className="rd-card empty-box">
-                  <p>没有扫描到在线设备</p>
+              {unifiedCards.length === 0 ? (
+                <div className="card-box rd-empty-panel">
+                  <p>当前列表暂无设备</p>
+                  <small className="muted">可直接输入识别码连接，或点击「+ 添加设备」保存到地址簿</small>
                 </div>
               ) : (
-                <div className="rd-device-grid">
-                  {filteredDevices.map(renderDeviceCard)}
-                </div>
-              )}
-
-              {recent.length > 0 && (
-                <section className="rd-card">
-                  <div className="rd-card-head">
-                    <h3>最近连接设备 ({recent.length})</h3>
-                  </div>
-                  <div className="rd-device-grid">
-                    {recent.map((item) => (
-                      <article
-                        key={item.deviceId}
-                        className="rd-device-card"
-                        onClick={() => handlePickRecent(item)}
-                      >
-                        <div className="rd-device-card-top">
-                          <div className="rd-device-os-badge">{item.mode === 'relay' ? '公网' : '局域网'}</div>
-                          <div className="rd-device-title-col">
-                            <div className="device-title">
-                              <span className={`dot ${recentOnlineMap[item.deviceId] ? 'online' : ''}`} />
-                              <strong>{item.deviceName || item.deviceId}</strong>
+                <div className="device-grid">
+                  {unifiedCards.map((item) => {
+                    const thumb = getDeviceThumbnail(item.deviceId);
+                    const title = item.alias || item.name || item.deviceId || item.directUrl || '未命名主机';
+                    return (
+                      <article key={item.key} className="device-card">
+                        <div className="device-thumb" onClick={() => connectWithItem(item, 'screen')} style={{ cursor: 'pointer' }}>
+                          {thumb ? (
+                            <img src={thumb} alt={title} />
+                          ) : (
+                            <div className="device-thumb-placeholder">
+                              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6">
+                                <rect x="2" y="4" width="20" height="14" rx="2.5" />
+                                <path d="M8 21h8M12 18v3" />
+                              </svg>
+                              <span>{platformLabel(item.platform)}</span>
                             </div>
-                            <div className="device-sub">
-                              <span>{item.deviceId}</span>
-                            </div>
+                          )}
+                          <div className="device-thumb-top">
+                            <span className="device-os-tag">
+                              <span className={`status-dot ${item.online ? 'ok' : ''}`} />
+                              <span>{platformLabel(item.platform)}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className={`star-btn ${item.favorite ? 'fav' : ''}`}
+                              title={item.favorite ? '取消收藏' : '加入收藏'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setBook(toggleDeviceFavorite(item.key));
+                              }}
+                            >
+                              {item.favorite ? '★' : '☆'}
+                            </button>
                           </div>
                         </div>
-                        <div className="rd-device-card-foot">
-                          <span className="rd-device-status-txt">
-                            {recentOnlineMap[item.deviceId] ? '探测在线' : '已保存凭据'}
-                          </span>
-                          <button type="button" className="btn-secondary btn-xs">
-                            重新连接
-                          </button>
+
+                        <div className="device-card-body">
+                          <div className="device-title-row">
+                            <span className="device-title" title={title}>{title}</span>
+                            {item.savedPin ? <span className="badge-pill">已存密码</span> : null}
+                          </div>
+
+                          <div className="device-id-sub mono">{item.deviceId || item.directUrl}</div>
+
+                          {item.note ? <div className="muted" style={{ fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.note}</div> : null}
+
+                          {item.tags?.length > 0 && (
+                            <div className="device-tags-row">
+                              {item.tags.map((t) => (
+                                <span key={t} className="device-mini-tag">{t}</span>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="device-actions">
+                            <button type="button" className="device-act-btn primary" onClick={() => connectWithItem(item, 'screen')}>
+                              桌面
+                            </button>
+                            <button type="button" className="device-act-btn" onClick={() => connectWithItem(item, 'files')}>
+                              文件
+                            </button>
+                            <button type="button" className="device-act-btn" onClick={() => connectWithItem(item, 'terminal')}>
+                              终端
+                            </button>
+                            {item.mac && (
+                              <button type="button" className="device-act-btn" title={`唤醒 ${item.mac}`} onClick={() => handleWol(item)}>
+                                唤醒
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="device-act-btn"
+                              onClick={() =>
+                                setEditModal({
+                                  isNew: false,
+                                  key: item.key,
+                                  mode: item.mode || 'lan',
+                                  deviceId: item.deviceId || '',
+                                  directUrl: item.directUrl || '',
+                                  alias: item.alias || '',
+                                  note: item.note || '',
+                                  tagsText: (item.tags || []).join(', '),
+                                  savedPin: item.savedPin || '',
+                                  mac: item.mac || '',
+                                  broadcastIp: item.broadcastIp || '255.255.255.255',
+                                  favorite: Boolean(item.favorite),
+                                })
+                              }
+                            >
+                              编辑
+                            </button>
+                          </div>
                         </div>
                       </article>
-                    ))}
-                  </div>
-                </section>
+                    );
+                  })}
+                </div>
               )}
             </div>
-          )}
+          </div>
+        )}
 
-          {workspaceTab === 'deskhub' && (
-            <DeskHubView
-              devices={devices}
-              recent={recent}
-              onPickDevice={handlePickDevice}
-              onPickRecent={handlePickRecent}
-            />
-          )}
+        {railTab === 'settings' && (
+          <HostSettingsPanel
+            desktopApi={desktopApi}
+            state={hostState}
+            themeMode={themeMode}
+            onChangeTheme={onChangeTheme}
+            layoutOverride={layoutOverride}
+            onChangeLayoutOverride={onChangeLayoutOverride}
+            initialSection={settingsSection}
+            updateState={updateState}
+          />
+        )}
 
-          {workspaceTab === 'phones' && <PhoneMirrorPane />}
-          {workspaceTab === 'account' && (
-            <AccountPane
-              selfDevice={
-                desktopApi && hostState.hostStatus
-                  ? {
-                      deviceId: hostState.hostStatus.deviceId,
-                      name: hostState.hostStatus.deviceName || '电脑',
-                      platform: 'win32',
-                      kind: 'pc',
-                    }
-                  : {
-                      deviceId: `WEB-${(typeof window !== 'undefined' ? window.location.hostname : 'web')}`,
-                      name: '网页',
-                      platform: 'web',
-                      kind: 'web',
-                    }
-              }
-              onConnectDevice={(id) => {
-                const dev = devices.find((d) => d.deviceId === id);
-                if (dev && dev.online !== false) {
-                  handlePickDevice(dev);
-                  return;
-                }
-                setPromptTarget({ deviceId: id, deviceName: id, mode: 'relay', serverUrl: serverUrl.trim(), fallbackUrl: '' });
-                setWorkspaceTab('home');
-              }}
-            />
-          )}
+        {railTab === 'phones' && <PhoneMirrorPane />}
 
-          {workspaceTab === 'network' && desktopApi && (
-            <HostNetworkPanel desktopApi={desktopApi} state={hostState} />
-          )}
-
-          {workspaceTab === 'settings' && desktopApi && (
-            <HostSettingsPanel desktopApi={desktopApi} state={hostState} />
-          )}
-        </div>
-
-        {tier === 'phone' && (
-          <nav className="rd-bottom-nav" aria-label="移动端导航">
-            {navItems.slice(0, 4).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`rd-bottom-item ${workspaceTab === item.id ? 'active' : ''}`}
-                onClick={() => setWorkspaceTab(item.id)}
-              >
-                <span className="rd-nav-icon">
-                  <NavIcon name={item.id} />
-                </span>
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </nav>
+        {railTab === 'account' && (
+          <AccountPane
+            selfDevice={hostState.hostStatus}
+            onConnectDevice={(targetId) => {
+              setDeviceId(normalizeDeviceIdInput(targetId));
+              setRailTab('home');
+              setTimeout(() => connectInputRef.current?.focus(), 40);
+            }}
+          />
         )}
       </main>
 
       {promptTarget && (
         <div className="modal-backdrop" onClick={() => setPromptTarget(null)}>
           <form
-            className="modal-card modal-pin-card"
+            className="modal-card"
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
-              const p = promptPin.trim();
-              if (!p) return;
-              setPin(p);
+              const cleanPin = promptPin.trim();
+              if (!cleanPin) return;
+              if (promptRemember && promptTarget.key) {
+                setBook(updateDeviceMeta(promptTarget.key, { savedPin: cleanPin }));
+              }
               const target = promptTarget;
               setPromptTarget(null);
-              onConnect({
-                mode: target.mode,
-                serverUrl: target.serverUrl,
-                deviceId: target.deviceId,
-                pin: p,
-                fallbackUrl: target.fallbackUrl || '',
-              });
+              launchConnect({ ...target, pin: cleanPin });
             }}
           >
-            <div className="modal-head">
-              <strong>连接 {promptTarget.deviceName}</strong>
-              <button type="button" className="btn-ghost" onClick={() => setPromptTarget(null)}>
-                关闭
-              </button>
+            <div className="modal-header">
+              <span>连接 {promptTarget.deviceName}</span>
+              <button type="button" className="btn-ghost" onClick={() => setPromptTarget(null)}>关闭</button>
             </div>
-            <div className="field">
-              <span>设备 ID: {promptTarget.deviceId}</span>
+            <div className="form-field">
+              <label>输入临时或固定访问密码 ({promptTarget.deviceId || promptTarget.serverUrl})</label>
               <input
                 type="password"
+                className="input-control mono"
                 value={promptPin}
-                onChange={(e) => setPromptPin(e.target.value.toUpperCase())}
-                placeholder="8 位密码"
+                onChange={(e) => setPromptPin(e.target.value)}
+                placeholder="访问密码"
                 autoFocus
                 required
               />
             </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }} onClick={() => setPromptRemember((v) => !v)}>
+              <span className={`rd-check ${promptRemember ? 'checked' : ''}`}>
+                {promptRemember ? (
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M2 6.2L4.8 9L10 3" />
+                  </svg>
+                ) : null}
+              </span>
+              <span style={{ fontSize: '12.5px' }}>记住访问密码到此设备卡片</span>
+            </div>
             <div className="modal-foot">
-              <button type="button" className="btn-secondary" onClick={() => setPromptTarget(null)}>
-                取消
-              </button>
-              <button type="submit" className="btn-primary">
-                立即远程
-              </button>
+              <button type="button" className="btn-secondary" onClick={() => setPromptTarget(null)}>取消</button>
+              <button type="submit" className="btn-primary">立即连接</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editModal && (
+        <div className="modal-backdrop" onClick={() => setEditModal(null)}>
+          <form
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const nextBook = upsertDeviceRecord({
+                key: editModal.isNew ? undefined : editModal.key,
+                mode: editModal.directUrl.trim() ? 'direct' : 'auto',
+                deviceId: normalizeDeviceIdInput(editModal.deviceId),
+                directUrl: editModal.directUrl.trim(),
+                serverUrl: editModal.directUrl.trim() || resolveRelayUrl(),
+                alias: editModal.alias.trim(),
+                note: editModal.note.trim(),
+                tags: editModal.tagsText,
+                savedPin: editModal.savedPin.trim(),
+                mac: editModal.mac.trim().toUpperCase(),
+                broadcastIp: editModal.broadcastIp.trim(),
+                favorite: editModal.favorite,
+                lastAt: editModal.isNew ? Date.now() : undefined,
+              });
+              setBook(nextBook);
+              setEditModal(null);
+            }}
+          >
+            <div className="modal-header">
+              <span>{editModal.isNew ? '添加设备到地址簿' : '编辑设备信息'}</span>
+              <button type="button" className="btn-ghost" onClick={() => setEditModal(null)}>关闭</button>
+            </div>
+            <div className="form-grid">
+              <div className="form-field">
+                <label>设备备注名</label>
+                <input
+                  type="text"
+                  className="input-control"
+                  value={editModal.alias}
+                  onChange={(e) => setEditModal((m) => ({ ...m, alias: e.target.value }))}
+                  placeholder="例如: 办公室主力机 / 测试服务器"
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                <div className="form-field">
+                  <label>设备识别码 (ID)</label>
+                  <input
+                    type="text"
+                    className="input-control mono"
+                    value={editModal.deviceId}
+                    onChange={(e) => setEditModal((m) => ({ ...m, deviceId: e.target.value.toUpperCase() }))}
+                    placeholder="RD-0000-0000"
+                  />
+                </div>
+                <div className="form-field">
+                  <label>自定义直连地址 (可选，一般留空)</label>
+                  <input
+                    type="text"
+                    className="input-control mono"
+                    value={editModal.directUrl}
+                    onChange={(e) => setEditModal((m) => ({ ...m, directUrl: e.target.value }))}
+                    placeholder="192.168.1.20:9601"
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                <div className="form-field">
+                  <label>无人值守密码 (可选)</label>
+                  <input
+                    type="password"
+                    className="input-control"
+                    value={editModal.savedPin}
+                    onChange={(e) => setEditModal((m) => ({ ...m, savedPin: e.target.value }))}
+                    placeholder="留空则连接时输入"
+                  />
+                </div>
+                <div className="form-field">
+                  <label>标签分组 (逗号分隔)</label>
+                  <input
+                    type="text"
+                    className="input-control"
+                    value={editModal.tagsText}
+                    onChange={(e) => setEditModal((m) => ({ ...m, tagsText: e.target.value }))}
+                    placeholder="办公, 服务器"
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                <div className="form-field">
+                  <label>MAC 地址 (Wake-on-LAN)</label>
+                  <input
+                    type="text"
+                    className="input-control mono"
+                    value={editModal.mac}
+                    onChange={(e) => setEditModal((m) => ({ ...m, mac: e.target.value.toUpperCase() }))}
+                    placeholder="AA:BB:CC:DD:EE:FF"
+                  />
+                </div>
+                <div className="form-field">
+                  <label>备注说明</label>
+                  <input
+                    type="text"
+                    className="input-control"
+                    value={editModal.note}
+                    onChange={(e) => setEditModal((m) => ({ ...m, note: e.target.value }))}
+                    placeholder="位置 / 用途说明"
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="modal-foot">
+              {!editModal.isNew && (
+                <button
+                  type="button"
+                  className="btn-danger-ghost"
+                  onClick={() => {
+                    setBook(removeDeviceRecord(editModal.key));
+                    setEditModal(null);
+                  }}
+                >
+                  移除记录
+                </button>
+              )}
+              <button type="button" className="btn-secondary" onClick={() => setEditModal(null)}>取消</button>
+              <button type="submit" className="btn-primary">保存</button>
             </div>
           </form>
         </div>

@@ -1,5 +1,7 @@
 import { util } from '@kit.ArkTS';
 
+export const DEFAULT_SERVER: string = 'https://miaosizhineng.online';
+
 export class FrameKind {
   static readonly SCREEN: number = 1;
   static readonly PTY_OUT: number = 2;
@@ -62,6 +64,10 @@ export class MsgType {
   static readonly FS_RESULT: string = 'fs_result';
   static readonly FS_ERROR: string = 'fs_error';
 
+  static readonly CHAT_SEND: string = 'chat_send';
+  static readonly CHAT_MESSAGE: string = 'chat_message';
+  static readonly WAKE_LAN: string = 'wake_lan';
+
   static readonly PING: string = 'ping';
   static readonly PONG: string = 'pong';
 }
@@ -110,6 +116,7 @@ export interface AuthOkInfo {
   displays: DisplayInfo[];
   permissions: PermissionsInfo;
   inputAcknowledgements?: boolean;
+  hevcSupported?: boolean;
   lanEndpoints?: LanEndpoint[];
   tunnelUrl?: string;
 }
@@ -175,6 +182,27 @@ export interface RecentDeviceItem {
   tunnelUrl?: string;
   lanEndpoints?: LanEndpoint[];
   updatedAt: number;
+  alias?: string;
+  favorite?: boolean;
+  tags?: string[];
+  note?: string;
+  mac?: string;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  sender: string;
+  text: string;
+  mine: boolean;
+  ts: number;
+}
+
+export interface OutMsgChatSend {
+  type: string;
+  id: string;
+  sender: string;
+  text: string;
+  ts: number;
 }
 
 export interface OutMsgFsZip {
@@ -284,6 +312,7 @@ export interface VideoFrameMeta {
   roiY: number;
   roiW: number;
   roiH: number;
+  codec?: string;
 }
 
 export interface OutMsgForceKey {
@@ -294,6 +323,7 @@ export interface OutMsgForceKey {
 export interface OutMsgCodec {
   type: string;
   codec: string;
+  idleRefine?: boolean;
 }
 
 export interface OutMsgHiRes {
@@ -334,6 +364,7 @@ export interface OutMsgScreen {
   singleFrame?: boolean;
   separateCursor?: boolean;
   codec?: string;
+  idleRefine?: boolean;
 }
 
 export interface OutMsgPrivacy {
@@ -468,11 +499,11 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 export const QUALITY_PRESETS: QualityPreset[] = [
-  { key: 'auto', label: '智能', fps: 30, scale: 0.72, quality: 74 },
-  { key: 'eco', label: '流畅', fps: 24, scale: 0.5, quality: 62 },
-  { key: 'balanced', label: '均衡', fps: 28, scale: 0.72, quality: 76 },
-  { key: 'hd', label: '高清', fps: 30, scale: 0.88, quality: 84 },
-  { key: 'uhd', label: '超清', fps: 24, scale: 1.0, quality: 92 },
+  { key: 'auto', label: '智能', fps: 30, scale: 1.0, quality: 86 },
+  { key: 'eco', label: '流畅', fps: 20, scale: 0.6, quality: 65 },
+  { key: 'balanced', label: '均衡', fps: 24, scale: 0.85, quality: 82 },
+  { key: 'hd', label: '超清', fps: 30, scale: 1.0, quality: 90 },
+  { key: 'uhd', label: '原画', fps: 24, scale: 1.0, quality: 95 },
 ];
 
 export const QUICK_HOTKEYS: QuickHotkey[] = [

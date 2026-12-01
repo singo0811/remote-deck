@@ -114,6 +114,7 @@ export struct ScreenPane {
   private xCompSurfaceId: string = '';
   private xCompVideoW: number = 0;
   private xCompVideoH: number = 0;
+  private xCompIsHevc: boolean = false;
   private bufferedVideoFrame: BufferedVideoFrame | null = null;
   @State videoRoiX: number = 0;
   @State videoRoiY: number = 0;
@@ -127,6 +128,8 @@ export struct ScreenPane {
   @Prop cursorShape: CursorShapeInfo | null = null;
   @Prop canControl: boolean = true;
   @Prop audioEnabled: boolean = false;
+  @Prop isDark: boolean = false;
+  @Prop @Watch('onScaleModeChange') scaleMode: string = 'fit';
   client: RemoteClient | null = null;
   onExitImmersive: () => void = () => {};
   onToggleAudio: () => void = () => {};
@@ -145,7 +148,7 @@ export struct ScreenPane {
   @State rippleVisible: boolean = false;
   @State rippleX: number = 0;
   @State rippleY: number = 0;
-  @State rippleColor: string = '#38BDF8';
+  @State rippleColor: string = '#3B82F6';
 
   @State showVirtualKeys: boolean = false;
   @State showTextBridge: boolean = false;
@@ -230,24 +233,27 @@ export struct ScreenPane {
     if (this.xCompSurfaceId.length === 0) {
       return;
     }
-    if (this.xCompVideoW === 0 && meta.width > 0 && meta.height > 0) {
-      const ok = tsnetBridge.videoInit(this.xCompSurfaceId, meta.width, meta.height);
+    const isHevc: boolean = meta.codec === 'hevc';
+    if ((this.xCompVideoW === 0 || this.xCompIsHevc !== isHevc) && meta.width > 0 && meta.height > 0) {
+      const ok = tsnetBridge.videoInit(this.xCompSurfaceId, meta.width, meta.height, isHevc);
       if (!ok) {
-        this.client?.setCodec('jpeg');
+        this.client?.setCodec(isHevc ? 'h264' : 'jpeg');
         return;
       }
       this.xCompVideoW = meta.width;
       this.xCompVideoH = meta.height;
+      this.xCompIsHevc = isHevc;
     }
     const ptsUs = meta.ts > 0 ? Math.round(meta.ts) : Date.now() * 1000;
-    const rc = tsnetBridge.videoPush(data, ptsUs, meta.key, meta.width, meta.height);
+    const rc = tsnetBridge.videoPush(data, ptsUs, meta.key, meta.width, meta.height, isHevc);
     if (rc === 0) {
-      this.client?.setCodec('jpeg');
+      this.client?.setCodec(isHevc ? 'h264' : 'jpeg');
     } else if (rc === 2) {
       this.client?.requestKeyFrame();
     } else if (meta.width > 0 && meta.height > 0) {
       this.xCompVideoW = meta.width;
       this.xCompVideoH = meta.height;
+      this.xCompIsHevc = isHevc;
     }
   }
 
@@ -268,6 +274,7 @@ export struct ScreenPane {
     this.xCompSurfaceId = '';
     this.xCompVideoW = 0;
     this.xCompVideoH = 0;
+    this.xCompIsHevc = false;
     this.videoRoiX = 0;
     this.videoRoiY = 0;
     this.videoRoiW = 0;
@@ -432,6 +439,23 @@ export struct ScreenPane {
       this.rippleVisible = false;
       this.rippleTimer = -1;
     }, 240);
+  }
+
+  private onScaleModeChange(): void {
+    if (this.scaleMode === 'original') {
+      const targetW = this.directFrameMeta !== null && this.directFrameMeta.width > 0 ? this.directFrameMeta.width : 1920;
+      const rectW = Math.max(1, this.getRenderedImageRect().w);
+      const ratio = Math.max(1.25, Math.min(3.5, targetW / rectW));
+      this.zoom = Number(ratio.toFixed(2));
+      this.panX = 0;
+      this.panY = 0;
+      this.onZoomTick();
+    } else {
+      this.zoom = 1;
+      this.panX = 0;
+      this.panY = 0;
+      this.onZoomTick();
+    }
   }
 
   private clampNorm(v: number): number {
@@ -822,11 +846,11 @@ export struct ScreenPane {
           this.localCursorY = pt.y;
           this.lastLocalCursorMs = now;
           this.client.sendMouse('click', pt.x, pt.y, 'left');
-          this.showRipple(this.downX, this.downY, '#38BDF8');
+          this.showRipple(this.downX, this.downY, '#3B82F6');
         } else {
           this.lastLocalCursorMs = now;
           this.client.sendMouse('click', this.localCursorX, this.localCursorY, 'left');
-          this.showRipple(this.cursorScreenX(), this.cursorScreenY(), '#38BDF8');
+          this.showRipple(this.cursorScreenX(), this.cursorScreenY(), '#3B82F6');
         }
         this.lastTapAt = now;
         this.lastTapX = this.downX;
@@ -913,6 +937,7 @@ export struct ScreenPane {
                   this.xCompSurfaceId = this.xCompController.getXComponentSurfaceId();
                   this.xCompVideoW = 0;
                   this.xCompVideoH = 0;
+                  this.xCompIsHevc = false;
                   if (this.bufferedVideoFrame !== null) {
                     const bf = this.bufferedVideoFrame;
                     this.handleVideoFrame(bf.data, bf.meta);
@@ -922,6 +947,7 @@ export struct ScreenPane {
                   this.xCompSurfaceId = '';
                   this.xCompVideoW = 0;
                   this.xCompVideoH = 0;
+                  this.xCompIsHevc = false;
                   tsnetBridge.videoDestroy();
                 })
                 .hitTestBehavior(HitTestMode.None)
@@ -948,10 +974,10 @@ export struct ScreenPane {
                 LoadingProgress()
                   .width(36)
                   .height(36)
-                  .color('#38BDF8')
+                  .color('#3B82F6')
                 Text('等待远程桌面画面...')
                   .fontSize(13)
-                  .fontColor('#94A3B8')
+                  .fontColor('#8B909A')
               }
             }
 
@@ -981,7 +1007,7 @@ export struct ScreenPane {
                 .hitTestBehavior(HitTestMode.None)
             } else if (this.touchMode === 'trackpad' && (this.videoActive || this.pixelMap !== null)) {
               Circle({ width: 12, height: 12 })
-                .fill('#38BDF8')
+                .fill('#3B82F6')
                 .stroke('#FFFFFF')
                 .strokeWidth(2)
                 .position({
@@ -1012,28 +1038,28 @@ export struct ScreenPane {
 
         if (this.showGuide) {
           Column({ space: 8 }) {
-            Text('触控操作指南')
+            Text('触控操作')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F8FAFC')
-            Text('• 单指轻点：左键点击（连点两下即双击）')
+              .fontColor('#ECEEF2')
+            Text('单指轻点左键，双击打开')
               .fontSize(12)
-              .fontColor('#CBD5E1')
-            Text('• 长按 / 双指轻点：鼠标右键')
+              .fontColor('#8B909A')
+            Text('长按或双指轻点为鼠标右键')
               .fontSize(12)
-              .fontColor('#CBD5E1')
-            Text('• 单指上下滑：滚轮滚动（放大后拖动平移）')
+              .fontColor('#8B909A')
+            Text('单指上下滑动滚轮，双指捏合缩放')
               .fontSize(12)
-              .fontColor('#CBD5E1')
-            Text('• 双指捏合：缩放画面 · 「拖曳」键：拖窗口/框选')
+              .fontColor('#8B909A')
+            Text('开启「拖曳」可用于移动窗口或框选')
               .fontSize(12)
-              .fontColor('#CBD5E1')
+              .fontColor('#8B909A')
             Button('知道了')
               .height(32)
               .fontSize(12)
-              .backgroundColor('#38BDF8')
-              .fontColor('#082F49')
-              .borderRadius(8)
+              .backgroundColor('#3B82F6')
+              .fontColor('#FFFFFF')
+              .borderRadius(6)
               .onClick(() => {
                 this.showGuide = false;
               })
@@ -1041,9 +1067,9 @@ export struct ScreenPane {
           .width('84%')
           .constraintSize({ maxWidth: 320 })
           .padding(16)
-          .backgroundColor('#EE0F172A')
-          .borderRadius(14)
-          .border({ width: 1, color: '#38BDF8' })
+          .backgroundColor('#EE18191C')
+          .borderRadius(10)
+          .border({ width: 1, color: '#3A3E47' })
         }
 
         if (this.compactChrome) {
@@ -1053,9 +1079,9 @@ export struct ScreenPane {
                 Button('展开栏')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor('#1E3A5F')
-                  .fontColor('#38BDF8')
-                  .borderRadius(8)
+                  .backgroundColor('#253147')
+                  .fontColor('#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.orbMenuOpen = false;
@@ -1064,9 +1090,9 @@ export struct ScreenPane {
                 Button(this.touchMode === 'direct' ? '直触' : '指针')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor('#1A2232')
-                  .fontColor('#E2E8F0')
-                  .borderRadius(8)
+                  .backgroundColor('#222429')
+                  .fontColor('#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.touchMode = this.touchMode === 'direct' ? 'trackpad' : 'direct';
@@ -1075,9 +1101,9 @@ export struct ScreenPane {
                 Button(this.dragLock ? '拖曳中' : '拖曳')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor(this.dragLock ? '#1E3A5F' : '#1A2232')
-                  .fontColor(this.dragLock ? '#38BDF8' : '#E2E8F0')
-                  .borderRadius(8)
+                  .backgroundColor(this.dragLock ? '#253147' : '#222429')
+                  .fontColor(this.dragLock ? '#3B82F6' : '#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.dragLock = !this.dragLock;
@@ -1085,9 +1111,9 @@ export struct ScreenPane {
                 Button('右键')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor('#1A2232')
-                  .fontColor('#E2E8F0')
-                  .borderRadius(8)
+                  .backgroundColor('#222429')
+                  .fontColor('#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.client?.sendMouse('click', this.localCursorX, this.localCursorY, 'right');
@@ -1095,9 +1121,9 @@ export struct ScreenPane {
                 Button(this.audioEnabled ? '声音开' : '声音')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor(this.audioEnabled ? '#1E3A5F' : '#1A2232')
-                  .fontColor(this.audioEnabled ? '#38BDF8' : '#E2E8F0')
-                  .borderRadius(8)
+                  .backgroundColor(this.audioEnabled ? '#253147' : '#222429')
+                  .fontColor(this.audioEnabled ? '#3B82F6' : '#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.onToggleAudio();
@@ -1105,9 +1131,9 @@ export struct ScreenPane {
                 Button('快捷键')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor('#1A2232')
-                  .fontColor('#E2E8F0')
-                  .borderRadius(8)
+                  .backgroundColor('#222429')
+                  .fontColor('#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.orbMenuOpen = false;
@@ -1117,9 +1143,9 @@ export struct ScreenPane {
                 Button('键盘')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor('#1A2232')
-                  .fontColor('#E2E8F0')
-                  .borderRadius(8)
+                  .backgroundColor('#222429')
+                  .fontColor('#ECEEF2')
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.orbMenuOpen = false;
@@ -1129,9 +1155,9 @@ export struct ScreenPane {
                 Button('断开')
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor('#451A22')
+                  .backgroundColor('#2D1A1C')
                   .fontColor('#FCA5A5')
-                  .borderRadius(8)
+                  .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
                     this.orbMenuOpen = false;
@@ -1140,20 +1166,20 @@ export struct ScreenPane {
               }
               .width(240)
               .padding(8)
-              .backgroundColor('#E60F172A')
-              .borderRadius(12)
-              .border({ width: 1, color: '#253147' })
+              .backgroundColor('#E618191C')
+              .borderRadius(10)
+              .border({ width: 1, color: '#2A2D34' })
             }
 
-            Button(this.orbMenuOpen ? '×' : '球')
-              .width(44)
-              .height(44)
-              .fontSize(13)
+            Button(this.orbMenuOpen ? '×' : '⋯')
+              .width(38)
+              .height(38)
+              .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .backgroundColor('#CC0F172A')
-              .fontColor('#38BDF8')
-              .borderRadius(22)
-              .border({ width: 1.5, color: '#38BDF8' })
+              .backgroundColor('#CC18191C')
+              .fontColor('#ECEEF2')
+              .borderRadius(8)
+              .border({ width: 1, color: '#3A3E47' })
               .onClick(() => {
                 this.orbMenuOpen = !this.orbMenuOpen;
               })
@@ -1164,7 +1190,7 @@ export struct ScreenPane {
       }
       .width('100%')
       .layoutWeight(1)
-      .backgroundColor('#05070B')
+      .backgroundColor('#0B0C0E')
       .clip(true)
       .focusable(true)
       .onAreaChange((_oldVal: Area, newVal: Area) => {
@@ -1194,17 +1220,17 @@ export struct ScreenPane {
             Row({ space: 8 }) {
               TextInput({
                 text: this.textInput,
-                placeholder: '键盘直连中：直接打字，字符实时到远端（回车=Enter）',
+                placeholder: '键盘直连中，直接输入中英文...',
               })
                 .id('rd-ime-box')
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(13)
-                .fontColor('#E2E8F0')
-                .placeholderColor('#38BDF8')
-                .backgroundColor('#0B0F17')
+                .fontColor('#ECEEF2')
+                .placeholderColor('#8B909A')
+                .backgroundColor('#111214')
                 .borderRadius(8)
-                .border({ width: 1, color: '#38BDF8' })
+                .border({ width: 1, color: '#3B82F6' })
                 .enterKeyType(EnterKeyType.Send)
                 .onChange((val: string) => {
                   this.textInput = val;
@@ -1226,8 +1252,8 @@ export struct ScreenPane {
               Button('收起')
                 .height(38)
                 .fontSize(12)
-                .backgroundColor('#1A2232')
-                .fontColor('#94A3B8')
+                .backgroundColor('#222429')
+                .fontColor('#8B909A')
                 .borderRadius(8)
                 .onClick(() => {
                   this.showTextBridge = false;
@@ -1243,38 +1269,38 @@ export struct ScreenPane {
                   Button('CTRL')
                     .height(30)
                     .fontSize(11)
-                    .backgroundColor(this.ctrlSticky ? '#1E3A5F' : '#1A2232')
-                    .fontColor(this.ctrlSticky ? '#38BDF8' : '#E2E8F0')
+                    .backgroundColor(this.ctrlSticky ? '#253147' : '#222429')
+                    .fontColor(this.ctrlSticky ? '#3B82F6' : '#ECEEF2')
                     .borderRadius(6)
                     .onClick(() => { this.ctrlSticky = !this.ctrlSticky; })
                   Button('ALT')
                     .height(30)
                     .fontSize(11)
-                    .backgroundColor(this.altSticky ? '#1E3A5F' : '#1A2232')
-                    .fontColor(this.altSticky ? '#38BDF8' : '#E2E8F0')
+                    .backgroundColor(this.altSticky ? '#253147' : '#222429')
+                    .fontColor(this.altSticky ? '#3B82F6' : '#ECEEF2')
                     .borderRadius(6)
                     .onClick(() => { this.altSticky = !this.altSticky; })
                   Button('SHIFT')
                     .height(30)
                     .fontSize(11)
-                    .backgroundColor(this.shiftSticky ? '#1E3A5F' : '#1A2232')
-                    .fontColor(this.shiftSticky ? '#38BDF8' : '#E2E8F0')
+                    .backgroundColor(this.shiftSticky ? '#253147' : '#222429')
+                    .fontColor(this.shiftSticky ? '#3B82F6' : '#ECEEF2')
                     .borderRadius(6)
                     .onClick(() => { this.shiftSticky = !this.shiftSticky; })
                   Button('WIN')
                     .height(30)
                     .fontSize(11)
-                    .backgroundColor(this.metaSticky ? '#1E3A5F' : '#1A2232')
-                    .fontColor(this.metaSticky ? '#38BDF8' : '#E2E8F0')
+                    .backgroundColor(this.metaSticky ? '#253147' : '#222429')
+                    .fontColor(this.metaSticky ? '#3B82F6' : '#ECEEF2')
                     .borderRadius(6)
                     .onClick(() => { this.metaSticky = !this.metaSticky; })
-                  Button('←').height(30).fontSize(12).backgroundColor('#1A2232').fontColor('#E2E8F0').borderRadius(6)
+                  Button('←').height(30).fontSize(12).backgroundColor('#222429').fontColor('#ECEEF2').borderRadius(6)
                     .onClick(() => { this.fireHotkey(0x25, false, false, false, false); })
-                  Button('↑').height(30).fontSize(12).backgroundColor('#1A2232').fontColor('#E2E8F0').borderRadius(6)
+                  Button('↑').height(30).fontSize(12).backgroundColor('#222429').fontColor('#ECEEF2').borderRadius(6)
                     .onClick(() => { this.fireHotkey(0x26, false, false, false, false); })
-                  Button('↓').height(30).fontSize(12).backgroundColor('#1A2232').fontColor('#E2E8F0').borderRadius(6)
+                  Button('↓').height(30).fontSize(12).backgroundColor('#222429').fontColor('#ECEEF2').borderRadius(6)
                     .onClick(() => { this.fireHotkey(0x28, false, false, false, false); })
-                  Button('→').height(30).fontSize(12).backgroundColor('#1A2232').fontColor('#E2E8F0').borderRadius(6)
+                  Button('→').height(30).fontSize(12).backgroundColor('#222429').fontColor('#ECEEF2').borderRadius(6)
                     .onClick(() => { this.fireHotkey(0x27, false, false, false, false); })
                 }
               }
@@ -1288,8 +1314,8 @@ export struct ScreenPane {
                     Button(hk.label)
                       .height(30)
                       .fontSize(11)
-                      .backgroundColor('#1A2232')
-                      .fontColor('#E2E8F0')
+                      .backgroundColor('#222429')
+                      .fontColor('#ECEEF2')
                       .borderRadius(6)
                       .onClick(() => {
                         this.fireHotkey(hk.vk, hk.ctrl, hk.alt, hk.shift, hk.meta);
@@ -1309,9 +1335,9 @@ export struct ScreenPane {
               Button(this.touchMode === 'direct' ? '直触模式' : '指针模式')
                 .height(34)
                 .fontSize(12)
-                .backgroundColor('#1E3A5F')
-                .fontColor('#38BDF8')
-                .borderRadius(8)
+                .backgroundColor('#253147')
+                .fontColor('#ECEEF2')
+                .borderRadius(6)
                 .onClick(() => {
                   this.touchMode = this.touchMode === 'direct' ? 'trackpad' : 'direct';
                   this.dragLock = false;
@@ -1320,9 +1346,9 @@ export struct ScreenPane {
               Button(this.dragLock ? '拖曳中' : '拖曳')
                 .height(34)
                 .fontSize(12)
-                .backgroundColor(this.dragLock ? '#1E3A5F' : '#1A2232')
-                .fontColor(this.dragLock ? '#38BDF8' : '#E2E8F0')
-                .borderRadius(8)
+                .backgroundColor(this.dragLock ? '#253147' : '#222429')
+                .fontColor(this.dragLock ? '#3B82F6' : '#ECEEF2')
+                .borderRadius(6)
                 .onClick(() => {
                   this.dragLock = !this.dragLock;
                 })
@@ -1330,9 +1356,9 @@ export struct ScreenPane {
               Button('右键')
                 .height(34)
                 .fontSize(12)
-                .backgroundColor('#1A2232')
-                .fontColor('#E2E8F0')
-                .borderRadius(8)
+                .backgroundColor('#222429')
+                .fontColor('#ECEEF2')
+                .borderRadius(6)
                 .onClick(() => {
                   this.client?.sendMouse('click', this.localCursorX, this.localCursorY, 'right');
                 })
@@ -1340,9 +1366,9 @@ export struct ScreenPane {
               Button('快捷键')
                 .height(34)
                 .fontSize(12)
-                .backgroundColor(this.showVirtualKeys ? '#1E3A5F' : '#1A2232')
-                .fontColor(this.showVirtualKeys ? '#38BDF8' : '#E2E8F0')
-                .borderRadius(8)
+                .backgroundColor(this.showVirtualKeys ? '#253147' : '#222429')
+                .fontColor(this.showVirtualKeys ? '#3B82F6' : '#ECEEF2')
+                .borderRadius(6)
                 .onClick(() => {
                   this.showVirtualKeys = !this.showVirtualKeys;
                 })
@@ -1350,9 +1376,9 @@ export struct ScreenPane {
               Button(this.showTextBridge ? '键盘开' : '键盘')
                 .height(34)
                 .fontSize(12)
-                .backgroundColor(this.showTextBridge ? '#1E3A5F' : '#1A2232')
-                .fontColor(this.showTextBridge ? '#38BDF8' : '#E2E8F0')
-                .borderRadius(8)
+                .backgroundColor(this.showTextBridge ? '#253147' : '#222429')
+                .fontColor(this.showTextBridge ? '#3B82F6' : '#ECEEF2')
+                .borderRadius(6)
                 .onClick(() => {
                   if (this.showTextBridge) {
                     this.showTextBridge = false;
@@ -1365,9 +1391,9 @@ export struct ScreenPane {
                 Button(`重置 ${this.zoom}x`)
                   .height(34)
                   .fontSize(12)
-                  .backgroundColor('#1A2232')
-                  .fontColor('#34D399')
-                  .borderRadius(8)
+                  .backgroundColor('#222429')
+                  .fontColor('#22C55E')
+                  .borderRadius(6)
                   .onClick(() => {
                     this.zoom = 1;
                     this.panX = 0;
@@ -1378,9 +1404,9 @@ export struct ScreenPane {
               Button('手势')
                 .height(34)
                 .fontSize(12)
-                .backgroundColor(this.showGuide ? '#1E3A5F' : '#1A2232')
-                .fontColor(this.showGuide ? '#38BDF8' : '#94A3B8')
-                .borderRadius(8)
+                .backgroundColor(this.showGuide ? '#253147' : '#222429')
+                .fontColor(this.showGuide ? '#3B82F6' : '#8B909A')
+                .borderRadius(6)
                 .onClick(() => {
                   this.showGuide = !this.showGuide;
                 })
@@ -1394,8 +1420,8 @@ export struct ScreenPane {
         .padding(this.isLandscape && this.tier === 'phone'
           ? { left: 10, right: 10, top: 4, bottom: 5 }
           : { left: 10, right: 10, top: 8, bottom: 10 })
-        .backgroundColor('#121824')
-        .border({ width: { top: 1 }, color: '#253147' })
+        .backgroundColor('#18191C')
+        .border({ width: { top: 1 }, color: '#2A2D34' })
       }
     }
     .width('100%')

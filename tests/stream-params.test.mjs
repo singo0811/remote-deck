@@ -60,3 +60,27 @@ test('zoom (hiRes) still prefers full resolution', () => {
   assert.equal(p.scale, 1.0);
   assert.equal(p.maxWidth, 0);
 });
+
+test('HEVC codec uses high-res auto tiers and respects viewport clientMaxWidth', () => {
+  const hevcAuto0 = effectiveStreamParams(
+    { fps: 24, scale: 1.0, quality: 86, maxWidth: 0, clientMaxWidth: 2560, auto: true, codec: 'hevc' },
+    { abrLevel: 0, channel: 'lan' },
+  );
+  assert.equal(hevcAuto0.scale, 1.0);
+  assert.equal(hevcAuto0.maxWidth, 2560);
+  assert.ok(hevcAuto0.quality >= 85);
+
+  const hevcSmallVp = effectiveStreamParams(
+    { fps: 24, scale: 1.0, quality: 86, maxWidth: 0, clientMaxWidth: 960, auto: true, codec: 'hevc' },
+    { abrLevel: 0, channel: 'lan' },
+  );
+  // Floors viewport cap to 1280 so small windows stay sharp.
+  assert.equal(hevcSmallVp.maxWidth, 1280);
+
+  const hevcZoom = effectiveStreamParams(
+    { fps: 24, scale: 1.0, quality: 86, maxWidth: 0, clientMaxWidth: 1600, auto: true, hiRes: true, codec: 'hevc' },
+    { abrLevel: 0, channel: 'relay' },
+  );
+  assert.equal(hevcZoom.maxWidth, 0);
+  assert.ok(hevcZoom.quality >= 92);
+});

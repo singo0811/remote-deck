@@ -581,8 +581,8 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
               </div>
             ) : (
               <div className="rd-empty-panel">
-                <strong>请输入手机 IP 或连接无线调试</strong>
-                <p className="muted">在手机 RemoteDeck 首页点击「开始共享」，再填入手机局域网或 Tailscale IP 即可 60fps 观看。</p>
+                <p>未检测到手机</p>
+                <small className="muted">在手机端开启共享后，展开高级选项填入地址或连接无线调试</small>
               </div>
             )
           ) : frameUrl ? (
@@ -603,16 +603,16 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         </div>
 
         <aside className="rd-phone-controls-card">
-          <h3>快捷按键与输入</h3>
+          <h3>快捷控制</h3>
           <div className="rd-phone-key-grid">
             <button type="button" className="btn-secondary btn-sm" disabled={!selectedSerial || sending} onClick={() => sendAction({ action: 'key', key: 'Back' })}>
-              返回 (Back)
+              返回
             </button>
             <button type="button" className="btn-secondary btn-sm" disabled={!selectedSerial || sending} onClick={() => sendAction({ action: 'key', key: 'Home' })}>
-              桌面 (Home)
+              桌面
             </button>
             <button type="button" className="btn-secondary btn-sm" disabled={!selectedSerial || sending} onClick={() => sendAction({ action: 'key', key: 'Power' })}>
-              锁屏/唤醒
+              锁屏
             </button>
             <button
               type="button"
@@ -620,7 +620,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
               disabled={!selectedSerial || streamMode === 'h264'}
               onClick={() => fetchOneFrame(selectedSerial)}
             >
-              单帧刷新
+              刷新画面
             </button>
           </div>
 
@@ -640,7 +640,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
                 })
               }
             >
-              上滑下一条
+              上滑
             </button>
             <button
               type="button"
@@ -657,7 +657,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
                 })
               }
             >
-              下滑上一条
+              下滑
             </button>
           </div>
 
@@ -666,11 +666,11 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
               type="text"
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="向手机当前输入框发送中英文..."
+              placeholder="输入文本发送到手机..."
               disabled={!selectedSerial || sending}
             />
             <button type="submit" className="btn-primary btn-sm" disabled={!selectedSerial || sending || !inputText.trim()}>
-              发送文本
+              发送
             </button>
           </form>
 

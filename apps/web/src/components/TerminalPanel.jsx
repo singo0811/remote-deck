@@ -18,32 +18,39 @@ const QUICK_KEYS = [
 ];
 
 const THEME = {
-  background: '#060911',
-  foreground: '#dbeafe',
-  cursor: '#38bdf8',
-  selectionBackground: 'rgba(56, 189, 248, 0.28)',
-  black: '#0b1220',
-  red: '#f87171',
-  green: '#34d399',
-  yellow: '#fbbf24',
-  blue: '#60a5fa',
-  magenta: '#c084fc',
-  cyan: '#22d3ee',
-  white: '#e2e8f0',
-  brightBlack: '#64748b',
-  brightRed: '#fca5a5',
-  brightGreen: '#6ee7b7',
-  brightYellow: '#fde68a',
-  brightBlue: '#93c5fd',
-  brightMagenta: '#d8b4fe',
-  brightCyan: '#67e8f9',
-  brightWhite: '#f8fafc',
+  background: '#0b0c0e',
+  foreground: '#e4e6eb',
+  cursor: '#3b82f6',
+  selectionBackground: 'rgba(59, 130, 246, 0.28)',
+  black: '#111214',
+  red: '#ef4444',
+  green: '#22c55e',
+  yellow: '#eab308',
+  blue: '#3b82f6',
+  magenta: '#a855f7',
+  cyan: '#06b6d4',
+  white: '#e4e6eb',
+  brightBlack: '#6b7280',
+  brightRed: '#f87171',
+  brightGreen: '#4ade80',
+  brightYellow: '#facc15',
+  brightBlue: '#60a5fa',
+  brightMagenta: '#c084fc',
+  brightCyan: '#22d3ee',
+  brightWhite: '#ffffff',
 };
 
-export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick }) {
+function defaultShellFor(platform) {
+  const p = String(platform || '').toLowerCase();
+  if (p) return p.includes('win') ? 'powershell' : 'bash';
+  return typeof navigator !== 'undefined' && navigator.userAgent.includes('Win') ? 'powershell' : 'bash';
+}
+
+export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick, remotePlatform = '' }) {
   const [termId] = useState(() => `term-${Math.random().toString(36).slice(2, 8)}`);
-  const [shell, setShell] = useState(() => (navigator.userAgent.includes('Win') ? 'powershell' : 'bash'));
-  const [status, setStatus] = useState('closed');
+  const [shell, setShell] = useState(() => defaultShellFor(remotePlatform));
+  const shellTouchedRef = useRef(false);
+  const [status, setStatus] = useState('已断开');
   const hostRef = useRef(null);
   const termRef = useRef(null);
   const fitRef = useRef(null);
@@ -146,7 +153,7 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick }) {
     const term = termRef.current;
     if (!term || openedRef.current) return undefined;
     openedRef.current = true;
-    setStatus('opening');
+    setStatus('连接中');
     transportRef.current?.sendJson({
       type: MSG.PTY_OPEN,
       id: termIdRef.current,
@@ -169,7 +176,7 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick }) {
       lastSeqRef.current += 1;
       if (ev.id !== termIdRef.current) continue;
       if (ev.kind === 'opened') {
-        setStatus(`running (${ev.mode || 'pty'})`);
+        setStatus('已连接');
       } else if (ev.kind === 'output') {
         historyRef.current += ev.text;
         if (historyRef.current.length > 200000) {
@@ -177,7 +184,7 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick }) {
         }
         term?.write(ev.text);
       } else if (ev.kind === 'exit') {
-        setStatus(`exited (${ev.code ?? 0})`);
+        setStatus(`已退出 (${ev.code ?? 0})`);
         term?.write(`\r\n\x1b[33m[进程已退出，退出码 ${ev.code ?? 0}]\x1b[0m\r\n`);
       }
     }
@@ -185,7 +192,7 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick }) {
 
   const restart = (targetShell = shell) => {
     const term = termRef.current;
-    setStatus('opening');
+    setStatus('连接中');
     transportRef.current?.sendJson({ type: MSG.PTY_CLOSE, id: termIdRef.current });
     term?.reset();
     transportRef.current?.sendJson({
@@ -198,21 +205,19 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick }) {
     term?.focus();
   };
 
-  const tierBadge = tier === 'phone' ? 'phone' : tier;
-
   return (
     <div className={`terminal-panel tier-${tier}`}>
       <div className="panel-toolbar">
         <div className="panel-title">
-          <strong>远程终端</strong>
+          <strong>终端</strong>
           <span className="status-pill">{status}</span>
-          <span className="term-tier-hint">{tierBadge}</span>
         </div>
         <div className="panel-controls">
           <select
             className="compact-select"
             value={shell}
             onChange={(e) => {
+              shellTouchedRef.current = true;
               setShell(e.target.value);
               restart(e.target.value);
             }}

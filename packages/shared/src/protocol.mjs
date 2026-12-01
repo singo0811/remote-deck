@@ -44,6 +44,7 @@ export const MSG = Object.freeze({
   SCREEN_CONFIG: 'screen_config',
   SCREEN_DISPLAYS: 'screen_displays',
   DISPLAYS_INFO: 'displays_info',
+  DISPLAY_MODE: 'display_mode',
 
   // Audio & Privacy
   AUDIO_START: 'audio_start',
@@ -93,6 +94,11 @@ export const MSG = Object.freeze({
   PHONE_RESULT: 'phone_result',
   PHONE_STREAM_START: 'phone_stream_start',
   PHONE_STREAM_STOP: 'phone_stream_stop',
+
+  // In-session Text Chat & Wake-on-LAN
+  CHAT_SEND: 'chat_send',
+  CHAT_MESSAGE: 'chat_message',
+  WAKE_LAN: 'wake_lan',
 
   // Latency Probe
   PING: 'ping',

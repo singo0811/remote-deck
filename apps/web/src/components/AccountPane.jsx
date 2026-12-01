@@ -116,7 +116,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
       <div className="rd-auth-wrap">
         <div className="rd-auth-card">
           <div className="rd-auth-brand">
-            <img src="/icon.svg" alt="" className="rd-auth-logo" />
+            <img src="./icon.svg" alt="RemoteDeck" className="rd-auth-logo" />
             <h2>{mode === 'register' ? '创建账号' : '登录'}</h2>
           </div>
 
@@ -198,10 +198,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
 
       <section className="rd-card rd-feature-card">
         <div className="rd-card-head">
-          <div className="rd-title-group">
-            <span className="dot online" />
-            <div><h3>我的设备</h3></div>
-          </div>
+          <h3>我的设备</h3>
         </div>
         {devices.length ? (
           <div className="device-list">
@@ -209,17 +206,17 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
               <div key={dev.deviceId} className="device-item">
                 <div className="device-main">
                   <div className="device-title">
-                    <span className={`dot ${dev.online ? 'online' : ''}`} />
+                    <span className={`status-dot ${dev.online ? 'ok' : ''}`} />
                     <strong>{dev.name || dev.deviceId}</strong>
                   </div>
                   <div className="device-sub">
-                    <span>{dev.deviceId}</span>
+                    <span className="mono">{dev.deviceId}</span>
                     <span>{dev.online ? '在线' : '离线'}</span>
                   </div>
                 </div>
                 <div className="rd-auth-device-actions">
                   {dev.deviceId === selfDevice?.deviceId ? (
-                    <span className="rd-self-badge">本机</span>
+                    <span className="badge-pill ok">本机</span>
                   ) : (
                     <button
                       type="button"
@@ -232,7 +229,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
                   )}
                   <button
                     type="button"
-                    className="btn-ghost btn-xs"
+                    className="btn-danger-ghost"
                     onClick={async () => {
                       const res = await account.unbindDevice(dev.deviceId, token);
                       if (res.ok) { setUser(res.user); account.saveProfile(res.user); }

@@ -168,7 +168,7 @@ await fs.rm(zipPath, { force: true });
 execFileSync('powershell.exe', [
   '-NoProfile',
   '-Command',
-  `Compress-Archive -Path '${setupDir}\\*' -DestinationPath '${zipPath}' -CompressionLevel Optimal`,
+  `$ErrorActionPreference = 'Stop'; $min = [DateTime]'1980-01-02'; $now = Get-Date; Get-ChildItem -LiteralPath '${setupDir}' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -lt $min } | ForEach-Object { $_.LastWriteTimeUtc = $now }; Compress-Archive -Path '${setupDir}\\*' -DestinationPath '${zipPath}' -CompressionLevel Optimal`,
 ], { stdio: 'inherit' });
 
 console.log(`Installer folder: ${setupDir}`);

@@ -23,6 +23,7 @@ const (
 	cmdSysInfo      byte = 0x0A
 	cmdVideoStart   byte = 0x0C
 	cmdVideoStop    byte = 0x0D
+	cmdDisplayMode  byte = 0x0E
 	cmdPtyOpen      byte = 0x10
 	cmdPtyInput     byte = 0x11
 	cmdPtyResize    byte = 0x12
@@ -95,7 +96,10 @@ type captureReq struct {
 	SeparateCursor bool    `json:"separateCursor"`
 	CursorShapeID  uint64  `json:"cursorShapeId"`
 	Video          bool    `json:"video"`
-	FPS         int     `json:"fps"`
+	VideoCodec     string  `json:"videoCodec"`
+	Chroma444      bool    `json:"chroma444"`
+	RefineLossless bool    `json:"refineLossless"`
+	FPS            int     `json:"fps"`
 	PaceMS      int     `json:"paceMs"`
 	RoiX        float64 `json:"roiX"`
 	RoiY        float64 `json:"roiY"`
@@ -166,6 +170,7 @@ func main() {
 	defer stopVideoEncoder()
 	defer setClipboardWatch(false)
 	defer func() { _ = setPrivacyScreen(false) }()
+	defer restoreAllDisplayModes()
 
 	reader := bufio.NewReaderSize(os.Stdin, 256*1024)
 	var hdr [5]byte
@@ -336,11 +341,48 @@ func main() {
 			}
 			_ = json.Unmarshal(payload, &req)
 			writeJSONFrame(evtJSON, map[string]any{
-				"reqId":        req.ReqID,
-				"op":           "sysinfo",
-				"elevated":     isProcessElevated(),
-				"videoEncoder": videoEncoderAvailable(),
+				"reqId":             req.ReqID,
+				"op":                "sysinfo",
+				"elevated":          isProcessElevated(),
+				"videoEncoder":      videoEncoderAvailable(),
+				"videoCapabilities": videoCapabilities(),
 			})
+
+		case cmdDisplayMode:
+			var req struct {
+				ReqID     string `json:"reqId"`
+				DisplayID int    `json:"displayId"`
+				Width     int    `json:"width"`
+				Height    int    `json:"height"`
+				Restore   bool   `json:"restore"`
+			}
+			if err := json.Unmarshal(payload, &req); err == nil {
+				if req.Restore || req.Width <= 0 || req.Height <= 0 {
+					restoreAllDisplayModes()
+					displays, _ := listDisplaysFresh()
+					writeJSONFrame(evtJSON, map[string]any{
+						"reqId":    req.ReqID,
+						"op":       "display_mode",
+						"ok":       true,
+						"restored": true,
+						"displays": displays,
+					})
+				} else {
+					res, err := setDisplayMode(req.DisplayID, req.Width, req.Height)
+					if err != nil {
+						writeJSONFrame(evtJSON, map[string]any{
+							"reqId": req.ReqID,
+							"op":    "display_mode",
+							"ok":    false,
+							"error": err.Error(),
+						})
+					} else {
+						res["reqId"] = req.ReqID
+						res["op"] = "display_mode"
+						writeJSONFrame(evtJSON, res)
+					}
+				}
+			}
 
 		case cmdPtyOpen:
 			var req ptyOpenReq

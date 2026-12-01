@@ -11,6 +11,7 @@ import {
   formatBytes,
 } from '../protocol/Protocol';
 import { RemoteClient } from '../protocol/RemoteClient';
+import { ThemeColors, getTheme } from '../theme/Theme';
 
 @Component
 export struct FilePane {
@@ -22,6 +23,8 @@ export struct FilePane {
   @Prop editingPath: string = '';
   @Prop @Watch('onEditingContentChange') editingContent: string = '';
   @Prop editingTruncated: boolean = false;
+  @Prop isDark: boolean = false;
+  private t(): ThemeColors { return getTheme(this.isDark); }
   client: RemoteClient | null = null;
 
   onCloseEditor: () => void = () => {};
@@ -167,8 +170,8 @@ export struct FilePane {
               Button(r.name)
                 .height(30)
                 .fontSize(12)
-                .backgroundColor(this.currentPath.startsWith(r.path) ? '#1E3A5F' : '#1A2232')
-                .fontColor(this.currentPath.startsWith(r.path) ? '#38BDF8' : '#E2E8F0')
+                .backgroundColor(this.currentPath.startsWith(r.path) ? this.t().accentSoft : this.t().bgSubtle)
+                .fontColor(this.currentPath.startsWith(r.path) ? this.t().accent : this.t().textMuted)
                 .borderRadius(6)
                 .onClick(() => {
                   this.client?.requestFsList(r.path);
@@ -180,15 +183,15 @@ export struct FilePane {
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
-        .backgroundColor('#121824')
+        .backgroundColor(this.t().bgSurface)
 
         Row({ space: 6 }) {
           if (this.parentPath.length > 0) {
             Button('上级')
               .height(30)
               .fontSize(12)
-              .backgroundColor('#1A2232')
-              .fontColor('#E2E8F0')
+              .backgroundColor(this.t().bgSubtle)
+              .fontColor(this.t().text)
               .borderRadius(6)
               .onClick(() => {
                 this.client?.requestFsList(this.parentPath);
@@ -197,7 +200,7 @@ export struct FilePane {
 
           Text(this.currentPath || '加载中...')
             .fontSize(12)
-            .fontColor('#94A3B8')
+            .fontColor(this.t().textMuted)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
@@ -205,8 +208,8 @@ export struct FilePane {
           Button('+ 目录')
             .height(30)
             .fontSize(12)
-            .backgroundColor('#1A2232')
-            .fontColor('#E2E8F0')
+            .backgroundColor(this.t().bgSubtle)
+            .fontColor(this.t().text)
             .borderRadius(6)
             .onClick(() => {
               this.modalKind = 'mkdir';
@@ -217,8 +220,8 @@ export struct FilePane {
           Button(this.uploadPct >= 0 ? `${this.uploadPct}%` : '上传')
             .height(30)
             .fontSize(12)
-            .backgroundColor('#38BDF8')
-            .fontColor('#082F49')
+            .backgroundColor(this.t().accent)
+            .fontColor('#FFFFFF')
             .borderRadius(6)
             .onClick(() => {
               void this.pickAndUpload();
@@ -227,8 +230,8 @@ export struct FilePane {
           Button(this.selectedPaths.length > 0 ? `打包(${this.selectedPaths.length})` : '打包')
             .height(30)
             .fontSize(12)
-            .backgroundColor(this.selectedPaths.length > 0 ? '#1E3A5F' : '#1A2232')
-            .fontColor(this.selectedPaths.length > 0 ? '#38BDF8' : '#E2E8F0')
+            .backgroundColor(this.selectedPaths.length > 0 ? this.t().accentSoft : this.t().bgSubtle)
+            .fontColor(this.selectedPaths.length > 0 ? this.t().accent : this.t().text)
             .borderRadius(6)
             .onClick(() => {
               this.zipSelected();
@@ -237,8 +240,8 @@ export struct FilePane {
           Button('刷新')
             .height(30)
             .fontSize(12)
-            .backgroundColor('#1A2232')
-            .fontColor('#E2E8F0')
+            .backgroundColor(this.t().bgSubtle)
+            .fontColor(this.t().text)
             .borderRadius(6)
             .onClick(() => {
               if (this.currentPath) {
@@ -250,15 +253,15 @@ export struct FilePane {
         }
         .width('100%')
         .padding({ left: 10, right: 10, bottom: 8 })
-        .backgroundColor('#121824')
-        .border({ width: { bottom: 1 }, color: '#253147' })
+        .backgroundColor(this.t().bgSurface)
+        .border({ width: { bottom: 1 }, color: this.t().border })
 
         if (this.editingPath.length > 0) {
           Column({ space: 8 }) {
             Row({ space: 8 }) {
               Text(this.editingPath)
                 .fontSize(12)
-                .fontColor('#38BDF8')
+                .fontColor(this.t().accent)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
@@ -267,8 +270,8 @@ export struct FilePane {
                 Button('保存')
                   .height(30)
                   .fontSize(12)
-                  .backgroundColor('#34D399')
-                  .fontColor('#064E3B')
+                  .backgroundColor(this.t().ok)
+                  .fontColor('#FFFFFF')
                   .borderRadius(6)
                   .onClick(() => {
                     this.client?.requestFsWriteText(this.editingPath, this.draftText);
@@ -278,8 +281,8 @@ export struct FilePane {
               Button('关闭')
                 .height(30)
                 .fontSize(12)
-                .backgroundColor('#1A2232')
-                .fontColor('#E2E8F0')
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().text)
                 .borderRadius(6)
                 .onClick(() => {
                   this.onCloseEditor();
@@ -292,8 +295,8 @@ export struct FilePane {
               .width('100%')
               .fontSize(12)
               .fontFamily('monospace')
-              .fontColor('#E2E8F0')
-              .backgroundColor('#06090F')
+              .fontColor(this.t().text)
+              .backgroundColor(this.t().bgInset)
               .borderRadius(8)
               .onChange((v: string) => {
                 this.draftText = v;
@@ -302,15 +305,16 @@ export struct FilePane {
           .width('100%')
           .layoutWeight(1)
           .padding(12)
-          .backgroundColor('#0B0F17')
+          .backgroundColor(this.t().bgApp)
         } else if (this.loading) {
           Column({ space: 8 }) {
-            LoadingProgress().width(32).height(32).color('#38BDF8')
-            Text('正在读取目录...').fontSize(12).fontColor('#94A3B8')
+            LoadingProgress().width(32).height(32).color(this.t().accent)
+            Text('正在读取目录...').fontSize(12).fontColor(this.t().textMuted)
           }
           .width('100%')
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
+          .backgroundColor(this.t().bgApp)
         } else {
           List({ space: 6 }) {
             ForEach(this.items, (item: FileItem) => {
@@ -318,24 +322,28 @@ export struct FilePane {
                 Row({ space: 8 }) {
                   Checkbox({ name: item.path, group: 'rd-files' })
                     .select(this.isSelected(item.path))
-                    .selectedColor('#38BDF8')
+                    .selectedColor('#3B82F6')
                     .width(22)
                     .height(22)
                     .onChange(() => {
                       this.toggleSelected(item.path);
                     })
 
-                  Text(item.isDir ? '📁' : '📄')
-                    .fontSize(16)
+                  Text(item.isDir ? '目录' : '文件')
+                    .fontSize(10)
+                    .fontColor(item.isDir ? this.t().accent : this.t().textMuted)
+                    .backgroundColor(this.t().bgSubtle)
+                    .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+                    .borderRadius(4)
                   Column({ space: 2 }) {
                     Text(item.name)
                       .fontSize(14)
-                      .fontColor('#E2E8F0')
+                      .fontColor(this.t().text)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(item.isDir ? '文件夹' : formatBytes(item.size))
                       .fontSize(11)
-                      .fontColor('#64748B')
+                      .fontColor(this.t().textMuted)
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
@@ -351,8 +359,8 @@ export struct FilePane {
                     Button('下载')
                       .height(28)
                       .fontSize(11)
-                      .backgroundColor('#1A2232')
-                      .fontColor('#38BDF8')
+                      .backgroundColor(this.t().bgSubtle)
+                      .fontColor(this.t().text)
                       .borderRadius(6)
                       .onClick(() => {
                         this.client?.requestFsDownload(item.path);
@@ -362,8 +370,8 @@ export struct FilePane {
                   Button('改名')
                     .height(28)
                     .fontSize(11)
-                    .backgroundColor('#1A2232')
-                    .fontColor('#E2E8F0')
+                    .backgroundColor(this.t().bgSubtle)
+                    .fontColor(this.t().text)
                     .borderRadius(6)
                     .onClick(() => {
                       this.modalKind = 'rename';
@@ -374,8 +382,8 @@ export struct FilePane {
                   Button('删')
                     .height(28)
                     .fontSize(11)
-                    .backgroundColor('#451A22')
-                    .fontColor('#FCA5A5')
+                    .backgroundColor(this.t().dangerBg)
+                    .fontColor(this.t().danger)
                     .borderRadius(6)
                     .onClick(() => {
                       this.modalKind = 'delete';
@@ -384,16 +392,16 @@ export struct FilePane {
                 }
                 .width('100%')
                 .padding(10)
-                .backgroundColor('#121824')
-                .borderRadius(10)
-                .border({ width: 1, color: '#253147' })
+                .backgroundColor(this.t().bgSurface)
+                .borderRadius(8)
+                .border({ width: 1, color: this.t().border })
               }
             }, (item: FileItem) => item.path)
           }
           .width('100%')
           .layoutWeight(1)
           .padding(10)
-          .backgroundColor('#0B0F17')
+          .backgroundColor(this.t().bgApp)
         }
       }
       .width('100%')
@@ -411,16 +419,16 @@ export struct FilePane {
             )
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#E2E8F0')
+              .fontColor(this.t().text)
 
             if (this.modalKind !== 'delete') {
               TextInput({ text: this.modalInput, placeholder: '请输入名称' })
                 .height(40)
                 .fontSize(14)
-                .fontColor('#E2E8F0')
-                .backgroundColor('#0B0F17')
+                .fontColor(this.t().text)
+                .backgroundColor(this.t().bgInset)
                 .borderRadius(8)
-                .border({ width: 1, color: '#253147' })
+                .border({ width: 1, color: this.t().border })
                 .onChange((val: string) => {
                   this.modalInput = val;
                 })
@@ -430,8 +438,8 @@ export struct FilePane {
               Button('取消')
                 .layoutWeight(1)
                 .height(38)
-                .backgroundColor('#1A2232')
-                .fontColor('#94A3B8')
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().textMuted)
                 .borderRadius(8)
                 .onClick(() => {
                   this.modalKind = '';
@@ -439,8 +447,8 @@ export struct FilePane {
               Button(this.modalKind === 'delete' ? '确认删除' : '确定')
                 .layoutWeight(1)
                 .height(38)
-                .backgroundColor(this.modalKind === 'delete' ? '#F87171' : '#38BDF8')
-                .fontColor('#082F49')
+                .backgroundColor(this.modalKind === 'delete' ? this.t().danger : this.t().accent)
+                .fontColor('#FFFFFF')
                 .borderRadius(8)
                 .onClick(() => {
                   this.submitModal();
@@ -451,9 +459,9 @@ export struct FilePane {
           .width('86%')
           .constraintSize({ maxWidth: 380 })
           .padding(16)
-          .backgroundColor('#1A2232')
-          .borderRadius(12)
-          .border({ width: 1, color: '#38BDF8' })
+          .backgroundColor(this.t().bgSurface)
+          .borderRadius(10)
+          .border({ width: 1, color: this.t().borderStrong })
         }
         .width('100%')
         .height('100%')

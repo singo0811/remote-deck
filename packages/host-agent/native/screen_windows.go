@@ -141,8 +141,9 @@ var (
 	prevRawW       int
 	prevRawH       int
 	prevRawDispID  int
-	captureRGBA    *image.RGBA
-	captureJpegBuf bytes.Buffer
+	captureRGBA      *image.RGBA
+	captureJpegBuf   bytes.Buffer
+	captureRefineBuf bytes.Buffer
 	// Reused across frames: allocating tens of MB per frame caused GC spikes
 	// (capture p95 was 69ms with a 129ms tail).
 	subPixBuf     []byte
@@ -309,8 +310,8 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		outW = req.MaxWidth
 		outH = int(float64(disp.Height) * float64(req.MaxWidth) / float64(disp.Width))
 	}
-	if req.Video {
-		// yuv420p encoders require even width and height.
+	if req.Video || req.RefineLossless {
+		// yuv420p encoders require even width and height; keep idle refine aligned.
 		outW &^= 1
 		outH &^= 1
 	}
@@ -401,7 +402,13 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		}
 	}
 
-	// H.264 mode: pipe the raw BGRA frame (or ROI crop) straight into ffmpeg (no JPEG encode).
+	// Idle static sharpness refinement: emit one lossless PNG (full 4:4:4 RGB)
+	// frame when the desktop rests without disturbing the active video encoder.
+	if req.RefineLossless {
+		return encodeRefineFrame(raw, outW, outH, disp, req, cursor, cursorShapeOut, frameHash, captureBackend, backendMs, usedDxgi, startedAt)
+	}
+
+	// Video stream mode: pipe raw BGRA (or ROI crop) straight into ffmpeg.
 	if req.Video {
 		roiKey := ""
 		var roiMeta *videoRoiMeta
@@ -476,7 +483,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		}
 		prevVideoRoiKey = roiKey
 		setVideoRoiMeta(roiMeta)
-		if err := startVideoEncoderIfNeeded(vidW, vidH, req.FPS, req.Quality); err != nil {
+		if err := startVideoEncoderIfNeededWithOpts(vidW, vidH, req.FPS, req.Quality, req.VideoCodec, req.Chroma444); err != nil {
 			return nil, nil, err
 		}
 		if err := feedVideoFrame(vidBuf, vidW, vidH); err != nil {
@@ -498,6 +505,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 			"backend":      captureBackend,
 			"bt":           backendMs,
 			"gdi":          !usedDxgi,
+			"codec":        normalizeVideoCodec(req.VideoCodec),
 		}
 		if roiMeta != nil {
 			resp["fullWidth"] = outW
@@ -769,6 +777,106 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 	jpegCopy := make([]byte, captureJpegBuf.Len())
 	copy(jpegCopy, captureJpegBuf.Bytes())
 	return baseMeta(), jpegCopy, nil
+}
+
+func encodeRefineFrame(
+	raw []byte,
+	outW, outH int,
+	disp displayInfo,
+	req captureReq,
+	cursor ptNorm,
+	cursorShapeOut map[string]any,
+	frameHash string,
+	captureBackend string,
+	backendMs float64,
+	usedDxgi bool,
+	startedAt time.Time,
+) (map[string]any, []byte, error) {
+	var encImg *image.RGBA
+	encW, encH := outW, outH
+	var roiMap map[string]float64
+	if req.RoiW > 0.01 && req.RoiH > 0.01 {
+		cx := int(req.RoiX * float64(outW))
+		cy := int(req.RoiY * float64(outH))
+		cw := int(req.RoiW * float64(outW))
+		ch := int(req.RoiH * float64(outH))
+		if cx < 0 {
+			cx = 0
+		}
+		if cy < 0 {
+			cy = 0
+		}
+		if cx+cw > outW {
+			cw = outW - cx
+		}
+		if cy+ch > outH {
+			ch = outH - cy
+		}
+		if cw > 8 && ch > 8 {
+			need := cw * ch * 4
+			if cap(subPixBuf) < need {
+				subPixBuf = make([]byte, need)
+			}
+			sub := &image.RGBA{Pix: subPixBuf[:need], Stride: cw * 4, Rect: image.Rect(0, 0, cw, ch)}
+			bgraSubToRgba(raw, sub.Pix, outW, cx, cy, cw, ch)
+			encImg = sub
+			encW = cw
+			encH = ch
+			roiMap = map[string]float64{"x": req.RoiX, "y": req.RoiY, "w": req.RoiW, "h": req.RoiH}
+		}
+	}
+	if encImg == nil {
+		if captureRGBA == nil || captureRGBA.Bounds().Dx() != outW || captureRGBA.Bounds().Dy() != outH {
+			captureRGBA = image.NewRGBA(image.Rect(0, 0, outW, outH))
+		}
+		bgraToRgbaParallel(raw, captureRGBA.Pix, outW, outH)
+		encImg = captureRGBA
+	}
+
+	captureRefineBuf.Reset()
+	format := "png"
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&captureRefineBuf, encImg); err != nil {
+		return nil, nil, err
+	}
+	if captureRefineBuf.Len() > 2_500_000 {
+		captureRefineBuf.Reset()
+		if err := jpeg.Encode(&captureRefineBuf, encImg, &jpeg.Options{Quality: 96}); err != nil {
+			return nil, nil, err
+		}
+		format = "jpeg"
+	}
+
+	out := make([]byte, captureRefineBuf.Len())
+	copy(out, captureRefineBuf.Bytes())
+	meta := map[string]any{
+		"reqId":        req.ReqID,
+		"displayId":    disp.ID,
+		"width":        encW,
+		"height":       encH,
+		"nativeWidth":  disp.Width,
+		"nativeHeight": disp.Height,
+		"seq":          req.Seq,
+		"hash":         frameHash,
+		"unchanged":    false,
+		"format":       format,
+		"refined":      true,
+		"cursorX":      cursor.nx,
+		"cursorY":      cursor.ny,
+		"backend":      captureBackend,
+		"bt":           backendMs,
+		"gdi":          !usedDxgi,
+		"t":            float64(time.Since(startedAt).Microseconds()) / 1000,
+	}
+	if roiMap != nil {
+		meta["fullWidth"] = outW
+		meta["fullHeight"] = outH
+		meta["roi"] = roiMap
+	}
+	if cursorShapeOut != nil {
+		meta["cursorShape"] = cursorShapeOut
+	}
+	return meta, out, nil
 }
 
 func ensureCaptureSurface(hdcScreen uintptr, w, h int) error {

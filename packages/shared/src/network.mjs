@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import os from 'node:os';
 
 /**
@@ -139,4 +140,79 @@ export function buildIceServers(customServers = [], turnConfig = {}) {
     }
   }
   return servers;
+}
+
+/**
+ * Normalize a MAC address into XX:XX:XX:XX:XX:XX format, or return '' if invalid.
+ */
+export function normalizeMacAddress(mac) {
+  const hex = String(mac || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  if (hex.length !== 12) return '';
+  return hex.match(/.{2}/g).join(':');
+}
+
+/**
+ * Pick the primary physical network interface MAC address (skipping virtual/loopback adapters).
+ */
+export function getPrimaryMacAddress() {
+  const ifaces = os.networkInterfaces();
+  let fallback = '';
+  for (const [ifaceName, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    const isVirtual = isVirtualEndpoint(ifaceName, '');
+    for (const entry of entries) {
+      if (entry.internal) continue;
+      const mac = normalizeMacAddress(entry.mac);
+      if (!mac || mac === '00:00:00:00:00:00') continue;
+      if (!isVirtual && entry.family === 'IPv4') return mac;
+      if (!fallback) fallback = mac;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Build a 102-byte IEEE 802.3 Wake-on-LAN magic packet (6x 0xFF + 16x MAC).
+ */
+export function buildWolMagicPacket(mac) {
+  const normalized = normalizeMacAddress(mac);
+  if (!normalized) {
+    throw new Error('Invalid MAC address for Wake-on-LAN');
+  }
+  const macBytes = Buffer.from(normalized.replace(/:/g, ''), 'hex');
+  const packet = Buffer.alloc(6 + 16 * 6, 0xff);
+  for (let i = 0; i < 16; i += 1) {
+    macBytes.copy(packet, 6 + i * 6);
+  }
+  return packet;
+}
+
+/**
+ * Broadcast a Wake-on-LAN magic packet over UDP.
+ */
+export async function sendWakeOnLan(mac, broadcast = '255.255.255.255', port = 9) {
+  const normalized = normalizeMacAddress(mac);
+  const packet = buildWolMagicPacket(normalized);
+  const targetHost = String(broadcast || '255.255.255.255').trim() || '255.255.255.255';
+  const targetPort = Number(port) || 9;
+  const sock = dgram.createSocket('udp4');
+  try {
+    await new Promise((resolve, reject) => {
+      sock.once('error', reject);
+      sock.bind(0, () => {
+        try {
+          sock.setBroadcast(true);
+          sock.send(packet, targetPort, targetHost, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  } finally {
+    try { sock.close(); } catch {}
+  }
+  return { ok: true, mac: normalized, broadcast: targetHost, port: targetPort };
 }

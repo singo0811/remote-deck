@@ -1,7 +1,10 @@
 import { http } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
-import { common } from '@kit.AbilityKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { Want, common } from '@kit.AbilityKit';
+import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
+import { ThemeColors, getTheme } from '../theme/Theme';
+import { DEFAULT_SERVER } from '../protocol/Protocol';
+import { HarmonyUpdateInfo, checkHarmonyUpdate, getCurrentAppVersion } from '../protocol/Updater';
 
 const SERVER_KEY = 'server_url';
 const PREFS_NAME = 'remotedeck_account';
@@ -87,7 +90,10 @@ const getJson = (url: string, token: string) =>
 
 @Component
 export struct AccountPane {
+  @Prop isDark: boolean = false;
   onConnectDevice: (id: string) => void = () => {};
+  onToast: (msg: string) => void = () => {};
+  private t(): ThemeColors { return getTheme(this.isDark); }
 
   @State token: string = '';
   @State username: string = '';
@@ -101,11 +107,61 @@ export struct AccountPane {
   @State busy: boolean = false;
   @State errorMsg: string = '';
   @State loaded: boolean = false;
+  @State appVersion: string = getCurrentAppVersion();
+  @State checkingUpdate: boolean = false;
+  @State updateInfo: HarmonyUpdateInfo | null = null;
 
-  @State server: string = '';
+  private server: string = DEFAULT_SERVER;
   private phoneId: string = '';
   private pingTimer: number = -1;
   private listTimer: number = -1;
+
+  private openUpdateUrl(url: string): void {
+    try {
+      const ctx = this.getContext();
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: url,
+      };
+      ctx.startAbility(want).catch(() => {
+        this.copyUpdateUrl(url);
+      });
+    } catch {
+      this.copyUpdateUrl(url);
+    }
+  }
+
+  private copyUpdateUrl(url: string): void {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, url);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.onToast('已复制下载链接');
+      }).catch(() => {
+        this.onToast('复制链接失败');
+      });
+    } catch {
+      this.onToast('复制链接失败');
+    }
+  }
+
+  private async runCheckUpdate(): Promise<void> {
+    if (this.checkingUpdate) return;
+    this.checkingUpdate = true;
+    try {
+      const res = await checkHarmonyUpdate(this.server);
+      this.updateInfo = res;
+      if (!res.ok && res.error.length > 0) {
+        this.onToast(`检查更新失败: ${res.error}`);
+      } else if (res.hasUpdate) {
+        this.onToast(`发现新版本 v${res.latestVersion}`);
+      } else {
+        this.onToast(`当前已是最新版本 v${res.currentVersion}`);
+      }
+    } finally {
+      this.checkingUpdate = false;
+    }
+  }
 
   aboutToAppear(): void {
     void this.init();
@@ -153,14 +209,18 @@ export struct AccountPane {
 
   private async init(): Promise<void> {
     await this.ensurePhoneId();
-    this.server = (await this.readPref(SERVER_KEY)) || '';
+    const savedServer = (await this.readPref(SERVER_KEY)).trim().replace(/\/+$/, '');
+    this.server = savedServer.length > 0 ? savedServer : DEFAULT_SERVER;
     const saved = await this.readPref(TOKEN_KEY);
-    if (saved.length === 0 || this.server.length === 0) {
+    if (saved.length === 0) {
       this.loaded = true;
       return;
     }
     const res = await getJson(`${this.server}/api/auth/me`, saved);
     if (res.ok === true) {
+      if (savedServer.length === 0) {
+        await this.writePref(SERVER_KEY, this.server);
+      }
       this.applyUser(saved, res);
       this.startTimers();
     } else {
@@ -230,11 +290,7 @@ export struct AccountPane {
 
   private async submit(): Promise<void> {
     if (this.busy) return;
-    const server = this.server.trim().replace(/\/+$/, '');
-    if (server.length === 0) {
-      this.errorMsg = '请先填写服务器地址';
-      return;
-    }
+    const server = (this.server.trim() || DEFAULT_SERVER).replace(/\/+$/, '');
     this.busy = true;
     this.errorMsg = '';
     try {
@@ -275,102 +331,84 @@ export struct AccountPane {
 
   @Builder
   private authView() {
-    Column({ space: 18 }) {
+    Column({ space: 16 }) {
       Column({ space: 6 }) {
         Text('RemoteDeck')
-          .fontSize(24)
+          .fontSize(22)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#EEF2F9')
+          .fontColor(this.t().text)
           .fontFamily('HarmonyOS Sans')
         Text(this.registerMode ? '创建账号' : '登录')
           .fontSize(13)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
       }
       .alignItems(HorizontalAlign.Center)
       .width('100%')
-      .margin({ top: 8, bottom: 6 })
+      .margin({ top: 6, bottom: 4 })
 
-      Column({ space: 7 }) {
-        Text('服务器')
-          .fontSize(12)
-          .fontColor('#8A9BB8')
-        TextInput({ text: this.server, placeholder: 'https://你的中继地址' })
-          .height(46)
-          .fontSize(14)
-          .fontColor('#EEF2F9')
-          .placeholderColor('#566B88')
-          .backgroundColor('#080C14')
-          .borderRadius(10)
-          .border({ width: 1, color: '#22314C' })
-          .padding({ left: 14, right: 14 })
-          .onChange((v: string) => { this.server = v.trim(); })
-      }
-      .alignItems(HorizontalAlign.Start)
-      .width('100%')
-
-      Column({ space: 7 }) {
+      Column({ space: 6 }) {
         Text('账号')
           .fontSize(12)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
         TextInput({ text: this.nameInput, placeholder: '用户名或邮箱' })
-          .height(46)
+          .height(44)
           .fontSize(15)
-          .fontColor('#EEF2F9')
-          .placeholderColor('#566B88')
-          .backgroundColor('#080C14')
-          .borderRadius(10)
-          .border({ width: 1, color: '#22314C' })
-          .padding({ left: 14, right: 14 })
+          .fontColor(this.t().text)
+          .placeholderColor(this.t().textDim)
+          .backgroundColor(this.t().bgInset)
+          .borderRadius(8)
+          .border({ width: 1, color: this.t().border })
+          .padding({ left: 12, right: 12 })
           .onChange((v: string) => { this.nameInput = v; })
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
 
-      Column({ space: 7 }) {
+      Column({ space: 6 }) {
         Text('密码')
           .fontSize(12)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
         TextInput({ text: this.passwordInput, placeholder: this.registerMode ? '至少 6 位' : '输入密码' })
           .type(InputType.Password)
-          .height(46)
+          .height(44)
           .fontSize(15)
-          .fontColor('#EEF2F9')
-          .placeholderColor('#566B88')
-          .backgroundColor('#080C14')
-          .borderRadius(10)
-          .border({ width: 1, color: '#22314C' })
-          .padding({ left: 14, right: 14 })
+          .fontColor(this.t().text)
+          .placeholderColor(this.t().textDim)
+          .backgroundColor(this.t().bgInset)
+          .borderRadius(8)
+          .border({ width: 1, color: this.t().border })
+          .padding({ left: 12, right: 12 })
           .onChange((v: string) => { this.passwordInput = v; })
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
 
       if (this.isEmailInput()) {
-        Column({ space: 7 }) {
+        Column({ space: 6 }) {
           Text('邮箱验证码')
             .fontSize(12)
-            .fontColor('#8A9BB8')
+            .fontColor(this.t().textMuted)
           Row({ space: 8 }) {
             TextInput({ text: this.codeInput, placeholder: '6 位验证码' })
               .type(InputType.Number)
-              .height(46)
+              .height(44)
               .layoutWeight(1)
               .fontSize(15)
-              .fontColor('#EEF2F9')
-              .placeholderColor('#566B88')
-              .backgroundColor('#080C14')
-              .borderRadius(10)
-              .border({ width: 1, color: '#22314C' })
-              .padding({ left: 14, right: 14 })
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+              .padding({ left: 12, right: 12 })
               .onChange((v: string) => { this.codeInput = v; })
             Button(this.codeSent ? '重发' : '获取')
-              .height(46)
-              .width(84)
+              .height(44)
+              .width(80)
               .fontSize(13)
-              .fontColor('#38BDF8')
-              .backgroundColor('#162032')
-              .borderRadius(10)
-              .border({ width: 1, color: '#22314C' })
+              .fontColor(this.t().text)
+              .backgroundColor(this.t().bgSubtle)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
               .enabled(!this.busy)
               .onClick(() => { void this.sendCode(); })
           }
@@ -383,38 +421,38 @@ export struct AccountPane {
       if (this.errorMsg.length > 0) {
         Text(this.errorMsg)
           .fontSize(12)
-          .fontColor('#FCA5A5')
+          .fontColor(this.t().danger)
           .width('100%')
-          .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-          .backgroundColor('#2A1416')
-          .borderRadius(8)
+          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .backgroundColor(this.t().dangerBg)
+          .borderRadius(6)
       }
 
       Button(this.busy ? '请稍候...' : (this.registerMode ? '注册并登录' : '登录'))
         .width('100%')
-        .height(48)
-        .fontSize(16)
+        .height(44)
+        .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .fontColor('#FFFFFF')
-        .backgroundColor('#2563EB')
-        .borderRadius(10)
+        .backgroundColor(this.t().accent)
+        .borderRadius(8)
         .enabled(!this.busy)
         .margin({ top: 4 })
         .onClick(() => { void this.submit(); })
 
       Text(this.registerMode ? '已有账号，去登录' : '没有账号，去注册')
         .fontSize(12)
-        .fontColor('#38BDF8')
+        .fontColor(this.t().textMuted)
         .onClick(() => {
           this.registerMode = !this.registerMode;
           this.errorMsg = '';
         })
     }
     .width('100%')
-    .padding({ left: 22, right: 22, top: 26, bottom: 26 })
-    .backgroundColor('#0F1623')
-    .borderRadius(18)
-    .border({ width: 1, color: '#22314C' })
+    .padding({ left: 20, right: 20, top: 24, bottom: 24 })
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().border })
     .alignItems(HorizontalAlign.Center)
   }
 
@@ -422,14 +460,14 @@ export struct AccountPane {
   private deviceRow(dev: AccountDevice) {
     Row({ space: 10 }) {
       Circle({ width: 8, height: 8 })
-        .fill(dev.online === true ? '#10B981' : '#64748B')
+        .fill(dev.online === true ? this.t().ok : this.t().textDim)
       Column({ space: 3 }) {
         Text(dev.name ?? dev.deviceId ?? '')
           .fontSize(14)
-          .fontColor('#EEF2F9')
-        Text(`${dev.deviceId ?? ''} · ${dev.online === true ? '在线' : '离线'}`)
+          .fontColor(this.t().text)
+        Text(`${dev.deviceId ?? ''} ${dev.online === true ? '在线' : '离线'}`)
           .fontSize(11)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -437,26 +475,26 @@ export struct AccountPane {
       if (dev.deviceId === this.phoneId) {
         Text('本机')
           .fontSize(12)
-          .fontColor('#38BDF8')
+          .fontColor(this.t().textMuted)
           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor('#162032')
-          .borderRadius(9)
+          .backgroundColor(this.t().bgSubtle)
+          .borderRadius(6)
       } else {
         Button('连接')
           .height(32)
           .fontSize(12)
           .fontColor('#FFFFFF')
-          .backgroundColor(dev.online === true ? '#2563EB' : '#162032')
-          .borderRadius(9)
+          .backgroundColor(dev.online === true ? this.t().accent : this.t().bgSubtle)
+          .borderRadius(6)
           .enabled(dev.online === true)
           .onClick(() => { this.onConnectDevice(dev.deviceId ?? ''); })
       }
     }
     .width('100%')
     .padding(12)
-    .backgroundColor('#080C14')
-    .borderRadius(10)
-    .border({ width: 1, color: '#1B2740' })
+    .backgroundColor(this.t().bgInset)
+    .borderRadius(8)
+    .border({ width: 1, color: this.t().border })
   }
 
   @Builder
@@ -467,10 +505,10 @@ export struct AccountPane {
           Text(this.email.length > 0 ? this.email : this.username)
             .fontSize(17)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#EEF2F9')
+            .fontColor(this.t().text)
           Text('已登录')
             .fontSize(11)
-            .fontColor('#8A9BB8')
+            .fontColor(this.t().textMuted)
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -478,35 +516,35 @@ export struct AccountPane {
         Button('退出')
           .height(32)
           .fontSize(12)
-          .backgroundColor('#162032')
-          .fontColor('#8A9BB8')
-          .borderRadius(9)
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().textMuted)
+          .borderRadius(6)
           .onClick(() => { void this.logout(); })
       }
       .width('100%')
 
-      Divider().color('#1B2740')
+      Divider().color(this.t().border)
 
       Row({ space: 6 }) {
         Text('本机代码')
           .fontSize(12)
-          .fontColor('#8A9BB8')
+          .fontColor(this.t().textMuted)
         Text(this.phoneId)
           .fontSize(12)
-          .fontColor('#CBD5E1')
+          .fontColor(this.t().text)
           .fontFamily('HarmonyOS Sans')
       }
       .width('100%')
 
       Text('我的设备')
         .fontSize(12)
-        .fontColor('#8A9BB8')
+        .fontColor(this.t().textMuted)
         .width('100%')
 
       if (this.devices.length === 0) {
         Text('登录过的电脑和手机会出现在这里')
           .fontSize(12)
-          .fontColor('#64748B')
+          .fontColor(this.t().textDim)
           .width('100%')
       } else {
         ForEach(this.devices, (dev: AccountDevice) => {
@@ -515,25 +553,111 @@ export struct AccountPane {
       }
     }
     .width('100%')
-    .padding(18)
-    .backgroundColor('#0F1623')
-    .borderRadius(16)
-    .border({ width: 1, color: '#22314C' })
+    .padding(16)
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().border })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private updateCard() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Column({ space: 3 }) {
+          Text(`版本与更新 (v${this.appVersion})`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.t().text)
+          Text(
+            this.checkingUpdate
+              ? '正在检查 GitHub 最新版本...'
+              : this.updateInfo === null
+                ? '点击右侧按钮检查 GitHub Releases 新版本'
+                : !this.updateInfo.ok
+                  ? `检查失败: ${this.updateInfo.error}`
+                  : this.updateInfo.hasUpdate
+                    ? `发现新版本 v${this.updateInfo.latestVersion}`
+                    : `已是最新版本 (v${this.updateInfo.latestVersion || this.appVersion})`
+          )
+            .fontSize(12)
+            .fontColor(this.updateInfo?.hasUpdate ? this.t().accent : this.t().textMuted)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Button(this.checkingUpdate ? '检查中...' : '检查更新')
+          .height(32)
+          .fontSize(12)
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().text)
+          .borderRadius(6)
+          .border({ width: 1, color: this.t().border })
+          .enabled(!this.checkingUpdate)
+          .onClick(() => { void this.runCheckUpdate(); })
+      }
+      .width('100%')
+
+      if (this.updateInfo !== null && this.updateInfo.hasUpdate) {
+        if (this.updateInfo.notes.length > 0) {
+          Text(this.updateInfo.notes.slice(0, 240))
+            .fontSize(11)
+            .fontColor(this.t().textMuted)
+            .width('100%')
+            .padding(8)
+            .backgroundColor(this.t().bgInset)
+            .borderRadius(6)
+        }
+
+        Row({ space: 8 }) {
+          Button('下载新版 HAP')
+            .layoutWeight(1)
+            .height(34)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .backgroundColor(this.t().accent)
+            .fontColor('#FFFFFF')
+            .borderRadius(6)
+            .onClick(() => {
+              const target = this.updateInfo?.downloadUrl || this.updateInfo?.releaseUrl || '';
+              if (target.length > 0) this.openUpdateUrl(target);
+            })
+          Button('复制链接')
+            .height(34)
+            .fontSize(12)
+            .backgroundColor(this.t().bgSubtle)
+            .fontColor(this.t().text)
+            .borderRadius(6)
+            .border({ width: 1, color: this.t().border })
+            .onClick(() => {
+              const target = this.updateInfo?.downloadUrl || this.updateInfo?.releaseUrl || '';
+              if (target.length > 0) this.copyUpdateUrl(target);
+            })
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().border })
     .alignItems(HorizontalAlign.Start)
   }
 
   build() {
-    Column() {
+    Column({ space: 14 }) {
       if (!this.loaded) {
         Text('加载中...')
           .fontSize(13)
-          .fontColor('#8A9BB8')
+          .fontColor('#8B909A')
           .margin({ top: 24 })
       } else if (this.token.length > 0) {
         this.profileView()
       } else {
         this.authView()
       }
+      this.updateCard()
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

@@ -5,6 +5,7 @@ import {
   RecentDeviceItem,
   jsonArr,
   jsonAsObject,
+  jsonBool,
   jsonNum,
   jsonStr,
 } from '../protocol/Protocol';
@@ -15,6 +16,7 @@ const KEY_LAST_SERVER = 'last_server_url';
 const KEY_LAST_MODE = 'last_mode';
 const KEY_TSNET_ENABLED = 'tsnet_enabled';
 const KEY_TSNET_AUTH_KEY = 'tsnet_auth_key';
+const KEY_THEME_DARK = 'theme_is_dark';
 
 function parseStoredEndpoints(arr: Object[]): LanEndpoint[] {
   const out: LanEndpoint[] = [];
@@ -30,6 +32,15 @@ function parseStoredEndpoints(arr: Object[]): LanEndpoint[] {
       wsUrl,
       httpUrl: jsonStr(ep, 'httpUrl'),
     });
+  }
+  return out;
+}
+
+function parseTags(arr: Object[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const s = String(arr[i] || '').trim();
+    if (s.length > 0 && out.indexOf(s) < 0) out.push(s);
   }
   return out;
 }
@@ -75,6 +86,11 @@ export class RecentStore {
           tunnelUrl: jsonStr(obj, 'tunnelUrl'),
           lanEndpoints: parseStoredEndpoints(jsonArr(obj, 'lanEndpoints')),
           updatedAt: jsonNum(obj, 'updatedAt', 0),
+          alias: jsonStr(obj, 'alias'),
+          favorite: jsonBool(obj, 'favorite', false),
+          tags: parseTags(jsonArr(obj, 'tags')),
+          note: jsonStr(obj, 'note'),
+          mac: jsonStr(obj, 'mac'),
         });
       }
       return out;
@@ -83,10 +99,25 @@ export class RecentStore {
     }
   }
 
+  private async persistList(list: RecentDeviceItem[]): Promise<void> {
+    if (!this.pref) return;
+    try {
+      await this.pref.put(KEY_RECENT, JSON.stringify(list.slice(0, 24)));
+      await this.pref.flush();
+    } catch {
+      // Ignore storage error
+    }
+  }
+
   async saveRecent(entry: RecentDeviceItem): Promise<RecentDeviceItem[]> {
     const existing = await this.loadRecent();
     let mergedTunnel = entry.tunnelUrl || '';
     let mergedEndpoints: LanEndpoint[] = entry.lanEndpoints || [];
+    let mergedAlias = entry.alias || '';
+    let mergedFav = Boolean(entry.favorite);
+    let mergedTags: string[] = entry.tags || [];
+    let mergedNote = entry.note || '';
+    let mergedMac = entry.mac || '';
     const rest: RecentDeviceItem[] = [];
     for (let i = 0; i < existing.length; i++) {
       const item = existing[i];
@@ -95,12 +126,13 @@ export class RecentStore {
           ? item.deviceId === entry.deviceId
           : item.deviceId === entry.deviceId && item.serverUrl === entry.serverUrl;
       if (sameDevice) {
-        if (!mergedTunnel && item.tunnelUrl) {
-          mergedTunnel = item.tunnelUrl;
-        }
-        if (mergedEndpoints.length === 0 && item.lanEndpoints && item.lanEndpoints.length > 0) {
-          mergedEndpoints = item.lanEndpoints;
-        }
+        if (!mergedTunnel && item.tunnelUrl) mergedTunnel = item.tunnelUrl;
+        if (mergedEndpoints.length === 0 && item.lanEndpoints && item.lanEndpoints.length > 0) mergedEndpoints = item.lanEndpoints;
+        if (!mergedAlias && item.alias) mergedAlias = item.alias;
+        if (item.favorite) mergedFav = true;
+        if (mergedTags.length === 0 && item.tags && item.tags.length > 0) mergedTags = item.tags;
+        if (!mergedNote && item.note) mergedNote = item.note;
+        if (!mergedMac && item.mac) mergedMac = item.mac;
         continue;
       }
       rest.push(item);
@@ -114,23 +146,78 @@ export class RecentStore {
       tunnelUrl: mergedTunnel,
       lanEndpoints: mergedEndpoints,
       updatedAt: entry.updatedAt,
+      alias: mergedAlias,
+      favorite: mergedFav,
+      tags: mergedTags,
+      note: mergedNote,
+      mac: mergedMac,
     };
     const filtered: RecentDeviceItem[] = [mergedEntry];
     for (let i = 0; i < rest.length; i++) {
       filtered.push(rest[i]);
-      if (filtered.length >= 8) break;
+      if (filtered.length >= 24) break;
     }
+    await this.persistList(filtered);
     if (this.pref) {
       try {
-        await this.pref.put(KEY_RECENT, JSON.stringify(filtered));
         await this.pref.put(KEY_LAST_SERVER, entry.serverUrl);
         await this.pref.put(KEY_LAST_MODE, entry.mode);
         await this.pref.flush();
-      } catch {
-        // Ignore storage error
-      }
+      } catch {}
     }
     return filtered;
+  }
+
+  async toggleFavorite(deviceId: string): Promise<RecentDeviceItem[]> {
+    const existing = await this.loadRecent();
+    const next: RecentDeviceItem[] = existing.map((item) => {
+      if (item.deviceId === deviceId) {
+        return {
+          mode: item.mode,
+          serverUrl: item.serverUrl,
+          deviceId: item.deviceId,
+          deviceName: item.deviceName,
+          pin: item.pin,
+          tunnelUrl: item.tunnelUrl,
+          lanEndpoints: item.lanEndpoints,
+          updatedAt: item.updatedAt,
+          alias: item.alias,
+          favorite: !item.favorite,
+          tags: item.tags,
+          note: item.note,
+          mac: item.mac,
+        };
+      }
+      return item;
+    });
+    await this.persistList(next);
+    return next;
+  }
+
+  async updateMeta(deviceId: string, alias: string, note: string, tags: string[], mac: string): Promise<RecentDeviceItem[]> {
+    const existing = await this.loadRecent();
+    const next: RecentDeviceItem[] = existing.map((item) => {
+      if (item.deviceId === deviceId) {
+        return {
+          mode: item.mode,
+          serverUrl: item.serverUrl,
+          deviceId: item.deviceId,
+          deviceName: item.deviceName,
+          pin: item.pin,
+          tunnelUrl: item.tunnelUrl,
+          lanEndpoints: item.lanEndpoints,
+          updatedAt: item.updatedAt,
+          alias: alias.trim(),
+          favorite: item.favorite,
+          tags,
+          note: note.trim(),
+          mac: mac.trim().toUpperCase(),
+        };
+      }
+      return item;
+    });
+    await this.persistList(next);
+    return next;
   }
 
   async loadLastServer(): Promise<string> {
@@ -165,9 +252,7 @@ export class RecentStore {
     try {
       await this.pref.put(KEY_TSNET_ENABLED, enabled);
       await this.pref.flush();
-    } catch {
-      // Ignore storage error
-    }
+    } catch {}
   }
 
   async loadTsnetAuthKey(): Promise<string> {
@@ -184,8 +269,23 @@ export class RecentStore {
     try {
       await this.pref.put(KEY_TSNET_AUTH_KEY, authKey);
       await this.pref.flush();
+    } catch {}
+  }
+
+  async loadThemeDark(): Promise<boolean> {
+    if (!this.pref) return false;
+    try {
+      return await this.pref.get(KEY_THEME_DARK, false) as boolean;
     } catch {
-      // Ignore storage error
+      return false;
     }
+  }
+
+  async saveThemeDark(isDark: boolean): Promise<void> {
+    if (!this.pref) return;
+    try {
+      await this.pref.put(KEY_THEME_DARK, isDark);
+      await this.pref.flush();
+    } catch {}
   }
 }

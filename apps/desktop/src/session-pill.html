@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RemoteDeck 会话控制</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+        overflow: hidden;
+        user-select: none;
+      }
+      .pill {
+        width: 348px;
+        height: 44px;
+        margin: 4px auto;
+        padding: 0 10px 0 12px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.96);
+        border: 1px solid rgba(15, 23, 42, 0.14);
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: #111827;
+        -webkit-app-region: drag;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #16a34a;
+        flex-shrink: 0;
+      }
+      .label {
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .btn {
+        -webkit-app-region: no-drag;
+        height: 26px;
+        padding: 0 9px;
+        border-radius: 999px;
+        border: 1px solid rgba(15, 23, 42, 0.12);
+        background: #f4f5f7;
+        color: #1f2937;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .btn:hover { background: #e5e7eb; }
+      .btn.paused {
+        background: #fff7ed;
+        border-color: #fdba74;
+        color: #c2410c;
+      }
+      .btn.danger {
+        background: #fee2e2;
+        border-color: #fca5a5;
+        color: #b91c1c;
+      }
+      .btn.danger:hover { background: #fecaca; }
+    </style>
+  </head>
+  <body>
+    <div class="pill">
+      <span class="dot"></span>
+      <span class="label" id="statusText">正在被远程控制</span>
+      <button type="button" class="btn" id="toggleInputBtn">暂停键鼠</button>
+      <button type="button" class="btn" id="showWinBtn">窗口</button>
+      <button type="button" class="btn danger" id="disconnectBtn">断开</button>
+    </div>
+    <script>
+      const api = window.remoteDeckDesktop;
+      const statusText = document.getElementById('statusText');
+      const toggleInputBtn = document.getElementById('toggleInputBtn');
+      const showWinBtn = document.getElementById('showWinBtn');
+      const disconnectBtn = document.getElementById('disconnectBtn');
+      let latest = null;
+
+      function render(st) {
+        latest = st;
+        if (!st) return;
+        const count = Number(st.activeSessions || 0);
+        statusText.textContent = count > 1 ? `正在被控制 (${count})` : '正在被远程控制';
+        const controlOn = st.permissions?.control !== false;
+        toggleInputBtn.textContent = controlOn ? '暂停键鼠' : '恢复键鼠';
+        toggleInputBtn.classList.toggle('paused', !controlOn);
+      }
+
+      if (api) {
+        api.getHostStatus().then(render).catch(() => {});
+        api.onHostStatus(render);
+      }
+
+      toggleInputBtn.addEventListener('click', () => {
+        if (!api || !latest) return;
+        const cur = latest.permissions?.control !== false;
+        api.setPermissions({ ...(latest.permissions || {}), control: !cur });
+      });
+
+      showWinBtn.addEventListener('click', () => {
+        api?.showMainWindow?.();
+      });
+
+      disconnectBtn.addEventListener('click', () => {
+        api?.disconnectAllSessions?.();
+      });
+    </script>
+  </body>
+</html>

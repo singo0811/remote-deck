@@ -11,8 +11,12 @@ const repoRoot = path.resolve(harmonyRoot, '../..');
 const stageDir = path.join(os.tmpdir(), 'remotedeck-harmony-build');
 const outDir = path.join(repoRoot, 'dist/RemoteDeck-harmony');
 
-const devEcoDefault = 'D:\\Program Files\\Huawei\\DevEco Studio';
-const devEcoHome = process.env.DEVECO_STUDIO_HOME || devEcoDefault;
+const devEcoCandidates = [
+  'C:\\Program Files\\Huawei\\DevEco Studio',
+  'D:\\Program Files\\Huawei\\DevEco Studio',
+];
+const devEcoDetected = devEcoCandidates.find((dir) => existsSync(path.join(dir, 'tools/hvigor/bin/hvigorw.bat'))) || devEcoCandidates[0];
+const devEcoHome = process.env.DEVECO_STUDIO_HOME || devEcoDetected;
 const ohpmBin = path.join(devEcoHome, 'tools/ohpm/bin/ohpm.bat');
 const hvigorwBin = path.join(devEcoHome, 'tools/hvigor/bin/hvigorw.bat');
 const sdkHome = process.env.DEVECO_SDK_HOME || path.join(devEcoHome, 'sdk');
