@@ -29,7 +29,7 @@ import {
 } from '../protocol/Protocol';
 import { RemoteClient, getPresetByKey } from '../protocol/RemoteClient';
 import { TsnetClient, TsnetStatus, emptyTsnetStatus } from '../protocol/TsnetClient';
-import { HarmonyUpdateInfo, checkHarmonyUpdate } from '../protocol/Updater';
+import { HarmonyUpdateInfo, checkHarmonyUpdate, getCachedDefaultServer } from '../protocol/Updater';
 import { CursorShapeInfo, PhoneShareStatus, ScreenFrameMeta, emptyPhoneShareStatus, parsePhoneShareStatus } from '../protocol/Protocol';
 import { HarmonyAudioPlayer } from '../protocol/AudioPlayer';
 import { RecentStore } from '../storage/RecentStore';
@@ -200,9 +200,13 @@ struct Index {
 
   private async checkAppUpdateSilently(): Promise<void> {
     try {
-      const res = await checkHarmonyUpdate();
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const cachedSrv = await getCachedDefaultServer(ctx);
+      const res = await checkHarmonyUpdate(cachedSrv, ctx);
       if (res.ok && res.hasUpdate) {
         this.availableUpdate = res;
+      } else if (res.ok && res.hotConfig && res.hotConfig.notice.length > 0) {
+        this.showToast(res.hotConfig.notice);
       }
     } catch {
       // Best effort background check
@@ -982,7 +986,7 @@ struct Index {
           const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
           const acctStore: preferences.Preferences = await preferences.getPreferences(ctx, 'remotedeck_account');
           const acctServer = ((await acctStore.get('server_url', '')) as string).trim().replace(/\/+$/, '');
-          effServer = acctServer.length > 0 ? acctServer : DEFAULT_SERVER;
+          effServer = acctServer.length > 0 ? acctServer : await getCachedDefaultServer(ctx);
           this.serverUrl = effServer;
         } catch {
           effServer = DEFAULT_SERVER;

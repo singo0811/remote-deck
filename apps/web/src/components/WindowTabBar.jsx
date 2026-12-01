@@ -17,7 +17,10 @@ export function WindowTabBar({
   const showUpdatePill =
     desktopApi &&
     updateState &&
-    (updateState.status === 'available' || updateState.status === 'downloading' || updateState.status === 'ready');
+    (updateState.status === 'available' ||
+      updateState.status === 'downloading' ||
+      updateState.status === 'ready' ||
+      updateState.status === 'hot-ready');
 
   return (
     <header className="rd-tabbar" role="tablist" aria-label="工作区标签栏">
@@ -89,25 +92,31 @@ export function WindowTabBar({
         {showUpdatePill && (
           <button
             type="button"
-            className={`rd-update-pill ${updateState.status === 'ready' ? 'ready' : ''}`}
+            className={`rd-update-pill ${updateState.status === 'ready' || updateState.status === 'hot-ready' ? 'ready' : ''}`}
             disabled={updateState.status === 'downloading' || updateState.status === 'installing'}
             title={
-              updateState.status === 'ready'
-                ? `v${updateState.latestVersion} 已下载完成，点击重启并升级`
-                : updateState.status === 'downloading'
-                  ? `正在后台下载更新 (${updateState.progress || 0}%)`
-                  : `发现新版本 v${updateState.latestVersion}，点击下载`
+              updateState.status === 'hot-ready'
+                ? `前端热更新 v${updateState.latestVersion} 已就绪，点击立即刷新界面`
+                : updateState.status === 'ready'
+                  ? `v${updateState.latestVersion} 已下载完成，点击重启并升级`
+                  : updateState.status === 'downloading'
+                    ? `正在后台下载更新 (${updateState.progress || 0}%)`
+                    : `发现${updateState.updateMode === 'hot' ? '轻量热更新' : '新版本'} v${updateState.latestVersion}，点击下载`
             }
             onClick={() => {
-              if (updateState.status === 'ready') void desktopApi.installUpdate?.();
+              if (updateState.status === 'ready' || updateState.status === 'hot-ready') void desktopApi.installUpdate?.();
               else if (updateState.status === 'available') void desktopApi.downloadUpdate?.();
             }}
           >
-            {updateState.status === 'ready'
-              ? `重启升级 v${updateState.latestVersion}`
-              : updateState.status === 'downloading'
-                ? `下载更新 ${updateState.progress || 0}%`
-                : `新版本 v${updateState.latestVersion}`}
+            {updateState.status === 'hot-ready'
+              ? `热更新 v${updateState.latestVersion}`
+              : updateState.status === 'ready'
+                ? `重启升级 v${updateState.latestVersion}`
+                : updateState.status === 'downloading'
+                  ? `下载更新 ${updateState.progress || 0}%`
+                  : updateState.updateMode === 'hot'
+                    ? `热更 v${updateState.latestVersion}`
+                    : `新版本 v${updateState.latestVersion}`}
           </button>
         )}
 

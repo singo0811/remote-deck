@@ -172,16 +172,21 @@ export function createDesktopUpdater(options = {}) {
   const isPackaged = Boolean(options.isPackaged);
   const tempDir = options.tempDir || os.tmpdir();
   const updateDir = path.join(tempDir, 'RemoteDeck-Updates');
+  const hotWebRoot = options.hotWebDir || path.join(tempDir, 'RemoteDeck-HotWeb');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const apiBaseUrl = String(options.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
   const getRelayBaseUrl = options.getRelayBaseUrl;
   const onStateChange = options.onStateChange;
+  const onHotWebApplied = options.onHotWebApplied;
+  const onReloadForHotUpdate = options.onReloadForHotUpdate;
   const onBeforeQuitForUpdate = options.onBeforeQuitForUpdate;
 
   const state = {
     status: 'idle',
+    updateMode: 'full',
     repo,
     currentVersion,
+    activeWebVersion: String(options.activeWebVersion || currentVersion).replace(/^v/i, ''),
     latestVersion: '',
     releaseNotes: '',
     releaseUrl: `https://github.com/${repo}/releases`,
@@ -190,6 +195,7 @@ export function createDesktopUpdater(options = {}) {
     assetSize: 0,
     downloadUrl: '',
     sha256: '',
+    hotManifest: null,
     downloadedBytes: 0,
     totalBytes: 0,
     progress: 0,
@@ -266,7 +272,7 @@ export function createDesktopUpdater(options = {}) {
       setState({ status: 'checking', error: '' });
       try {
         const picked = await fetchReleaseMetadata();
-        if (picked.checksumsUrl && picked.windows && !picked.windows.sha256) {
+        if (picked.checksumsUrl) {
           try {
             const sumRes = await fetchImpl(picked.checksumsUrl, {
               headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
@@ -274,26 +280,58 @@ export function createDesktopUpdater(options = {}) {
             });
             if (sumRes.ok) {
               const sums = parseSha256Sums(await sumRes.text());
-              if (sums[picked.windows.name]) {
+              if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
                 picked.windows.sha256 = sums[picked.windows.name];
+              }
+              if (picked.webHot?.name && !picked.webHot.sha256 && sums[picked.webHot.name]) {
+                picked.webHot.sha256 = sums[picked.webHot.name];
               }
             }
           } catch {}
         }
 
-        const newer = compareSemver(picked.version, currentVersion) > 0;
-        const winAsset = picked.windows;
-        if (!newer || !winAsset?.url) {
+        if (picked.hotManifestUrl && !picked.hotManifest) {
+          try {
+            const hmRes = await fetchImpl(picked.hotManifestUrl, {
+              headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+              signal: AbortSignal.timeout(10000),
+            });
+            if (hmRes.ok) {
+              picked.hotManifest = await hmRes.json();
+            }
+          } catch {}
+        }
+
+        const effectiveCurrent =
+          state.activeWebVersion && compareSemver(state.activeWebVersion, currentVersion) > 0
+            ? state.activeWebVersion
+            : currentVersion;
+        const newer = compareSemver(picked.version, effectiveCurrent) > 0;
+        const hotManifest = picked.hotManifest || null;
+        const hotEligible = Boolean(
+          picked.webHot?.url &&
+            hotManifest?.minNativeVersion &&
+            compareSemver(currentVersion, String(hotManifest.minNativeVersion)) >= 0,
+        );
+        const selectedMode = hotEligible ? 'hot' : 'full';
+        const selectedAsset = hotEligible ? picked.webHot : picked.windows;
+        if (hotEligible && selectedAsset && !selectedAsset.sha256 && hotManifest?.webHotSha256) {
+          selectedAsset.sha256 = String(hotManifest.webHotSha256).toLowerCase();
+        }
+
+        if (!newer || !selectedAsset?.url) {
           setState({
             status: 'up-to-date',
-            latestVersion: picked.version || currentVersion,
+            updateMode: selectedMode,
+            latestVersion: picked.version || effectiveCurrent,
             releaseNotes: picked.notes || '',
             releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
             publishedAt: picked.publishedAt || '',
-            assetName: winAsset?.name || '',
-            assetSize: Number(winAsset?.size || 0),
-            downloadUrl: winAsset?.url || '',
-            sha256: winAsset?.sha256 || '',
+            assetName: selectedAsset?.name || '',
+            assetSize: Number(selectedAsset?.size || 0),
+            downloadUrl: selectedAsset?.url || '',
+            sha256: selectedAsset?.sha256 || '',
+            hotManifest,
             downloadedBytes: 0,
             totalBytes: 0,
             progress: 0,
@@ -304,18 +342,18 @@ export function createDesktopUpdater(options = {}) {
           return getState();
         }
 
-        const zipPath = path.join(updateDir, winAsset.name);
+        const zipPath = path.join(updateDir, selectedAsset.name);
         let alreadyReady = false;
         let existingSize = 0;
-        if (existsSync(zipPath)) {
+        if (selectedMode === 'full' && existsSync(zipPath)) {
           try {
             const st = await fs.stat(zipPath);
             existingSize = st.size;
-            if (winAsset.sha256) {
+            if (selectedAsset.sha256) {
               const actual = await computeFileSha256(zipPath);
-              alreadyReady = actual === winAsset.sha256.toLowerCase();
-            } else if (winAsset.size > 0) {
-              alreadyReady = st.size === winAsset.size;
+              alreadyReady = actual === selectedAsset.sha256.toLowerCase();
+            } else if (selectedAsset.size > 0) {
+              alreadyReady = st.size === selectedAsset.size;
             }
           } catch {
             alreadyReady = false;
@@ -325,14 +363,16 @@ export function createDesktopUpdater(options = {}) {
         if (alreadyReady) {
           setState({
             status: 'ready',
+            updateMode: 'full',
             latestVersion: picked.version,
             releaseNotes: picked.notes || '',
             releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
             publishedAt: picked.publishedAt || '',
-            assetName: winAsset.name,
-            assetSize: Number(winAsset.size || existingSize),
-            downloadUrl: winAsset.url,
-            sha256: winAsset.sha256 || '',
+            assetName: selectedAsset.name,
+            assetSize: Number(selectedAsset.size || existingSize),
+            downloadUrl: selectedAsset.url,
+            sha256: selectedAsset.sha256 || '',
+            hotManifest,
             downloadedBytes: existingSize,
             totalBytes: existingSize,
             progress: 100,
@@ -345,16 +385,18 @@ export function createDesktopUpdater(options = {}) {
 
         setState({
           status: 'available',
+          updateMode: selectedMode,
           latestVersion: picked.version,
           releaseNotes: picked.notes || '',
           releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
           publishedAt: picked.publishedAt || '',
-          assetName: winAsset.name,
-          assetSize: Number(winAsset.size || 0),
-          downloadUrl: winAsset.url,
-          sha256: winAsset.sha256 || '',
+          assetName: selectedAsset.name,
+          assetSize: Number(selectedAsset.size || 0),
+          downloadUrl: selectedAsset.url,
+          sha256: selectedAsset.sha256 || '',
+          hotManifest,
           downloadedBytes: 0,
-          totalBytes: Number(winAsset.size || 0),
+          totalBytes: Number(selectedAsset.size || 0),
           progress: 0,
           downloadedZipPath: '',
           error: '',
@@ -388,6 +430,9 @@ export function createDesktopUpdater(options = {}) {
       return getState();
     }
     if (state.status === 'ready' && state.downloadedZipPath && existsSync(state.downloadedZipPath)) {
+      return getState();
+    }
+    if (state.status === 'hot-ready') {
       return getState();
     }
 
@@ -454,6 +499,56 @@ export function createDesktopUpdater(options = {}) {
 
         await fs.rm(zipPath, { force: true }).catch(() => {});
         await fs.rename(partPath, zipPath);
+
+        if (state.updateMode === 'hot') {
+          const safeVer = state.latestVersion.replace(/[^0-9A-Za-z._-]/g, '') || 'hot';
+          const hotTargetDir = path.join(hotWebRoot, `v${safeVer}`);
+          await fs.rm(hotTargetDir, { recursive: true, force: true }).catch(() => {});
+          await fs.mkdir(hotTargetDir, { recursive: true });
+          execFileSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-WindowStyle',
+              'Hidden',
+              '-Command',
+              `Expand-Archive -LiteralPath '${psSingleQuote(zipPath)}' -DestinationPath '${psSingleQuote(hotTargetDir)}' -Force`,
+            ],
+            { windowsHide: true, timeout: 60000 },
+          );
+          if (!existsSync(path.join(hotTargetDir, 'index.html'))) {
+            throw new Error('热更新包缺少 index.html');
+          }
+          await fs.writeFile(
+            path.join(hotWebRoot, 'active.json'),
+            JSON.stringify(
+              {
+                version: state.latestVersion,
+                minNativeVersion: String(state.hotManifest?.minNativeVersion || currentVersion),
+                dir: hotTargetDir,
+                appliedAt: Date.now(),
+              },
+              null,
+              2,
+            ),
+            'utf8',
+          );
+          await onHotWebApplied?.({ dir: hotTargetDir, version: state.latestVersion });
+          await fs.rm(zipPath, { force: true }).catch(() => {});
+          setState({
+            status: 'hot-ready',
+            activeWebVersion: state.latestVersion,
+            downloadedBytes,
+            totalBytes: totalBytes || downloadedBytes,
+            progress: 100,
+            downloadedZipPath: '',
+            sha256: state.sha256 || actualHash,
+            error: '',
+          });
+          return getState();
+        }
+
         setState({
           status: 'ready',
           downloadedBytes,
@@ -483,6 +578,15 @@ export function createDesktopUpdater(options = {}) {
   }
 
   async function installAndRestart() {
+    if (state.status === 'hot-ready') {
+      await onReloadForHotUpdate?.();
+      setState({
+        status: 'up-to-date',
+        progress: 100,
+        error: '',
+      });
+      return { ok: true, hotReloaded: true };
+    }
     if (process.platform !== 'win32') {
       return { ok: false, error: '当前平台暂不支持自动安装' };
     }
@@ -496,6 +600,23 @@ export function createDesktopUpdater(options = {}) {
         zipPath: state.downloadedZipPath,
         error: '当前为源码开发模式，已下载安装包，请通过打包版运行自动升级',
       };
+    }
+
+    if (/\.exe$/i.test(state.downloadedZipPath)) {
+      setState({ status: 'installing', error: '' });
+      try {
+        spawn(state.downloadedZipPath, ['/S', '--wait-pid', String(process.pid)], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        }).unref();
+        await onBeforeQuitForUpdate?.();
+        return { ok: true };
+      } catch (err) {
+        const msg = err?.message || '启动单文件升级程序失败';
+        setState({ status: 'error', error: msg });
+        return { ok: false, error: msg };
+      }
     }
 
     const safeVer = state.latestVersion.replace(/[^0-9A-Za-z._-]/g, '') || 'latest';

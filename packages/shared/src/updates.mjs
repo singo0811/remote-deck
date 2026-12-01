@@ -55,7 +55,7 @@ export function parseSha256Sums(text) {
 export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
   if (!releaseJson || typeof releaseJson !== 'object') return null;
 
-  if ('windows' in releaseJson || 'harmony' in releaseJson) {
+  if ('windows' in releaseJson || 'harmony' in releaseJson || 'webHot' in releaseJson) {
     const version = String(releaseJson.version || releaseJson.tag || '').trim().replace(/^v/i, '');
     return {
       repo: String(releaseJson.repo || repo),
@@ -65,7 +65,10 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
       releaseUrl: String(releaseJson.releaseUrl || `https://github.com/${repo}/releases`),
       publishedAt: String(releaseJson.publishedAt || ''),
       checksumsUrl: '',
+      hotManifestUrl: '',
+      hotManifest: releaseJson.hotManifest || null,
       windows: releaseJson.windows || null,
+      webHot: releaseJson.webHot || null,
       harmony: releaseJson.harmony || null,
     };
   }
@@ -85,8 +88,11 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
       : null;
 
   const checksumsAsset = assets.find((a) => /^SHA256SUMS(\.txt)?$/i.test(String(a?.name || '')));
+  const hotManifestAsset = assets.find((a) => /^hot-manifest\.json$/i.test(String(a?.name || '')));
+  const winExe = assets.find((a) => /Setup-win-x64\.exe$/i.test(String(a?.name || '')));
   const winSetup = assets.find((a) => /Setup-win-x64\.zip$/i.test(String(a?.name || '')));
-  const winPortable = assets.find((a) => /win-x64\.zip$/i.test(String(a?.name || '')));
+  const winPortable = assets.find((a) => /(?<!web-hot\.)win-x64\.zip$/i.test(String(a?.name || '')));
+  const webHotZip = assets.find((a) => /-web-hot\.zip$/i.test(String(a?.name || '')));
   const harmonyHap = assets.find((a) => /-harmony\.hap$/i.test(String(a?.name || '')));
 
   return {
@@ -97,7 +103,10 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
     releaseUrl: String(releaseJson.html_url || `https://github.com/${repo}/releases`),
     publishedAt: String(releaseJson.published_at || ''),
     checksumsUrl: checksumsAsset ? String(checksumsAsset.browser_download_url || '') : '',
-    windows: toAsset(winSetup || winPortable),
+    hotManifestUrl: hotManifestAsset ? String(hotManifestAsset.browser_download_url || '') : '',
+    hotManifest: null,
+    windows: toAsset(winExe || winSetup || winPortable),
+    webHot: toAsset(webHotZip),
     harmony: toAsset(harmonyHap),
   };
 }

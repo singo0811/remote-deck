@@ -906,6 +906,10 @@ export class HostAgent {
     this.#notifyStatus();
   }
 
+  setWebDistDir(dir) {
+    this.webDistDir = dir ? path.resolve(dir) : null;
+  }
+
   async refreshDisplays() {
     try {
       this.displays = await this.native.getDisplays();

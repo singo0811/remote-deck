@@ -1,9 +1,23 @@
 import { http } from '@kit.NetworkKit';
-import { bundleManager } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER } from './Protocol';
 
 export const CURRENT_VERSION: string = '1.2.0';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
+
+const HOT_CONFIG_PREFS = 'remotedeck_hot_config';
+const HOT_CONFIG_KEY = 'manifest_json';
+
+export interface HotConfig {
+  version: string;
+  defaultServer: string;
+  preferHevc: boolean;
+  defaultQuality: string;
+  notice: string;
+  updatedAt: number;
+}
 
 export interface HarmonyUpdateInfo {
   ok: boolean;
@@ -16,6 +30,7 @@ export interface HarmonyUpdateInfo {
   assetSize: number;
   notes: string;
   error: string;
+  hotConfig: HotConfig | null;
 }
 
 interface UpdateHeader {
@@ -43,6 +58,15 @@ interface RelayAssetPayload {
   size?: number;
 }
 
+interface HotManifestPayload {
+  version?: string;
+  defaultServer?: string;
+  preferHevc?: boolean;
+  defaultQuality?: string;
+  notice?: string;
+  harmonyNotice?: string;
+}
+
 interface RelayUpdatesPayload {
   ok?: boolean;
   version?: string;
@@ -50,7 +74,19 @@ interface RelayUpdatesPayload {
   releaseUrl?: string;
   notes?: string;
   harmony?: RelayAssetPayload;
+  hotManifest?: HotManifestPayload;
   error?: string;
+}
+
+export function defaultHotConfig(): HotConfig {
+  return {
+    version: CURRENT_VERSION,
+    defaultServer: DEFAULT_SERVER,
+    preferHevc: true,
+    defaultQuality: 'auto',
+    notice: '',
+    updatedAt: 0,
+  };
 }
 
 export function getCurrentAppVersion(): string {
@@ -63,6 +99,51 @@ export function getCurrentAppVersion(): string {
     // Fallback to baked-in constant
   }
   return CURRENT_VERSION;
+}
+
+export async function loadHotConfig(ctx: common.UIAbilityContext): Promise<HotConfig> {
+  try {
+    const store: preferences.Preferences = await preferences.getPreferences(ctx, HOT_CONFIG_PREFS);
+    const raw = (await store.get(HOT_CONFIG_KEY, '')) as string;
+    if (raw.length > 0) {
+      const parsed = JSON.parse(raw) as HotConfig;
+      if (parsed && parsed.defaultServer) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore corrupt cache
+  }
+  return defaultHotConfig();
+}
+
+export async function saveHotConfig(ctx: common.UIAbilityContext, cfg: HotConfig): Promise<void> {
+  try {
+    const store: preferences.Preferences = await preferences.getPreferences(ctx, HOT_CONFIG_PREFS);
+    await store.put(HOT_CONFIG_KEY, JSON.stringify(cfg));
+    await store.flush();
+  } catch {
+    // Best effort
+  }
+}
+
+export async function getCachedDefaultServer(ctx: common.UIAbilityContext): Promise<string> {
+  const cfg = await loadHotConfig(ctx);
+  const srv = cfg.defaultServer.trim().replace(/\/+$/, '');
+  return srv.length > 0 ? srv : DEFAULT_SERVER;
+}
+
+function toHotConfig(manifest: HotManifestPayload | null | undefined, versionFallback: string): HotConfig | null {
+  if (!manifest) return null;
+  const server = (manifest.defaultServer ?? DEFAULT_SERVER).trim().replace(/\/+$/, '') || DEFAULT_SERVER;
+  return {
+    version: (manifest.version ?? versionFallback).trim().replace(/^v/i, ''),
+    defaultServer: server,
+    preferHevc: manifest.preferHevc !== false,
+    defaultQuality: manifest.defaultQuality ?? 'auto',
+    notice: (manifest.harmonyNotice ?? manifest.notice ?? '').trim(),
+    updatedAt: Date.now(),
+  };
 }
 
 function parseSemverParts(ver: string): number[] | null {
@@ -118,7 +199,27 @@ async function fetchJsonText(url: string, accept: string): Promise<string> {
   }
 }
 
-export async function checkHarmonyUpdate(relayServer: string = DEFAULT_SERVER): Promise<HarmonyUpdateInfo> {
+/**
+ * When distributed via Huawei AppGallery / enterprise channel, shows the official in-app update dialog.
+ * Returns false on sideloaded / self-signed builds so callers seamlessly fall back to GitHub Releases.
+ */
+export async function tryAppGalleryUpdate(ctx: common.UIAbilityContext): Promise<boolean> {
+  try {
+    const res = await updateManager.checkAppUpdate(ctx);
+    if (res.updateAvailable === updateManager.UpdateAvailableCode.LATER_VERSION_EXIST) {
+      const shown = await updateManager.showUpdateDialog(ctx);
+      return shown === updateManager.ShowUpdateResultCode.SHOW_DIALOG_SUCCESS;
+    }
+  } catch {
+    // Sideloaded / debug-signed HAP or device without AppGallery update support
+  }
+  return false;
+}
+
+export async function checkHarmonyUpdate(
+  relayServer: string = DEFAULT_SERVER,
+  ctx?: common.UIAbilityContext,
+): Promise<HarmonyUpdateInfo> {
   const current = getCurrentAppVersion();
   const fallbackReleaseUrl = `https://github.com/${GITHUB_REPO}/releases`;
   let primaryErr = '';
@@ -133,11 +234,25 @@ export async function checkHarmonyUpdate(relayServer: string = DEFAULT_SERVER): 
     if (latest.length > 0) {
       const assets = parsed.assets ?? [];
       let hapAsset: GhAsset | null = null;
+      let hotAsset: GhAsset | null = null;
       for (let i = 0; i < assets.length; i++) {
-        const name = assets[i].name ?? '';
-        if (name.toLowerCase().endsWith('-harmony.hap') || name.toLowerCase().endsWith('.hap')) {
+        const name = (assets[i].name ?? '').toLowerCase();
+        if (!hapAsset && (name.endsWith('-harmony.hap') || name.endsWith('.hap'))) {
           hapAsset = assets[i];
-          break;
+        } else if (!hotAsset && name === 'hot-manifest.json') {
+          hotAsset = assets[i];
+        }
+      }
+      let hotCfg: HotConfig | null = null;
+      if (hotAsset?.browser_download_url) {
+        try {
+          const hmRaw = await fetchJsonText(hotAsset.browser_download_url, 'application/json');
+          hotCfg = toHotConfig(JSON.parse(hmRaw) as HotManifestPayload, latest);
+          if (hotCfg && ctx) {
+            await saveHotConfig(ctx, hotCfg);
+          }
+        } catch {
+          // Best-effort hot-config sync
         }
       }
       const releaseUrl = parsed.html_url ?? fallbackReleaseUrl;
@@ -152,6 +267,7 @@ export async function checkHarmonyUpdate(relayServer: string = DEFAULT_SERVER): 
         assetSize: hapAsset?.size ?? 0,
         notes: parsed.body ?? '',
         error: '',
+        hotConfig: hotCfg,
       };
     }
     primaryErr = 'GitHub 发布信息缺少版本号';
@@ -165,6 +281,10 @@ export async function checkHarmonyUpdate(relayServer: string = DEFAULT_SERVER): 
     const parsed = JSON.parse(raw) as RelayUpdatesPayload;
     const latest = (parsed.version ?? parsed.tag ?? '').trim().replace(/^v/i, '');
     if (parsed.ok === true && latest.length > 0) {
+      const hotCfg = toHotConfig(parsed.hotManifest, latest);
+      if (hotCfg && ctx) {
+        await saveHotConfig(ctx, hotCfg);
+      }
       const releaseUrl = parsed.releaseUrl ?? fallbackReleaseUrl;
       return {
         ok: true,
@@ -177,6 +297,7 @@ export async function checkHarmonyUpdate(relayServer: string = DEFAULT_SERVER): 
         assetSize: parsed.harmony?.size ?? 0,
         notes: parsed.notes ?? '',
         error: '',
+        hotConfig: hotCfg,
       };
     }
     primaryErr = parsed.error ?? primaryErr;
@@ -195,5 +316,6 @@ export async function checkHarmonyUpdate(relayServer: string = DEFAULT_SERVER): 
     assetSize: 0,
     notes: '',
     error: primaryErr || '检查更新失败',
+    hotConfig: null,
   };
 }

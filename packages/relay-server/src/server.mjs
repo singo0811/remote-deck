@@ -79,9 +79,23 @@ export function createRelayServer(options = {}) {
             if (picked.windows?.name && sums[picked.windows.name]) {
               picked.windows.sha256 = sums[picked.windows.name];
             }
+            if (picked.webHot?.name && sums[picked.webHot.name]) {
+              picked.webHot.sha256 = sums[picked.webHot.name];
+            }
             if (picked.harmony?.name && sums[picked.harmony.name]) {
               picked.harmony.sha256 = sums[picked.harmony.name];
             }
+          }
+        } catch {}
+      }
+      if (picked.hotManifestUrl && !picked.hotManifest) {
+        try {
+          const hmRes = await updatesFetchImpl(picked.hotManifestUrl, {
+            headers: { 'user-agent': 'RemoteDeck-Relay' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (hmRes.ok) {
+            picked.hotManifest = await hmRes.json();
           }
         } catch {}
       }
@@ -94,7 +108,9 @@ export function createRelayServer(options = {}) {
         releaseUrl: picked.releaseUrl,
         notes: picked.notes,
         windows: picked.windows,
+        webHot: picked.webHot,
         harmony: picked.harmony,
+        hotManifest: picked.hotManifest || null,
       };
       updatesCache = payload;
       updatesCacheAt = Date.now();

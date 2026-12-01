@@ -4,7 +4,14 @@ import { Want, common } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { ThemeColors, getTheme } from '../theme/Theme';
 import { DEFAULT_SERVER } from '../protocol/Protocol';
-import { HarmonyUpdateInfo, checkHarmonyUpdate, getCurrentAppVersion } from '../protocol/Updater';
+import {
+  HarmonyUpdateInfo,
+  HotConfig,
+  checkHarmonyUpdate,
+  getCurrentAppVersion,
+  loadHotConfig,
+  tryAppGalleryUpdate,
+} from '../protocol/Updater';
 
 const SERVER_KEY = 'server_url';
 const PREFS_NAME = 'remotedeck_account';
@@ -110,6 +117,7 @@ export struct AccountPane {
   @State appVersion: string = getCurrentAppVersion();
   @State checkingUpdate: boolean = false;
   @State updateInfo: HarmonyUpdateInfo | null = null;
+  @State hotConfig: HotConfig | null = null;
 
   private server: string = DEFAULT_SERVER;
   private phoneId: string = '';
@@ -149,8 +157,14 @@ export struct AccountPane {
     if (this.checkingUpdate) return;
     this.checkingUpdate = true;
     try {
-      const res = await checkHarmonyUpdate(this.server);
+      const ctx = this.getContext();
+      const handledByStore = await tryAppGalleryUpdate(ctx);
+      if (handledByStore) {
+        return;
+      }
+      const res = await checkHarmonyUpdate(this.server, ctx);
       this.updateInfo = res;
+      this.hotConfig = res.hotConfig ?? await loadHotConfig(ctx);
       if (!res.ok && res.error.length > 0) {
         this.onToast(`检查更新失败: ${res.error}`);
       } else if (res.hasUpdate) {
@@ -209,8 +223,10 @@ export struct AccountPane {
 
   private async init(): Promise<void> {
     await this.ensurePhoneId();
+    const cachedHot = await loadHotConfig(this.getContext());
+    this.hotConfig = cachedHot;
     const savedServer = (await this.readPref(SERVER_KEY)).trim().replace(/\/+$/, '');
-    this.server = savedServer.length > 0 ? savedServer : DEFAULT_SERVER;
+    this.server = savedServer.length > 0 ? savedServer : (cachedHot.defaultServer || DEFAULT_SERVER);
     const saved = await this.readPref(TOKEN_KEY);
     if (saved.length === 0) {
       this.loaded = true;
@@ -571,9 +587,11 @@ export struct AccountPane {
             .fontColor(this.t().text)
           Text(
             this.checkingUpdate
-              ? '正在检查 GitHub 最新版本...'
+              ? '正在检查更新...'
               : this.updateInfo === null
-                ? '点击右侧按钮检查 GitHub Releases 新版本'
+                ? (this.hotConfig && this.hotConfig.updatedAt > 0
+                  ? `云端配置已同步 (v${this.hotConfig.version})`
+                  : '点击右侧按钮检查最新版本')
                 : !this.updateInfo.ok
                   ? `检查失败: ${this.updateInfo.error}`
                   : this.updateInfo.hasUpdate
@@ -582,6 +600,11 @@ export struct AccountPane {
           )
             .fontSize(12)
             .fontColor(this.updateInfo?.hasUpdate ? this.t().accent : this.t().textMuted)
+          if (this.hotConfig && this.hotConfig.notice.length > 0) {
+            Text(this.hotConfig.notice)
+              .fontSize(11)
+              .fontColor(this.t().textDim)
+          }
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)

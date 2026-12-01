@@ -6,12 +6,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HostAgent, FileService } from '@remote-deck/host-agent';
-import { sendWakeOnLan } from '@remote-deck/shared';
+import { sendWakeOnLan, compareSemver } from '@remote-deck/shared';
 import { buildAppIconPng } from './tray-icon.mjs';
 import { DEFAULT_GITHUB_REPO, createDesktopUpdater } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDistDir = path.resolve(__dirname, '../../web/dist');
+const bundledWebDistDir = path.resolve(__dirname, '../../web/dist');
 const preloadPath = path.join(__dirname, 'preload.cjs');
 const isSmokeTest = process.argv.includes('--smoke-test') || process.env.REMOTEDECK_SMOKE_TEST === '1';
 
@@ -33,6 +33,28 @@ function resolveDesktopVersion() {
 }
 
 const appVersion = resolveDesktopVersion();
+const hotWebBaseDir = path.join(process.env.LOCALAPPDATA || app.getPath('temp'), 'RemoteDeck', 'hot-web');
+
+function resolveInitialHotWeb() {
+  try {
+    const activePath = path.join(hotWebBaseDir, 'active.json');
+    if (!existsSync(activePath)) return { dir: bundledWebDistDir, version: appVersion };
+    const active = JSON.parse(readFileSync(activePath, 'utf8'));
+    if (
+      active?.dir &&
+      active?.version &&
+      existsSync(path.join(active.dir, 'index.html')) &&
+      compareSemver(active.version, appVersion) > 0 &&
+      compareSemver(appVersion, active.minNativeVersion || appVersion) >= 0
+    ) {
+      return { dir: active.dir, version: String(active.version) };
+    }
+  } catch {}
+  return { dir: bundledWebDistDir, version: appVersion };
+}
+
+const initialHotWeb = resolveInitialHotWeb();
+let webDistDir = initialHotWeb.dir;
 
 // Launched by the SYSTEM-session watchdog: let the native helper follow the
 // secure (lock-screen) desktop for capture and input injection.
@@ -493,16 +515,16 @@ function broadcastUpdateState(st) {
   if (
     !isSmokeTest &&
     !isHeadlessInstance &&
-    st?.status === 'ready' &&
+    (st?.status === 'ready' || st?.status === 'hot-ready') &&
     st.latestVersion &&
-    notifiedReadyVersion !== st.latestVersion &&
+    notifiedReadyVersion !== `${st.status}:${st.latestVersion}` &&
     Notification.isSupported()
   ) {
-    notifiedReadyVersion = st.latestVersion;
+    notifiedReadyVersion = `${st.status}:${st.latestVersion}`;
     try {
       const note = new Notification({
         title: `RemoteDeck v${st.latestVersion} 已就绪`,
-        body: '点击查看并重启完成自动升级',
+        body: st.status === 'hot-ready' ? '前端热更新已就绪，点击热刷新即可生效' : '点击查看并重启完成自动升级',
       });
       note.on('click', () => showMainWindow());
       note.show();
@@ -523,33 +545,38 @@ function refreshTrayMenu(status) {
   const st = status || currentStatus();
   const up = updater?.getState();
   const updateMenuItem =
-    up?.status === 'ready'
+    up?.status === 'hot-ready'
       ? {
-          label: `重启升级到 v${up.latestVersion}`,
+          label: `热刷新界面到 v${up.latestVersion}`,
           click: () => void updater?.installAndRestart(),
         }
-      : up?.status === 'available'
+      : up?.status === 'ready'
         ? {
-            label: `下载更新 (v${up.latestVersion})`,
-            click: () => void updater?.download(),
+            label: `重启升级到 v${up.latestVersion}`,
+            click: () => void updater?.installAndRestart(),
           }
-        : up?.status === 'downloading'
+        : up?.status === 'available'
           ? {
-              label: `正在下载更新 ${up.progress}%`,
-              enabled: false,
+              label: up.updateMode === 'hot' ? `立即热更新 (v${up.latestVersion})` : `下载更新 (v${up.latestVersion})`,
+              click: () => void updater?.download(),
             }
-          : up?.status === 'checking'
+          : up?.status === 'downloading'
             ? {
-                label: '正在检查更新...',
+                label: `正在下载更新 ${up.progress}%`,
                 enabled: false,
               }
-            : {
-                label: `检查更新 (v${appVersion})`,
-                click: () => {
-                  showMainWindow();
-                  void updater?.check({ silent: false, autoDownload: Boolean(desktopSettings.autoUpdate) });
-                },
-              };
+            : up?.status === 'checking'
+              ? {
+                  label: '正在检查更新...',
+                  enabled: false,
+                }
+              : {
+                  label: `检查更新 (v${appVersion})`,
+                  click: () => {
+                    showMainWindow();
+                    void updater?.check({ silent: false, autoDownload: Boolean(desktopSettings.autoUpdate) });
+                  },
+                };
   const menu = Menu.buildFromTemplate([
     {
       label: st ? `识别码: ${st.deviceId}` : 'RemoteDeck 运行中',
@@ -1183,6 +1210,8 @@ app.whenReady().then(async () => {
   updater = createDesktopUpdater({
     repo: DEFAULT_GITHUB_REPO,
     currentVersion: appVersion,
+    activeWebVersion: initialHotWeb.version,
+    hotWebDir: hotWebBaseDir,
     isPackaged: app.isPackaged,
     tempDir: app.getPath('temp'),
     autoUpdate: desktopSettings.autoUpdate !== false,
@@ -1192,6 +1221,15 @@ app.whenReady().then(async () => {
       return r.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws$/i, '');
     },
     onStateChange: (st) => broadcastUpdateState(st),
+    onHotWebApplied: ({ dir }) => {
+      webDistDir = dir;
+      agent?.setWebDistDir(dir);
+    },
+    onReloadForHotUpdate: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.reloadIgnoringCache();
+      }
+    },
     onBeforeQuitForUpdate: async () => {
       isQuitting = true;
       if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {

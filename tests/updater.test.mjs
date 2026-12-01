@@ -12,6 +12,7 @@ import {
   pickReleaseAssets,
   createDesktopUpdater,
 } from '../apps/desktop/src/updater.mjs';
+import { buildZipBuffer } from '../packages/shared/src/index.mjs';
 import { createRelayServer } from '../packages/relay-server/src/server.mjs';
 
 test('compareSemver orders stable and prerelease versions accurately', () => {
@@ -23,14 +24,14 @@ test('compareSemver orders stable and prerelease versions accurately', () => {
   assert.equal(compareSemver('1.2.0-beta.1', '1.2.0'), -1);
 });
 
-test('parseSha256Sums and pickReleaseAssets extract Windows Setup + Harmony HAP', () => {
+test('parseSha256Sums and pickReleaseAssets prefer .exe over .zip and extract webHot + hotManifestUrl', () => {
   const hashA = 'a'.repeat(64);
   const hashB = 'B'.repeat(64);
-  const parsed = parseSha256Sums(`${hashA}  RemoteDeck-1.2.0-Setup-win-x64.zip\n${hashB} *dist/RemoteDeck-1.2.0-harmony.hap\n`);
-  assert.equal(parsed['RemoteDeck-1.2.0-Setup-win-x64.zip'], hashA);
+  const parsed = parseSha256Sums(`${hashA}  RemoteDeck-1.2.0-Setup-win-x64.exe\n${hashB} *dist/RemoteDeck-1.2.0-harmony.hap\n`);
+  assert.equal(parsed['RemoteDeck-1.2.0-Setup-win-x64.exe'], hashA);
   assert.equal(parsed['RemoteDeck-1.2.0-harmony.hap'], 'b'.repeat(64));
 
-  const picked = pickReleaseAssets({
+  const pickedWithExe = pickReleaseAssets({
     tag_name: 'v1.2.0',
     body: 'Release notes here',
     html_url: 'https://github.com/singo0811/remote-deck/releases/tag/v1.2.0',
@@ -38,14 +39,27 @@ test('parseSha256Sums and pickReleaseAssets extract Windows Setup + Harmony HAP'
     assets: [
       { name: 'RemoteDeck-1.2.0-win-x64.zip', browser_download_url: 'https://example.invalid/portable.zip', size: 10 },
       { name: 'RemoteDeck-1.2.0-Setup-win-x64.zip', browser_download_url: 'https://example.invalid/setup.zip', size: 20 },
+      { name: 'RemoteDeck-1.2.0-Setup-win-x64.exe', browser_download_url: 'https://example.invalid/setup.exe', size: 25 },
+      { name: 'RemoteDeck-1.2.0-web-hot.zip', browser_download_url: 'https://example.invalid/web-hot.zip', size: 8 },
       { name: 'RemoteDeck-1.2.0-harmony.hap', browser_download_url: 'https://example.invalid/app.hap', size: 30 },
+      { name: 'hot-manifest.json', browser_download_url: 'https://example.invalid/hot-manifest.json', size: 2 },
       { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.invalid/SHA256SUMS.txt', size: 5 },
     ],
   });
-  assert.equal(picked.version, '1.2.0');
-  assert.equal(picked.windows.name, 'RemoteDeck-1.2.0-Setup-win-x64.zip');
-  assert.equal(picked.harmony.name, 'RemoteDeck-1.2.0-harmony.hap');
-  assert.equal(picked.checksumsUrl, 'https://example.invalid/SHA256SUMS.txt');
+  assert.equal(pickedWithExe.version, '1.2.0');
+  assert.equal(pickedWithExe.windows.name, 'RemoteDeck-1.2.0-Setup-win-x64.exe');
+  assert.equal(pickedWithExe.webHot.name, 'RemoteDeck-1.2.0-web-hot.zip');
+  assert.equal(pickedWithExe.harmony.name, 'RemoteDeck-1.2.0-harmony.hap');
+  assert.equal(pickedWithExe.hotManifestUrl, 'https://example.invalid/hot-manifest.json');
+  assert.equal(pickedWithExe.checksumsUrl, 'https://example.invalid/SHA256SUMS.txt');
+
+  const pickedZipFallback = pickReleaseAssets({
+    tag_name: 'v1.2.0',
+    assets: [
+      { name: 'RemoteDeck-1.2.0-Setup-win-x64.zip', browser_download_url: 'https://example.invalid/setup.zip', size: 20 },
+    ],
+  });
+  assert.equal(pickedZipFallback.windows.name, 'RemoteDeck-1.2.0-Setup-win-x64.zip');
 });
 
 test('createDesktopUpdater checks, downloads, verifies SHA-256, reuses cached zip, and rejects tampered downloads', async (t) => {
@@ -224,4 +238,121 @@ test('relay server /api/updates/latest caches release info and serves fallback t
   assert.equal(checked.status, 'available');
   assert.equal(checked.latestVersion, '1.2.0');
   assert.equal(checked.sha256, shaWin);
+});
+
+test('createDesktopUpdater performs instant Web UI hot-update when minNativeVersion fits, and falls back to full .exe when native bump required', async (t) => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-hot-test-'));
+  const hotDir = path.join(tempRoot, 'hot-web');
+  t.after(async () => {
+    await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const webZip = buildZipBuffer([
+    { name: 'index.html', data: Buffer.from('<!doctype html><title>Hot 1.2.1</title>', 'utf8') },
+    { name: 'app.js', data: Buffer.from('console.log("hot 1.2.1");', 'utf8') },
+  ]);
+  const webSha = crypto.createHash('sha256').update(webZip).digest('hex');
+  const exeBytes = Buffer.from('MZ-fake-setup-exe-1.2.1', 'utf8');
+  const exeSha = crypto.createHash('sha256').update(exeBytes).digest('hex');
+
+  let minNativeVersion = '1.2.0';
+  let baseUrl = '';
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/repos/singo0811/remote-deck/releases/latest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          tag_name: 'v1.2.1',
+          body: 'UI hot update 1.2.1',
+          html_url: `${baseUrl}/releases/tag/v1.2.1`,
+          published_at: '2026-12-01T13:00:00Z',
+          assets: [
+            { name: 'RemoteDeck-1.2.1-Setup-win-x64.exe', browser_download_url: `${baseUrl}/setup.exe`, size: exeBytes.length },
+            { name: 'RemoteDeck-1.2.1-web-hot.zip', browser_download_url: `${baseUrl}/web-hot.zip`, size: webZip.length },
+            { name: 'hot-manifest.json', browser_download_url: `${baseUrl}/hot-manifest.json`, size: 100 },
+            { name: 'SHA256SUMS.txt', browser_download_url: `${baseUrl}/SHA256SUMS.txt`, size: 200 },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/hot-manifest.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: '1.2.1',
+          minNativeVersion,
+          webHotAsset: 'RemoteDeck-1.2.1-web-hot.zip',
+          webHotSha256: webSha,
+        }),
+      );
+      return;
+    }
+    if (req.url === '/SHA256SUMS.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`${exeSha}  RemoteDeck-1.2.1-Setup-win-x64.exe\n${webSha}  RemoteDeck-1.2.1-web-hot.zip\n`);
+      return;
+    }
+    if (req.url === '/web-hot.zip') {
+      res.writeHead(200, { 'content-length': webZip.length });
+      res.end(webZip);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  let appliedDir = '';
+  let reloaded = false;
+  const hotUpdater = createDesktopUpdater({
+    currentVersion: '1.2.0',
+    hotWebDir: hotDir,
+    tempDir: tempRoot,
+    apiBaseUrl: baseUrl,
+    onHotWebApplied: ({ dir }) => {
+      appliedDir = dir;
+    },
+    onReloadForHotUpdate: () => {
+      reloaded = true;
+    },
+  });
+
+  const avail = await hotUpdater.check();
+  assert.equal(avail.status, 'available');
+  assert.equal(avail.updateMode, 'hot');
+  assert.equal(avail.assetName, 'RemoteDeck-1.2.1-web-hot.zip');
+  assert.equal(avail.sha256, webSha);
+
+  const ready = await hotUpdater.download();
+  assert.equal(ready.status, 'hot-ready');
+  assert.equal(ready.activeWebVersion, '1.2.1');
+  assert.ok(appliedDir && existsSync(path.join(appliedDir, 'index.html')));
+  assert.ok(existsSync(path.join(hotDir, 'active.json')));
+
+  const reloadRes = await hotUpdater.installAndRestart();
+  assert.equal(reloadRes.ok, true);
+  assert.equal(reloadRes.hotReloaded, true);
+  assert.equal(reloaded, true);
+
+  // Subsequent check with activeWebVersion='1.2.1' reports up-to-date
+  const upToDate = await hotUpdater.check();
+  assert.equal(upToDate.status, 'up-to-date');
+
+  // If minNativeVersion exceeds current binary, updater switches back to full .exe
+  minNativeVersion = '1.2.1';
+  const fullUpdater = createDesktopUpdater({
+    currentVersion: '1.2.0',
+    hotWebDir: hotDir,
+    tempDir: tempRoot,
+    apiBaseUrl: baseUrl,
+  });
+  const fullCheck = await fullUpdater.check();
+  assert.equal(fullCheck.status, 'available');
+  assert.equal(fullCheck.updateMode, 'full');
+  assert.equal(fullCheck.assetName, 'RemoteDeck-1.2.1-Setup-win-x64.exe');
 });

@@ -9,6 +9,7 @@ out/
 
 # host agent native binaries (built by `npm run build:native` / `build:tsnet`)
 packages/host-agent/bin/
+apps/desktop/installer/*.syso
 packages/host-agent/tsnet/*.so
 packages/host-agent/tsnet/*.h
 packages/host-agent/tsnet/go.sum.tmp

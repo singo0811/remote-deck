@@ -31,6 +31,7 @@ const PACKAGE_JSON_PATHS = [
 function parseArgs(argv) {
   const opts = {
     bump: '',
+    minNative: '',
     build: false,
     publish: false,
     allowUnsignedHap: false,
@@ -43,6 +44,10 @@ function parseArgs(argv) {
       opts.bump = argv[++i];
     } else if (a.startsWith('--bump=')) {
       opts.bump = a.slice('--bump='.length);
+    } else if (a === '--min-native' && argv[i + 1]) {
+      opts.minNative = argv[++i];
+    } else if (a.startsWith('--min-native=')) {
+      opts.minNative = a.slice('--min-native='.length);
     } else if (a === '--build') {
       opts.build = true;
     } else if (a === '--publish') {
@@ -138,7 +143,7 @@ async function sha256File(filePath) {
   return hash.digest('hex').toLowerCase();
 }
 
-async function buildArtifacts(version, allowUnsignedHap) {
+async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '' } = {}) {
   const installersDir = path.join(repoRoot, 'dist/installers');
   await fs.mkdir(installersDir, { recursive: true });
 
@@ -148,8 +153,12 @@ async function buildArtifacts(version, allowUnsignedHap) {
   runCmd('node', ['apps/desktop/scripts/make-installer.mjs']);
 
   const setupZip = path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.zip`);
+  const setupExe = path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.exe`);
   if (!existsSync(setupZip)) {
     throw new Error(`Expected setup archive missing at ${setupZip}`);
+  }
+  if (!existsSync(setupExe)) {
+    throw new Error(`Expected setup installer missing at ${setupExe}`);
   }
 
   const portableDir = path.join(repoRoot, 'dist/RemoteDeck-win32-x64');
@@ -168,6 +177,24 @@ async function buildArtifacts(version, allowUnsignedHap) {
     throw new Error(`Expected portable archive missing at ${portableZip}`);
   }
 
+  const webDistDir = path.join(repoRoot, 'apps/web/dist');
+  const webHotName = `RemoteDeck-${version}-web-hot.zip`;
+  const webHotZip = path.join(installersDir, webHotName);
+  await fs.rm(webHotZip, { force: true });
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-Command',
+      `$ErrorActionPreference = 'Stop'; $min = [DateTime]'1980-01-02'; $now = Get-Date; Get-ChildItem -LiteralPath '${webDistDir}' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -lt $min } | ForEach-Object { $_.LastWriteTimeUtc = $now }; Compress-Archive -Path '${webDistDir}\\*' -DestinationPath '${webHotZip}' -CompressionLevel Optimal`,
+    ],
+    { stdio: 'inherit' },
+  );
+  if (!existsSync(webHotZip)) {
+    throw new Error(`Expected web hot-update archive missing at ${webHotZip}`);
+  }
+  const webHotSha256 = await sha256File(webHotZip);
+
   runCmd('node', ['apps/harmony/scripts/build-hap.mjs']);
   const signedHap = path.join(repoRoot, 'dist/RemoteDeck-harmony/RemoteDeck-entry-default-signed.hap');
   const unsignedHap = path.join(repoRoot, 'dist/RemoteDeck-harmony/RemoteDeck-entry-default-unsigned.hap');
@@ -183,10 +210,29 @@ async function buildArtifacts(version, allowUnsignedHap) {
     throw new Error(`Signed HarmonyOS HAP missing at ${signedHap}. Configure signing in DevEco Studio or pass --allow-unsigned-hap.`);
   }
 
+  const hotManifestPath = path.join(installersDir, 'hot-manifest.json');
+  const hotManifest = {
+    version,
+    minNativeVersion: minNative || version,
+    webHotAsset: webHotName,
+    webHotSha256,
+    defaultServer: 'https://miaosizhineng.online',
+    preferHevc: true,
+    defaultQuality: 'auto',
+    notice: '',
+    harmonyNotice: '',
+    publishedAt: new Date().toISOString(),
+  };
+  await fs.writeFile(hotManifestPath, `${JSON.stringify(hotManifest, null, 2)}\n`, 'utf8');
+  console.log(`Wrote hot-update manifest -> ${hotManifestPath}`);
+
   const releaseFiles = [
+    `RemoteDeck-${version}-Setup-win-x64.exe`,
     `RemoteDeck-${version}-Setup-win-x64.zip`,
     `RemoteDeck-${version}-win-x64.zip`,
+    webHotName,
     `RemoteDeck-${version}-harmony.hap`,
+    'hot-manifest.json',
   ];
   const lines = [];
   for (const name of releaseFiles) {
@@ -205,9 +251,12 @@ async function publishRelease(version, { notes, notesFile }) {
   const installersDir = path.join(repoRoot, 'dist/installers');
   const tag = `v${version}`;
   const assets = [
+    path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.exe`),
     path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.zip`),
     path.join(installersDir, `RemoteDeck-${version}-win-x64.zip`),
+    path.join(installersDir, `RemoteDeck-${version}-web-hot.zip`),
     path.join(installersDir, `RemoteDeck-${version}-harmony.hap`),
+    path.join(installersDir, 'hot-manifest.json'),
     path.join(installersDir, 'SHA256SUMS.txt'),
   ];
   for (const file of assets) {
@@ -244,7 +293,7 @@ async function publishRelease(version, { notes, notesFile }) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.bump && !opts.build && !opts.publish) {
-    console.log('Usage: node scripts/release.mjs [--bump x.y.z] [--build] [--publish] [--notes "..."] [--notes-file path]');
+    console.log('Usage: node scripts/release.mjs [--bump x.y.z] [--min-native x.y.z] [--build] [--publish] [--notes "..."] [--notes-file path]');
     process.exit(1);
   }
 
@@ -253,7 +302,10 @@ async function main() {
   }
   const version = await readVersion();
   if (opts.build) {
-    await buildArtifacts(version, opts.allowUnsignedHap);
+    await buildArtifacts(version, {
+      allowUnsignedHap: opts.allowUnsignedHap,
+      minNative: opts.minNative,
+    });
   }
   if (opts.publish) {
     await publishRelease(version, opts);

@@ -7,10 +7,12 @@
  * entry, and launches the app. 卸载.cmd reverses all of it.
  */
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { buildWindowsSyso } from './make-syso.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..', '..', '..');
@@ -171,5 +173,48 @@ execFileSync('powershell.exe', [
   `$ErrorActionPreference = 'Stop'; $min = [DateTime]'1980-01-02'; $now = Get-Date; Get-ChildItem -LiteralPath '${setupDir}' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -lt $min } | ForEach-Object { $_.LastWriteTimeUtc = $now }; Compress-Archive -Path '${setupDir}\\*' -DestinationPath '${zipPath}' -CompressionLevel Optimal`,
 ], { stdio: 'inherit' });
 
+const installerDir = path.resolve(here, '..', 'installer');
+const sysoPath = path.join(installerDir, 'rsrc_windows_amd64.syso');
+const stubPath = path.join(outRoot, 'RemoteDeck-installer-stub.exe');
+const exePath = path.join(outRoot, `RemoteDeck-${version}-Setup-win-x64.exe`);
+await fs.rm(sysoPath, { force: true });
+await fs.rm(stubPath, { force: true });
+await fs.rm(exePath, { force: true });
+
+try {
+  await buildWindowsSyso({
+    icoPath: path.resolve(here, '..', 'assets', 'remotedeck.ico'),
+    outSysoPath: sysoPath,
+    productName: 'RemoteDeck.Setup',
+    version,
+  });
+  execFileSync(
+    'go',
+    [
+      'build',
+      `-ldflags=-H=windowsgui -s -w -X main.installerVersion=${version}`,
+      '-o',
+      stubPath,
+      '.',
+    ],
+    {
+      cwd: installerDir,
+      env: { ...process.env, GOOS: 'windows', GOARCH: 'amd64' },
+      stdio: 'inherit',
+    },
+  );
+  const outStream = createWriteStream(exePath);
+  try {
+    await pipeline(createReadStream(stubPath), outStream, { end: false });
+    await pipeline(createReadStream(zipPath), outStream);
+  } finally {
+    outStream.destroy();
+  }
+} finally {
+  await fs.rm(sysoPath, { force: true }).catch(() => {});
+  await fs.rm(stubPath, { force: true }).catch(() => {});
+}
+
 console.log(`Installer folder: ${setupDir}`);
 console.log(`Installer zip:    ${zipPath}`);
+console.log(`Installer exe:    ${exePath}`);

@@ -651,24 +651,30 @@ export function HostSettingsPanel({
               <div className="settings-row">
                 <div>
                   <div className="settings-row-title">
-                    软件更新 (当前 v{updateState?.currentVersion || '1.2.0'})
+                    软件更新 (程序 v{updateState?.currentVersion || '1.2.0'}
+                    {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
+                      ? ` / 界面 v${updateState.activeWebVersion}`
+                      : ''}
+                    )
                   </div>
                   <div className="settings-row-desc">
                     {updateState?.status === 'checking'
                       ? '正在从 GitHub Releases 检查更新...'
                       : updateState?.status === 'downloading'
-                        ? `正在下载 v${updateState.latestVersion} (${updateState.progress || 0}%)`
-                        : updateState?.status === 'ready'
-                          ? `v${updateState.latestVersion} 已下载并通过 SHA-256 校验，重启即可完成升级`
-                          : updateState?.status === 'available'
-                            ? `发现新版本 v${updateState.latestVersion}`
-                            : updateState?.status === 'up-to-date'
-                              ? `已是最新版本 (v${updateState.latestVersion || updateState.currentVersion})`
-                              : updateState?.status === 'installing'
-                                ? '正在应用更新并准备重启...'
-                                : updateState?.status === 'error'
-                                  ? `更新检查失败: ${updateState.error || '网络异常'}`
-                                  : `发布源: github.com/${updateState?.repo || 'singo0811/remote-deck'}`}
+                        ? `正在下载${updateState.updateMode === 'hot' ? '前端热更新' : ''} v${updateState.latestVersion} (${updateState.progress || 0}%)`
+                        : updateState?.status === 'hot-ready'
+                          ? `前端热更新 v${updateState.latestVersion} 已就绪，点击立即热刷新（不断开连接）`
+                          : updateState?.status === 'ready'
+                            ? `v${updateState.latestVersion} 已下载并通过 SHA-256 校验，重启即可完成升级`
+                            : updateState?.status === 'available'
+                              ? `发现${updateState.updateMode === 'hot' ? '轻量热更新' : '新版本'} v${updateState.latestVersion}`
+                              : updateState?.status === 'up-to-date'
+                                ? `已是最新版本 (v${updateState.latestVersion || updateState.activeWebVersion || updateState.currentVersion})`
+                                : updateState?.status === 'installing'
+                                  ? '正在应用更新并准备重启...'
+                                  : updateState?.status === 'error'
+                                    ? `更新检查失败: ${updateState.error || '网络异常'}`
+                                    : `发布源: github.com/${updateState?.repo || 'singo0811/remote-deck'}`}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
@@ -686,21 +692,23 @@ export function HostSettingsPanel({
                       className="btn-primary btn-sm"
                       onClick={() => desktopApi.downloadUpdate?.()}
                     >
-                      下载更新
+                      {updateState.updateMode === 'hot' ? '立即热更新' : '下载更新'}
                     </button>
                   )}
-                  {updateState?.status === 'ready' && (
+                  {(updateState?.status === 'ready' || updateState?.status === 'hot-ready') && (
                     <button
                       type="button"
                       className="btn-primary btn-sm"
                       onClick={async () => {
                         const res = await desktopApi.installUpdate?.();
-                        if (res && res.ok === false && res.error) {
+                        if (res?.hotReloaded) {
+                          flashMsg?.('已热更新到最新界面');
+                        } else if (res && res.ok === false && res.error) {
                           flashMsg?.(res.error);
                         }
                       }}
                     >
-                      立即重启升级
+                      {updateState.status === 'hot-ready' ? '立即热刷新' : '立即重启升级'}
                     </button>
                   )}
                   <button
