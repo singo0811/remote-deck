@@ -422,3 +422,54 @@ test('updater falls back to GitHub Release CDN hot-manifest.json when api.github
   assert.equal(relayJson.version, '1.2.0');
   assert.equal(relayJson.windows?.sha256, exeSha);
 });
+
+test('updater guards against HTML relay fallback and relay returns JSON 404 for unknown /api/* routes', async (t) => {
+  const tmpWeb = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-relay-api404-'));
+  t.after(() => fs.rm(tmpWeb, { recursive: true, force: true }));
+  await fs.writeFile(path.join(tmpWeb, 'index.html'), '<!doctype html><html><body>SPA</body></html>', 'utf8');
+
+  let baseUrl = '';
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/repos/singo0811/remote-deck/releases/latest') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'API rate limit exceeded' }));
+      return;
+    }
+    if (req.url === '/api/updates/latest') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html></html>');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const updater = createDesktopUpdater({
+    currentVersion: '1.1.1',
+    apiBaseUrl: baseUrl,
+    getRelayBaseUrl: () => baseUrl,
+  });
+
+  const checkRes = await updater.check();
+  assert.equal(checkRes.status, 'error');
+  assert.equal(checkRes.error, 'GitHub HTTP 403');
+  assert.equal(checkRes.error.includes("Unexpected token '<'"), false);
+
+  const relay = createRelayServer({
+    port: 0,
+    host: '127.0.0.1',
+    webDistDir: tmpWeb,
+  });
+  const addr = await relay.start();
+  t.after(() => relay.stop());
+
+  const api404 = await fetch(`http://127.0.0.1:${addr.port}/api/nonexistent`);
+  assert.equal(api404.status, 404);
+  assert.match(api404.headers.get('content-type') || '', /application\/json/i);
+  const body = await api404.json();
+  assert.equal(body.ok, false);
+});

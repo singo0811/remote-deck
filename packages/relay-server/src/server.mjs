@@ -187,14 +187,23 @@ export function createRelayServer(options = {}) {
   const sessions = new Map(); // sessionId -> { sessionId, deviceId, controllerWs, agentSessionWs, relayReady, pendingFrames }
 
   async function serveStatic(req, res) {
+    const url = new URL(req.url || '/', 'http://localhost');
+    let relPath = url.pathname;
+    try {
+      relPath = decodeURIComponent(url.pathname);
+    } catch {}
+    if (relPath.startsWith('/api/')) {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'API endpoint not found' }));
+      return;
+    }
+
     if (!webDistDir) {
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'Web UI dist not configured' }));
       return;
     }
 
-    const url = new URL(req.url || '/', 'http://localhost');
-    let relPath = decodeURIComponent(url.pathname);
     if (relPath === '/') relPath = '/index.html';
 
     const resolved = path.resolve(webDistDir, `.${relPath}`);

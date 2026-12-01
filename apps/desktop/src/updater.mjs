@@ -234,6 +234,19 @@ export function createDesktopUpdater(options = {}) {
     return getState();
   }
 
+  async function readJsonResponse(res, sourceName) {
+    const text = await res.text();
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.startsWith('<')) {
+      throw new Error(`${sourceName} 返回了非 JSON 响应`);
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      throw new Error(`${sourceName} 响应解析失败`);
+    }
+  }
+
   async function fetchViaReleaseCdn() {
     const res = await fetchImpl(
       `${releaseBaseUrl}/${repo}/releases/latest/download/hot-manifest.json`,
@@ -245,7 +258,12 @@ export function createDesktopUpdater(options = {}) {
     if (!res.ok) {
       throw new Error(`GitHub Release CDN HTTP ${res.status}`);
     }
-    const picked = pickReleaseFromHotManifest(await res.json(), {}, repo, releaseBaseUrl);
+    const picked = pickReleaseFromHotManifest(
+      await readJsonResponse(res, 'GitHub Release CDN'),
+      {},
+      repo,
+      releaseBaseUrl,
+    );
     if (picked && picked.version) return picked;
     throw new Error('GitHub Release hot-manifest 缺少版本号');
   }
@@ -262,7 +280,7 @@ export function createDesktopUpdater(options = {}) {
     if (!res.ok) {
       throw new Error(`GitHub HTTP ${res.status}`);
     }
-    const raw = await res.json();
+    const raw = await readJsonResponse(res, 'GitHub API');
     const picked = pickReleaseAssets(raw, repo);
     if (picked && picked.version) return picked;
     throw new Error('GitHub Release 响应缺少版本号');
@@ -293,7 +311,7 @@ export function createDesktopUpdater(options = {}) {
           signal: AbortSignal.timeout(10000),
         });
         if (res.ok) {
-          const raw = await res.json();
+          const raw = await readJsonResponse(res, '中继更新接口');
           const picked = pickReleaseAssets(raw, repo);
           if (picked && picked.version) return picked;
         }
@@ -342,7 +360,7 @@ export function createDesktopUpdater(options = {}) {
               signal: AbortSignal.timeout(10000),
             });
             if (hmRes.ok) {
-              picked.hotManifest = await hmRes.json();
+              picked.hotManifest = await readJsonResponse(hmRes, 'hot-manifest');
             }
           } catch {}
         }
