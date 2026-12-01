@@ -210,12 +210,28 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
     throw new Error(`Signed HarmonyOS HAP missing at ${signedHap}. Configure signing in DevEco Studio or pass --allow-unsigned-hap.`);
   }
 
+  const setupExeName = `RemoteDeck-${version}-Setup-win-x64.exe`;
+  const setupExePath = path.join(installersDir, setupExeName);
+  const setupExeStat = await fs.stat(setupExePath);
+  const setupExeSha256 = await sha256File(setupExePath);
+  const webHotStat = await fs.stat(webHotZip);
+  const harmonyName = `RemoteDeck-${version}-harmony.hap`;
+  const harmonyStat = await fs.stat(hapOut);
+  const harmonySha256 = await sha256File(hapOut);
+
   const hotManifestPath = path.join(installersDir, 'hot-manifest.json');
   const hotManifest = {
     version,
     minNativeVersion: minNative || version,
+    windowsExeAsset: setupExeName,
+    windowsExeSize: setupExeStat.size,
+    windowsExeSha256: setupExeSha256,
     webHotAsset: webHotName,
+    webHotSize: webHotStat.size,
     webHotSha256,
+    harmonyAsset: harmonyName,
+    harmonySize: harmonyStat.size,
+    harmonySha256,
     defaultServer: 'https://miaosizhineng.online',
     preferHevc: true,
     defaultQuality: 'auto',

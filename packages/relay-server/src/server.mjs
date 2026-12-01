@@ -9,6 +9,7 @@ import {
   buildIceServers,
   parseSha256Sums,
   pickReleaseAssets,
+  pickReleaseFromHotManifest,
 } from '@remote-deck/shared';
 import { createAccountStore, sendLoginCodeEmail } from './accounts.mjs';
 
@@ -42,11 +43,50 @@ export function createRelayServer(options = {}) {
   const iceServers = buildIceServers(options.iceServers);
   const startedAt = Date.now();
   const githubRepo = String(options.githubRepo ?? process.env.GITHUB_REPO ?? DEFAULT_GITHUB_REPO);
+  const customGithubApiBase = Boolean(options.githubApiBase);
+  const customGithubReleaseBase = Boolean(options.githubReleaseBase);
   const githubApiBase = String(options.githubApiBase ?? 'https://api.github.com').replace(/\/+$/, '');
+  const githubReleaseBase = String(options.githubReleaseBase ?? 'https://github.com').replace(/\/+$/, '');
   const updatesFetchImpl = options.updatesFetchImpl ?? fetch;
   const updatesCacheTtlMs = Number(options.updatesCacheTtlMs ?? 300000);
   let updatesCache = null;
   let updatesCacheAt = 0;
+
+  async function loadViaReleaseCdn() {
+    const res = await updatesFetchImpl(
+      `${githubReleaseBase}/${githubRepo}/releases/latest/download/hot-manifest.json`,
+      {
+        headers: { 'user-agent': 'RemoteDeck-Relay' },
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`GitHub Release CDN HTTP ${res.status}`);
+    }
+    const picked = pickReleaseFromHotManifest(await res.json(), {}, githubRepo, githubReleaseBase);
+    if (!picked || !picked.version) {
+      throw new Error('GitHub release hot-manifest missing version');
+    }
+    return picked;
+  }
+
+  async function loadViaGitHubApi() {
+    const res = await updatesFetchImpl(`${githubApiBase}/repos/${githubRepo}/releases/latest`, {
+      headers: {
+        'user-agent': 'RemoteDeck-Relay',
+        accept: 'application/vnd.github+json',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) {
+      throw new Error(`GitHub HTTP ${res.status}`);
+    }
+    const picked = pickReleaseAssets(await res.json(), githubRepo);
+    if (!picked || !picked.version) {
+      throw new Error('GitHub release metadata missing version');
+    }
+    return picked;
+  }
 
   async function fetchLatestReleaseMeta() {
     const now = Date.now();
@@ -54,21 +94,33 @@ export function createRelayServer(options = {}) {
       return updatesCache;
     }
     try {
-      const res = await updatesFetchImpl(`${githubApiBase}/repos/${githubRepo}/releases/latest`, {
-        headers: {
-          'user-agent': 'RemoteDeck-Relay',
-          accept: 'application/vnd.github+json',
-        },
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!res.ok) {
-        throw new Error(`GitHub HTTP ${res.status}`);
+      const strategies = !customGithubApiBase
+        ? [loadViaReleaseCdn, loadViaGitHubApi]
+        : customGithubReleaseBase
+          ? [loadViaGitHubApi, loadViaReleaseCdn]
+          : [loadViaGitHubApi];
+
+      let picked = null;
+      let lastErr = null;
+      for (const loadMeta of strategies) {
+        try {
+          picked = await loadMeta();
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
       }
-      const picked = pickReleaseAssets(await res.json(), githubRepo);
-      if (!picked || !picked.version) {
-        throw new Error('GitHub release metadata missing version');
+      if (!picked) {
+        throw lastErr || new Error('无法获取最新版本信息');
       }
-      if (picked.checksumsUrl) {
+
+      const needChecksums = Boolean(
+        picked.checksumsUrl &&
+          ((picked.windows && !picked.windows.sha256) ||
+            (picked.webHot && !picked.webHot.sha256) ||
+            (picked.harmony && !picked.harmony.sha256)),
+      );
+      if (needChecksums) {
         try {
           const sumRes = await updatesFetchImpl(picked.checksumsUrl, {
             headers: { 'user-agent': 'RemoteDeck-Relay' },
@@ -76,13 +128,13 @@ export function createRelayServer(options = {}) {
           });
           if (sumRes.ok) {
             const sums = parseSha256Sums(await sumRes.text());
-            if (picked.windows?.name && sums[picked.windows.name]) {
+            if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
               picked.windows.sha256 = sums[picked.windows.name];
             }
-            if (picked.webHot?.name && sums[picked.webHot.name]) {
+            if (picked.webHot?.name && !picked.webHot.sha256 && sums[picked.webHot.name]) {
               picked.webHot.sha256 = sums[picked.webHot.name];
             }
-            if (picked.harmony?.name && sums[picked.harmony.name]) {
+            if (picked.harmony?.name && !picked.harmony.sha256 && sums[picked.harmony.name]) {
               picked.harmony.sha256 = sums[picked.harmony.name];
             }
           }

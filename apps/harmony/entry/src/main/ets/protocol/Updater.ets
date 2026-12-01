@@ -60,6 +60,10 @@ interface RelayAssetPayload {
 
 interface HotManifestPayload {
   version?: string;
+  windowsExeAsset?: string;
+  harmonyAsset?: string;
+  harmonySize?: number;
+  notes?: string;
   defaultServer?: string;
   preferHevc?: boolean;
   defaultQuality?: string;
@@ -223,6 +227,45 @@ export async function checkHarmonyUpdate(
   const current = getCurrentAppVersion();
   const fallbackReleaseUrl = `https://github.com/${GITHUB_REPO}/releases`;
   let primaryErr = '';
+
+  // Prefer GitHub Release CDN hot-manifest.json so clients never hit api.github.com 60 req/hr IP rate limits.
+  try {
+    const raw = await fetchJsonText(
+      `https://github.com/${GITHUB_REPO}/releases/latest/download/hot-manifest.json`,
+      'application/json',
+    );
+    const manifest = JSON.parse(raw) as HotManifestPayload;
+    const latest = (manifest.version ?? '').trim().replace(/^v/i, '');
+    if (latest.length > 0) {
+      const hotCfg = toHotConfig(manifest, latest);
+      if (hotCfg && ctx) {
+        await saveHotConfig(ctx, hotCfg);
+      }
+      const tag = `v${latest}`;
+      const harmonyName = (manifest.harmonyAsset ?? `RemoteDeck-${latest}-harmony.hap`).trim();
+      const releaseUrl = `https://github.com/${GITHUB_REPO}/releases/tag/${tag}`;
+      const downloadUrl =
+        harmonyName.length > 0
+          ? `https://github.com/${GITHUB_REPO}/releases/download/${tag}/${harmonyName}`
+          : releaseUrl;
+      return {
+        ok: true,
+        currentVersion: current,
+        latestVersion: latest,
+        hasUpdate: compareSemver(latest, current) > 0,
+        releaseUrl,
+        downloadUrl,
+        assetName: harmonyName,
+        assetSize: manifest.harmonySize ?? 0,
+        notes: (manifest.notes ?? manifest.harmonyNotice ?? manifest.notice ?? '').trim(),
+        error: '',
+        hotConfig: hotCfg,
+      };
+    }
+    primaryErr = 'GitHub 发布清单缺少版本号';
+  } catch (err) {
+    primaryErr = (err as Error)?.message ?? '无法连接 GitHub CDN';
+  }
 
   try {
     const raw = await fetchJsonText(

@@ -356,3 +356,69 @@ test('createDesktopUpdater performs instant Web UI hot-update when minNativeVers
   assert.equal(fullCheck.updateMode, 'full');
   assert.equal(fullCheck.assetName, 'RemoteDeck-1.2.1-Setup-win-x64.exe');
 });
+
+test('updater falls back to GitHub Release CDN hot-manifest.json when api.github.com returns 403', async (t) => {
+  const exeSha = crypto.createHash('sha256').update(Buffer.from('fake-setup-exe')).digest('hex');
+  const webSha = crypto.createHash('sha256').update(Buffer.from('fake-web-hot')).digest('hex');
+
+  let baseUrl = '';
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/repos/singo0811/remote-deck/releases/latest') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'API rate limit exceeded' }));
+      return;
+    }
+    if (req.url === '/singo0811/remote-deck/releases/latest/download/hot-manifest.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: '1.2.0',
+          minNativeVersion: '1.2.0',
+          webHotAsset: 'RemoteDeck-1.2.0-web-hot.zip',
+          webHotSha256: webSha,
+        }),
+      );
+      return;
+    }
+    if (req.url === '/singo0811/remote-deck/releases/download/v1.2.0/SHA256SUMS.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`${exeSha}  RemoteDeck-1.2.0-Setup-win-x64.exe\n${webSha}  RemoteDeck-1.2.0-web-hot.zip\n`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const updater = createDesktopUpdater({
+    currentVersion: '1.1.1',
+    apiBaseUrl: baseUrl,
+    releaseBaseUrl: baseUrl,
+  });
+
+  const result = await updater.check();
+  assert.equal(result.status, 'available');
+  assert.equal(result.latestVersion, '1.2.0');
+  assert.equal(result.updateMode, 'full');
+  assert.equal(result.assetName, 'RemoteDeck-1.2.0-Setup-win-x64.exe');
+  assert.equal(result.sha256, exeSha);
+  assert.equal(result.downloadUrl, `${baseUrl}/singo0811/remote-deck/releases/download/v1.2.0/RemoteDeck-1.2.0-Setup-win-x64.exe`);
+
+  const relay = createRelayServer({
+    port: 0,
+    host: '127.0.0.1',
+    githubApiBase: baseUrl,
+    githubReleaseBase: baseUrl,
+  });
+  const addr = await relay.start();
+  t.after(() => relay.stop());
+
+  const relayRes = await fetch(`http://127.0.0.1:${addr.port}/api/updates/latest`);
+  const relayJson = await relayRes.json();
+  assert.equal(relayJson.ok, true);
+  assert.equal(relayJson.version, '1.2.0');
+  assert.equal(relayJson.windows?.sha256, exeSha);
+});

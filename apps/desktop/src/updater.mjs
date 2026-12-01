@@ -9,9 +9,16 @@ import {
   compareSemver,
   parseSha256Sums,
   pickReleaseAssets,
+  pickReleaseFromHotManifest,
 } from '@remote-deck/shared';
 
-export { DEFAULT_GITHUB_REPO, compareSemver, parseSha256Sums, pickReleaseAssets };
+export {
+  DEFAULT_GITHUB_REPO,
+  compareSemver,
+  parseSha256Sums,
+  pickReleaseAssets,
+  pickReleaseFromHotManifest,
+};
 
 async function computeFileSha256(filePath) {
   const hash = crypto.createHash('sha256');
@@ -174,7 +181,10 @@ export function createDesktopUpdater(options = {}) {
   const updateDir = path.join(tempDir, 'RemoteDeck-Updates');
   const hotWebRoot = options.hotWebDir || path.join(tempDir, 'RemoteDeck-HotWeb');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const customApiBase = Boolean(options.apiBaseUrl);
+  const customReleaseBase = Boolean(options.releaseBaseUrl);
   const apiBaseUrl = String(options.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
+  const releaseBaseUrl = String(options.releaseBaseUrl || 'https://github.com').replace(/\/+$/, '');
   const getRelayBaseUrl = options.getRelayBaseUrl;
   const onStateChange = options.onStateChange;
   const onHotWebApplied = options.onHotWebApplied;
@@ -224,39 +234,70 @@ export function createDesktopUpdater(options = {}) {
     return getState();
   }
 
-  async function fetchReleaseMetadata() {
+  async function fetchViaReleaseCdn() {
+    const res = await fetchImpl(
+      `${releaseBaseUrl}/${repo}/releases/latest/download/hot-manifest.json`,
+      {
+        headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`GitHub Release CDN HTTP ${res.status}`);
+    }
+    const picked = pickReleaseFromHotManifest(await res.json(), {}, repo, releaseBaseUrl);
+    if (picked && picked.version) return picked;
+    throw new Error('GitHub Release hot-manifest 缺少版本号');
+  }
+
+  async function fetchViaGitHubApi() {
     const headers = {
       'user-agent': `RemoteDeck/${currentVersion}`,
       accept: 'application/vnd.github+json',
     };
+    const res = await fetchImpl(`${apiBaseUrl}/repos/${repo}/releases/latest`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      throw new Error(`GitHub HTTP ${res.status}`);
+    }
+    const raw = await res.json();
+    const picked = pickReleaseAssets(raw, repo);
+    if (picked && picked.version) return picked;
+    throw new Error('GitHub Release 响应缺少版本号');
+  }
+
+  async function fetchReleaseMetadata() {
+    // Prefer unauthenticated GitHub Release CDN (`hot-manifest.json`) to avoid api.github.com IP 403 rate limits.
+    const strategies = !customApiBase
+      ? [fetchViaReleaseCdn, fetchViaGitHubApi]
+      : customReleaseBase
+        ? [fetchViaGitHubApi, fetchViaReleaseCdn]
+        : [fetchViaGitHubApi];
+
     let primaryErr = null;
-    try {
-      const res = await fetchImpl(`${apiBaseUrl}/repos/${repo}/releases/latest`, {
-        headers,
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) {
-        throw new Error(`GitHub HTTP ${res.status}`);
+    for (const loadMeta of strategies) {
+      try {
+        return await loadMeta();
+      } catch (err) {
+        if (!primaryErr) primaryErr = err;
       }
-      const raw = await res.json();
-      const picked = pickReleaseAssets(raw, repo);
-      if (picked && picked.version) return picked;
-      throw new Error('GitHub Release 响应缺少版本号');
-    } catch (err) {
-      primaryErr = err;
     }
 
     const relayBase = String(getRelayBaseUrl?.() || '').trim().replace(/\/+$/, '');
     if (/^https?:\/\//i.test(relayBase)) {
-      const res = await fetchImpl(`${relayBase}/api/updates/latest`, {
-        headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (res.ok) {
-        const raw = await res.json();
-        const picked = pickReleaseAssets(raw, repo);
-        if (picked && picked.version) return picked;
-      }
+      try {
+        const res = await fetchImpl(`${relayBase}/api/updates/latest`, {
+          headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (res.ok) {
+          const raw = await res.json();
+          const picked = pickReleaseAssets(raw, repo);
+          if (picked && picked.version) return picked;
+        }
+      } catch {}
     }
 
     throw primaryErr || new Error('无法连接更新服务器');
@@ -272,7 +313,11 @@ export function createDesktopUpdater(options = {}) {
       setState({ status: 'checking', error: '' });
       try {
         const picked = await fetchReleaseMetadata();
-        if (picked.checksumsUrl) {
+        const needChecksums = Boolean(
+          picked.checksumsUrl &&
+            ((picked.windows && !picked.windows.sha256) || (picked.webHot && !picked.webHot.sha256)),
+        );
+        if (needChecksums) {
           try {
             const sumRes = await fetchImpl(picked.checksumsUrl, {
               headers: { 'user-agent': `RemoteDeck/${currentVersion}` },

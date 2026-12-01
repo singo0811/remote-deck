@@ -110,3 +110,70 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
     harmony: toAsset(harmonyHap),
   };
 }
+
+/**
+ * Build a normalized release metadata object from `hot-manifest.json` + optional `SHA256SUMS` map
+ * fetched via GitHub Release CDN (`/<repo>/releases/latest/download/hot-manifest.json`, rate-limit free).
+ */
+export function pickReleaseFromHotManifest(
+  hotManifest,
+  sums = {},
+  repo = DEFAULT_GITHUB_REPO,
+  releaseBaseUrl = 'https://github.com',
+) {
+  if (!hotManifest || typeof hotManifest !== 'object') return null;
+  const version = String(hotManifest.version || hotManifest.tag || '').trim().replace(/^v/i, '');
+  if (!version) return null;
+  const tag = String(hotManifest.tag || `v${version}`).trim();
+  const base = String(releaseBaseUrl || 'https://github.com').replace(/\/+$/, '');
+  const dlBase = `${base}/${repo}/releases/download/${tag}`;
+
+  const resolveSha = (name, explicitSha) => {
+    const cleanExplicit = String(explicitSha || '').trim().toLowerCase();
+    if (cleanExplicit) return cleanExplicit;
+    if (name && sums && typeof sums === 'object' && sums[name]) {
+      return String(sums[name]).trim().toLowerCase();
+    }
+    return '';
+  };
+
+  const winName = String(hotManifest.windowsExeAsset || `RemoteDeck-${version}-Setup-win-x64.exe`).trim();
+  const webHotName = String(hotManifest.webHotAsset || `RemoteDeck-${version}-web-hot.zip`).trim();
+  const harmonyName = String(hotManifest.harmonyAsset || `RemoteDeck-${version}-harmony.hap`).trim();
+
+  return {
+    repo,
+    tag,
+    version,
+    notes: String(hotManifest.notes || hotManifest.notice || ''),
+    releaseUrl: `${base}/${repo}/releases/tag/${tag}`,
+    publishedAt: String(hotManifest.publishedAt || ''),
+    checksumsUrl: `${dlBase}/SHA256SUMS.txt`,
+    hotManifestUrl: `${dlBase}/hot-manifest.json`,
+    hotManifest,
+    windows: winName
+      ? {
+          name: winName,
+          url: `${dlBase}/${winName}`,
+          size: Number(hotManifest.windowsExeSize || 0),
+          sha256: resolveSha(winName, hotManifest.windowsExeSha256),
+        }
+      : null,
+    webHot: webHotName
+      ? {
+          name: webHotName,
+          url: `${dlBase}/${webHotName}`,
+          size: Number(hotManifest.webHotSize || 0),
+          sha256: resolveSha(webHotName, hotManifest.webHotSha256),
+        }
+      : null,
+    harmony: harmonyName
+      ? {
+          name: harmonyName,
+          url: `${dlBase}/${harmonyName}`,
+          size: Number(hotManifest.harmonySize || 0),
+          sha256: resolveSha(harmonyName, hotManifest.harmonySha256),
+        }
+      : null,
+  };
+}
