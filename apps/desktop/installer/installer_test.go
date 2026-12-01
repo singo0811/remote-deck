@@ -94,3 +94,46 @@ func TestOpenAppendedZipAndExtractPayload(t *testing.T) {
 		t.Fatalf("expected ZIP-Slip path traversal to fail")
 	}
 }
+
+func TestRetireExistingDirLockedNonDestructive(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "RemoteDeck-1.2.0")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockedPath := filepath.Join(target, "locked.bin")
+	keepPath := filepath.Join(target, "keep.txt")
+	if err := os.WriteFile(lockedPath, []byte("locked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepPath, []byte("preserve"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.Open(lockedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if retireExistingDir(target) {
+		_ = f.Close()
+		t.Fatalf("expected retireExistingDir to return false while locked file is open")
+	}
+	got, err := os.ReadFile(keepPath)
+	if err != nil || string(got) != "preserve" {
+		_ = f.Close()
+		t.Fatalf("expected keep.txt to remain intact when retire fails, err=%v got=%q", err, string(got))
+	}
+	if fb := pickFallbackDestDir(target); fb != target+"-2" {
+		_ = f.Close()
+		t.Fatalf("unexpected fallback dir: got %q want %q", fb, target+"-2")
+	}
+
+	_ = f.Close()
+	if !retireExistingDir(target) {
+		t.Fatalf("expected retireExistingDir to succeed once lock is released")
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("expected original target dir to be renamed away")
+	}
+}

@@ -221,21 +221,35 @@ func waitForPidExit(pid int) {
 	_, _ = syscall.WaitForSingleObject(h, 12000)
 }
 
-func retireExistingDir(destDir string) {
-	if _, err := os.Stat(destDir); err != nil {
-		return
+func retireExistingDir(destDir string) bool {
+	if _, err := os.Stat(destDir); os.IsNotExist(err) {
+		return true
 	}
-	retired := fmt.Sprintf("%s.old-%d", destDir, time.Now().UnixMilli())
-	if err := os.Rename(destDir, retired); err == nil {
-		cmd := exec.Command("cmd.exe", "/c", fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & rd /s /q "%s"`, retired))
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow:    true,
-			CreationFlags: 0x08000000,
+	for attempt := 0; attempt < 3; attempt++ {
+		retired := fmt.Sprintf("%s.old-%d", destDir, time.Now().UnixMilli())
+		if err := os.Rename(destDir, retired); err == nil {
+			cmd := exec.Command("cmd.exe", "/c", fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & rd /s /q "%s"`, retired))
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				HideWindow:    true,
+				CreationFlags: 0x08000000,
+			}
+			_ = cmd.Start()
+			return true
 		}
-		_ = cmd.Start()
-		return
+		time.Sleep(250 * time.Millisecond)
 	}
-	_ = os.RemoveAll(destDir)
+	// Never run os.RemoveAll on a locked directory, which would partially corrupt a running install.
+	return false
+}
+
+func pickFallbackDestDir(baseDir string) string {
+	for i := 2; i <= 50; i++ {
+		cand := fmt.Sprintf("%s-%d", baseDir, i)
+		if _, err := os.Stat(cand); os.IsNotExist(err) {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-%d", baseDir, time.Now().Unix())
 }
 
 func updateGuardianConfig(destDir string) {
@@ -424,7 +438,13 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 	}
 
 	report(88, "正在安装到目标目录...")
-	retireExistingDir(destDir)
+	if !retireExistingDir(destDir) {
+		if opts.CustomDest {
+			return errors.New("目标目录正被正在运行的 RemoteDeck 占用（可能是管理员权限实例），请先退出托盘中的 RemoteDeck 后重试")
+		}
+		destDir = pickFallbackDestDir(destDir)
+		writeInstallerLog("Primary destDir locked; using fallback dir " + destDir)
+	}
 	if err := os.Rename(stageDir, destDir); err != nil {
 		return fmt.Errorf("写入安装目录失败: %w", err)
 	}
