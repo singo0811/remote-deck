@@ -3,11 +3,17 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestParseInstallerArgs(t *testing.T) {
@@ -135,5 +141,101 @@ func TestRetireExistingDirLockedNonDestructive(t *testing.T) {
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("expected original target dir to be renamed away")
+	}
+}
+
+func TestOpenAppendedTarZstAndExtractPayload(t *testing.T) {
+	tmp := t.TempDir()
+	sfxPath := filepath.Join(tmp, "stub-zst-setup.exe")
+	longRel := "payload/resources/app/node_modules/" + strings.Repeat("nested-dir-", 8) + "deep-file.mjs"
+
+	var tarBuf bytes.Buffer
+	zw, err := zstd.NewWriter(&tarBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(zw)
+	files := map[string]string{
+		"payload/RemoteDeck.exe": "exe-zstd-bytes",
+		longRel:                  "export const deep = true;",
+		"卸载.cmd":                 "@echo off",
+		"安装.cmd":                 "skip-me",
+		"使用说明.txt":               "skip-readme",
+	}
+	fileCount := 0
+	for name, content := range files {
+		fileCount++
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var trailer [zstTrailerSize]byte
+	copy(trailer[0:8], zstTrailerMagic)
+	binary.LittleEndian.PutUint64(trailer[8:16], uint64(tarBuf.Len()))
+	binary.LittleEndian.PutUint64(trailer[16:24], uint64(fileCount))
+
+	var exeBuf bytes.Buffer
+	exeBuf.WriteString("MZ\x90\x00FAKE_PE_HEADER_FOR_ZSTD_TEST")
+	exeBuf.Write(tarBuf.Bytes())
+	exeBuf.Write(trailer[:])
+	if err := os.WriteFile(sfxPath, exeBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, off, length, count, ok, err := openAppendedTarZst(sfxPath)
+	if err != nil || !ok {
+		t.Fatalf("openAppendedTarZst failed: ok=%v err=%v", ok, err)
+	}
+	defer f.Close()
+	if count != fileCount {
+		t.Fatalf("unexpected fileCount: got %d want %d", count, fileCount)
+	}
+
+	stageDir := filepath.Join(tmp, "out")
+	if err := extractPayloadFromTarZst(io.NewSectionReader(f, off, length), count, stageDir, nil); err != nil {
+		t.Fatalf("extractPayloadFromTarZst failed: %v", err)
+	}
+
+	if b, err := os.ReadFile(filepath.Join(stageDir, "RemoteDeck.exe")); err != nil || string(b) != "exe-zstd-bytes" {
+		t.Fatalf("missing extracted RemoteDeck.exe: err=%v got=%q", err, string(b))
+	}
+	longTrimmed := strings.TrimPrefix(longRel, "payload/")
+	if b, err := os.ReadFile(filepath.Join(stageDir, filepath.FromSlash(longTrimmed))); err != nil || string(b) != "export const deep = true;" {
+		t.Fatalf("missing long extracted path: err=%v got=%q", err, string(b))
+	}
+	if _, err := os.Stat(filepath.Join(stageDir, "卸载.cmd")); err != nil {
+		t.Fatalf("missing 卸载.cmd: %v", err)
+	}
+	for _, skipped := range []string{"安装.cmd", "使用说明.txt"} {
+		if _, err := os.Stat(filepath.Join(stageDir, skipped)); !os.IsNotExist(err) {
+			t.Fatalf("%s should have been skipped", skipped)
+		}
+	}
+
+	// Verify Tar-Slip traversal is rejected
+	var badBuf bytes.Buffer
+	bzw, _ := zstd.NewWriter(&badBuf)
+	btw := tar.NewWriter(bzw)
+	_ = btw.WriteHeader(&tar.Header{Name: "payload/../../evil.txt", Mode: 0o644, Size: 4, Typeflag: tar.TypeReg})
+	_, _ = btw.Write([]byte("evil"))
+	_ = btw.Close()
+	_ = bzw.Close()
+	if err := extractPayloadFromTarZst(bytes.NewReader(badBuf.Bytes()), 1, filepath.Join(tmp, "bad-out"), nil); err == nil {
+		t.Fatalf("expected Tar-Slip path traversal to fail")
 	}
 }

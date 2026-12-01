@@ -37,6 +37,18 @@ if (customOutput) {
 await fs.cp(electronDist, outDir, { recursive: true });
 await fs.rename(path.join(outDir, 'electron.exe'), path.join(outDir, 'RemoteDeck.exe'));
 await fs.rm(path.join(outDir, 'resources/default_app.asar'), { force: true });
+await fs.rm(path.join(outDir, 'LICENSES.chromium.html'), { force: true });
+
+// Keep only Simplified Chinese and English Chromium locale paks (drops ~47 MB across 53 unused locales).
+const localesDir = path.join(outDir, 'locales');
+if (existsSync(localesDir)) {
+  const keepLocales = new Set(['zh-CN.pak', 'en-US.pak']);
+  for (const name of await fs.readdir(localesDir)) {
+    if (!keepLocales.has(name)) {
+      await fs.rm(path.join(localesDir, name), { force: true });
+    }
+  }
+}
 
 // 2. Populate resources/app
 await fs.mkdir(appDir, { recursive: true });
@@ -72,17 +84,21 @@ await fs.cp(path.join(repoRoot, 'packages/host-agent/package.json'), path.join(a
 await fs.cp(path.join(repoRoot, 'packages/host-agent/src'), path.join(agentDest, 'src'), { recursive: true });
 await fs.cp(path.join(repoRoot, 'packages/host-agent/bin'), path.join(agentDest, 'bin'), { recursive: true });
 
-// Bundle cloudflared.exe into packaged app if locally cached so WAN tunnel works offline/instantly
-const localCloudflared = path.join(
-  process.env.LOCALAPPDATA || '',
-  'remote-deck',
-  'bin',
-  'cloudflared.exe',
-);
-const bundledCloudflared = path.join(agentDest, 'bin', 'cloudflared.exe');
-if (!existsSync(bundledCloudflared) && localCloudflared && existsSync(localCloudflared)) {
-  await fs.cp(localCloudflared, bundledCloudflared);
-  console.log('Bundled cached cloudflared.exe into packaged bin/');
+// Do not bundle 53 MB cloudflared.exe by default (tunnel.mjs downloads it on demand when enabled).
+if (process.env.REMOTEDECK_BUNDLE_CLOUDFLARED === '1') {
+  const localCloudflared = path.join(
+    process.env.LOCALAPPDATA || '',
+    'remote-deck',
+    'bin',
+    'cloudflared.exe',
+  );
+  const bundledCloudflared = path.join(agentDest, 'bin', 'cloudflared.exe');
+  if (!existsSync(bundledCloudflared) && localCloudflared && existsSync(localCloudflared)) {
+    await fs.cp(localCloudflared, bundledCloudflared);
+    console.log('Bundled cached cloudflared.exe into packaged bin/');
+  }
+} else {
+  await fs.rm(path.join(agentDest, 'bin', 'cloudflared.exe'), { force: true });
 }
 
 // 3. Copy runtime dependency closure (ws, werift, etc.) from root node_modules
@@ -114,6 +130,24 @@ const agentPkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'packages/host
 for (const dep of Object.keys(agentPkg.dependencies || {})) {
   await copyPackageClosure(dep);
 }
+
+// Prune non-runtime dev files (.d.ts, .map, .ts sources, docs, @types) inside third-party node_modules.
+await fs.rm(path.join(appNodeModules, '@types'), { recursive: true, force: true });
+async function pruneDevFiles(dir) {
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (dir === appNodeModules && entry.name === '@remote-deck') continue;
+      await pruneDevFiles(full);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (/\.(map|tsbuildinfo|md|markdown)$/i.test(entry.name) || /\.d\.[cm]?ts$/i.test(entry.name) || /\.ts$/i.test(entry.name)) {
+      await fs.rm(full, { force: true });
+    }
+  }
+}
+await pruneDevFiles(appNodeModules);
 
 console.log(`Packaged ${visited.size} runtime npm modules + RemoteDeck.exe`);
 

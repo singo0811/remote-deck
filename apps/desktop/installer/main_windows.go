@@ -3,8 +3,10 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 var installerVersion = "1.2.0"
@@ -93,26 +97,145 @@ func resolveSafeDest(baseDir, relSlash string) (string, error) {
 	return target, nil
 }
 
-func writeZipEntryFile(entry *zip.File, target string) error {
+func writeStreamToFile(target string, mode os.FileMode, src io.Reader) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}
-	rc, err := entry.Open()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
-
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, rc)
+	_, copyErr := io.Copy(out, src)
 	closeErr := out.Close()
 	if copyErr != nil {
 		return copyErr
 	}
 	return closeErr
+}
+
+func writeZipEntryFile(entry *zip.File, target string) error {
+	rc, err := entry.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	return writeStreamToFile(target, 0o644, rc)
+}
+
+const (
+	zstTrailerMagic = "RDECKZST"
+	zstTrailerSize  = 24
+)
+
+func openAppendedTarZst(exePath string) (f *os.File, offset int64, length int64, fileCount int, ok bool, err error) {
+	f, err = os.Open(exePath)
+	if err != nil {
+		return nil, 0, 0, 0, false, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, 0, 0, false, err
+	}
+	if st.Size() < zstTrailerSize {
+		_ = f.Close()
+		return nil, 0, 0, 0, false, nil
+	}
+	var trailer [zstTrailerSize]byte
+	if _, err := f.ReadAt(trailer[:], st.Size()-zstTrailerSize); err != nil {
+		_ = f.Close()
+		return nil, 0, 0, 0, false, err
+	}
+	if string(trailer[0:8]) != zstTrailerMagic {
+		_ = f.Close()
+		return nil, 0, 0, 0, false, nil
+	}
+	payloadLen := int64(binary.LittleEndian.Uint64(trailer[8:16]))
+	count := int(binary.LittleEndian.Uint64(trailer[16:24]))
+	if payloadLen <= 0 || payloadLen > st.Size()-zstTrailerSize {
+		_ = f.Close()
+		return nil, 0, 0, 0, false, fmt.Errorf("invalid zstd payload length: %d", payloadLen)
+	}
+	offset = st.Size() - zstTrailerSize - payloadLen
+	return f, offset, payloadLen, count, true, nil
+}
+
+func fileModeForTarget(target string) os.FileMode {
+	switch strings.ToLower(filepath.Ext(target)) {
+	case ".exe", ".cmd", ".bat", ".dll":
+		return 0o755
+	default:
+		return 0o644
+	}
+}
+
+func extractPayloadFromTarZst(r io.Reader, fileTotal int, stageDir string, onProgress func(done, total int)) error {
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return err
+	}
+	zr, err := zstd.NewReader(r)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	doneFiles := 0
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		norm := strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
+		if norm == "" || norm == "." || norm == "安装.cmd" || norm == "使用说明.txt" {
+			continue
+		}
+		rel := norm
+		low := strings.ToLower(norm)
+		if strings.HasPrefix(low, "payload/") {
+			rel = norm[len("payload/"):]
+		}
+		if rel == "" || rel == "." {
+			continue
+		}
+		target, err := resolveSafeDest(stageDir, rel)
+		if err != nil {
+			return err
+		}
+		if target == "" {
+			continue
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := writeStreamToFile(target, fileModeForTarget(target), tr); err != nil {
+				return err
+			}
+			doneFiles++
+			total := fileTotal
+			if total <= 0 {
+				total = doneFiles
+			}
+			if onProgress != nil && (doneFiles%8 == 0 || doneFiles >= total) {
+				onProgress(doneFiles, total)
+			}
+		}
+	}
+	if onProgress != nil && doneFiles > 0 {
+		total := fileTotal
+		if total <= 0 {
+			total = doneFiles
+		}
+		onProgress(doneFiles, total)
+	}
+	return nil
 }
 
 func extractPayloadFromZip(zr *zip.Reader, stageDir string, onProgress func(done, total int)) error {
@@ -388,11 +511,6 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 	if err != nil {
 		return fmt.Errorf("无法定位安装程序路径: %w", err)
 	}
-	zr, archiveFile, err := openAppendedZip(exePath)
-	if err != nil {
-		return fmt.Errorf("未找到内嵌安装包数据 (%w)", err)
-	}
-	defer archiveFile.Close()
 
 	destDir := opts.Dest
 	if destDir == "" {
@@ -417,12 +535,39 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 	}()
 
 	report(5, "正在解压程序文件...")
-	err = extractPayloadFromZip(zr, stageDir, func(done, total int) {
+	reportExtract := func(done, total int) {
+		if total <= 0 {
+			total = 1
+		}
 		pct := 5 + (done*75)/total
-		report(pct, fmt.Sprintf("正在解压程序文件 (%d%%)...", (done*100)/total))
-	})
-	if err != nil {
-		return fmt.Errorf("解压安装包失败: %w", err)
+		if pct > 80 {
+			pct = 80
+		}
+		pct100 := (done * 100) / total
+		if pct100 > 100 {
+			pct100 = 100
+		}
+		report(pct, fmt.Sprintf("正在解压程序文件 (%d%%)...", pct100))
+	}
+
+	if zstFile, zstOff, zstLen, zstFiles, ok, zstErr := openAppendedTarZst(exePath); ok {
+		defer zstFile.Close()
+		err = extractPayloadFromTarZst(io.NewSectionReader(zstFile, zstOff, zstLen), zstFiles, stageDir, reportExtract)
+		if err != nil {
+			return fmt.Errorf("解压安装包失败: %w", err)
+		}
+	} else if zstErr != nil {
+		return fmt.Errorf("读取内嵌安装包数据失败: %w", zstErr)
+	} else {
+		zr, archiveFile, err := openAppendedZip(exePath)
+		if err != nil {
+			return fmt.Errorf("未找到内嵌安装包数据 (%w)", err)
+		}
+		defer archiveFile.Close()
+		err = extractPayloadFromZip(zr, stageDir, reportExtract)
+		if err != nil {
+			return fmt.Errorf("解压安装包失败: %w", err)
+		}
 	}
 
 	stagedExe := filepath.Join(stageDir, "RemoteDeck.exe")

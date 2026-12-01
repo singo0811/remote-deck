@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { buildWindowsSyso } from './make-syso.mjs';
+import { buildInstallerTarZst } from './make-tar-zst.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..', '..', '..');
@@ -176,9 +177,11 @@ execFileSync('powershell.exe', [
 const installerDir = path.resolve(here, '..', 'installer');
 const sysoPath = path.join(installerDir, 'rsrc_windows_amd64.syso');
 const stubPath = path.join(outRoot, 'RemoteDeck-installer-stub.exe');
+const tarZstPath = path.join(outRoot, 'RemoteDeck-payload.tar.zst');
 const exePath = path.join(outRoot, `RemoteDeck-${version}-Setup-win-x64.exe`);
 await fs.rm(sysoPath, { force: true });
 await fs.rm(stubPath, { force: true });
+await fs.rm(tarZstPath, { force: true });
 await fs.rm(exePath, { force: true });
 
 try {
@@ -203,16 +206,29 @@ try {
       stdio: 'inherit',
     },
   );
+  const { fileCount, compressedBytes } = await buildInstallerTarZst({
+    setupDir,
+    outPath: tarZstPath,
+  });
+  const trailer = Buffer.alloc(24);
+  trailer.write('RDECKZST', 0, 'ascii');
+  trailer.writeBigUInt64LE(BigInt(compressedBytes), 8);
+  trailer.writeBigUInt64LE(BigInt(fileCount), 16);
+
   const outStream = createWriteStream(exePath);
   try {
     await pipeline(createReadStream(stubPath), outStream, { end: false });
-    await pipeline(createReadStream(zipPath), outStream);
+    await pipeline(createReadStream(tarZstPath), outStream, { end: false });
+    await new Promise((resolve, reject) => {
+      outStream.end(trailer, (err) => (err ? reject(err) : resolve()));
+    });
   } finally {
     outStream.destroy();
   }
 } finally {
   await fs.rm(sysoPath, { force: true }).catch(() => {});
   await fs.rm(stubPath, { force: true }).catch(() => {});
+  await fs.rm(tarZstPath, { force: true }).catch(() => {});
 }
 
 console.log(`Installer folder: ${setupDir}`);

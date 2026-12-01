@@ -27,17 +27,73 @@ if (!existsSync(hvigorwBin) || !existsSync(ohpmBin)) {
   );
 }
 
+const localSigningCache = path.join(process.env.LOCALAPPDATA || os.homedir(), 'RemoteDeck', 'harmony-signing-configs.json');
+
+function parseJson5Loose(raw) {
+  let out = '';
+  let inStr = false;
+  let quote = '';
+  let esc = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inStr) {
+      out += ch;
+      if (esc) {
+        esc = false;
+      } else if (ch === '\\') {
+        esc = true;
+      } else if (ch === quote) {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < raw.length && raw[i] !== '\n') i++;
+      out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  const noTrailingCommas = out.replace(/,\s*([}\]])/g, '$1');
+  return JSON.parse(noTrailingCommas);
+}
+
 console.log(`Staging HarmonyOS project -> ${stageDir}`);
 const stageProfilePath = path.join(stageDir, 'build-profile.json5');
 let preservedSigningConfigs = null;
 if (existsSync(stageProfilePath)) {
   try {
-    const existingProfile = JSON.parse(await fs.readFile(stageProfilePath, 'utf8'));
+    const existingProfile = parseJson5Loose(await fs.readFile(stageProfilePath, 'utf8'));
     if (Array.isArray(existingProfile?.app?.signingConfigs) && existingProfile.app.signingConfigs.length > 0) {
       preservedSigningConfigs = existingProfile.app.signingConfigs;
+      await fs.mkdir(path.dirname(localSigningCache), { recursive: true });
+      await fs.writeFile(localSigningCache, `${JSON.stringify(preservedSigningConfigs, null, 2)}\n`, 'utf8');
     }
   } catch {
-    // Ignore non-JSON5 / parse errors
+    // Ignore parse errors
+  }
+}
+if (!preservedSigningConfigs && existsSync(localSigningCache)) {
+  try {
+    const cached = JSON.parse(await fs.readFile(localSigningCache, 'utf8'));
+    if (Array.isArray(cached) && cached.length > 0) {
+      preservedSigningConfigs = cached;
+    }
+  } catch {
+    // Ignore corrupt cache
   }
 }
 
@@ -55,7 +111,7 @@ await fs.cp(harmonyRoot, stageDir, {
 
 if (preservedSigningConfigs) {
   try {
-    const stagedProfile = JSON.parse(await fs.readFile(stageProfilePath, 'utf8'));
+    const stagedProfile = parseJson5Loose(await fs.readFile(stageProfilePath, 'utf8'));
     if (!Array.isArray(stagedProfile?.app?.signingConfigs) || stagedProfile.app.signingConfigs.length === 0) {
       stagedProfile.app.signingConfigs = preservedSigningConfigs;
       await fs.writeFile(stageProfilePath, `${JSON.stringify(stagedProfile, null, 2)}\n`, 'utf8');
@@ -81,6 +137,9 @@ function runTool(cmd, args) {
     throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(' ')}`);
   }
 }
+
+await fs.rm(path.join(stageDir, 'entry/build/default/outputs/default/entry-default-signed.hap'), { force: true });
+await fs.rm(path.join(outDir, 'RemoteDeck-entry-default-signed.hap'), { force: true });
 
 runTool(ohpmBin, ['install', '--all']);
 runTool(hvigorwBin, ['assembleHap', '-p', 'product=default', '--no-daemon']);
