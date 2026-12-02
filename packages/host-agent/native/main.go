@@ -322,19 +322,21 @@ func main() {
 			stopVideoEncoder()
 
 		case cmdPrivacy:
-			var req struct {
-				ReqID   string `json:"reqId"`
-				Enabled bool   `json:"enabled"`
-			}
-			if err := json.Unmarshal(payload, &req); err == nil {
-				err := setPrivacyScreen(req.Enabled)
-				writeJSONFrame(evtJSON, map[string]any{
-					"reqId":   req.ReqID,
-					"op":      "privacy",
-					"enabled": req.Enabled && err == nil,
-					"error":   errString(err),
-				})
-			}
+			go func(p []byte) {
+				var req struct {
+					ReqID   string `json:"reqId"`
+					Enabled bool   `json:"enabled"`
+				}
+				if err := json.Unmarshal(p, &req); err == nil {
+					err := setPrivacyScreen(req.Enabled)
+					writeJSONFrame(evtJSON, map[string]any{
+						"reqId":   req.ReqID,
+						"op":      "privacy",
+						"enabled": req.Enabled && err == nil,
+						"error":   errString(err),
+					})
+				}
+			}(payload)
 
 		case cmdSysInfo:
 			var req struct {
@@ -350,40 +352,42 @@ func main() {
 			})
 
 		case cmdDisplayMode:
-			var req struct {
-				ReqID     string `json:"reqId"`
-				DisplayID int    `json:"displayId"`
-				Width     int    `json:"width"`
-				Height    int    `json:"height"`
-				Restore   bool   `json:"restore"`
-			}
-			if err := json.Unmarshal(payload, &req); err == nil {
-				if req.Restore || req.Width <= 0 || req.Height <= 0 {
-					restoreAllDisplayModes()
-					displays, _ := listDisplaysFresh()
-					writeJSONFrame(evtJSON, map[string]any{
-						"reqId":    req.ReqID,
-						"op":       "display_mode",
-						"ok":       true,
-						"restored": true,
-						"displays": displays,
-					})
-				} else {
-					res, err := setDisplayMode(req.DisplayID, req.Width, req.Height)
-					if err != nil {
+			go func(p []byte) {
+				var req struct {
+					ReqID     string `json:"reqId"`
+					DisplayID int    `json:"displayId"`
+					Width     int    `json:"width"`
+					Height    int    `json:"height"`
+					Restore   bool   `json:"restore"`
+				}
+				if err := json.Unmarshal(p, &req); err == nil {
+					if req.Restore || req.Width <= 0 || req.Height <= 0 {
+						restoreAllDisplayModes()
+						displays, _ := listDisplaysFresh()
 						writeJSONFrame(evtJSON, map[string]any{
-							"reqId": req.ReqID,
-							"op":    "display_mode",
-							"ok":    false,
-							"error": err.Error(),
+							"reqId":    req.ReqID,
+							"op":       "display_mode",
+							"ok":       true,
+							"restored": true,
+							"displays": displays,
 						})
 					} else {
-						res["reqId"] = req.ReqID
-						res["op"] = "display_mode"
-						writeJSONFrame(evtJSON, res)
+						res, err := setDisplayMode(req.DisplayID, req.Width, req.Height)
+						if err != nil {
+							writeJSONFrame(evtJSON, map[string]any{
+								"reqId": req.ReqID,
+								"op":    "display_mode",
+								"ok":    false,
+								"error": err.Error(),
+							})
+						} else {
+							res["reqId"] = req.ReqID
+							res["op"] = "display_mode"
+							writeJSONFrame(evtJSON, res)
+						}
 					}
 				}
-			}
+			}(payload)
 
 		case cmdPtyOpen:
 			var req ptyOpenReq

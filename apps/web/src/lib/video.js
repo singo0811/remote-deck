@@ -19,8 +19,11 @@ export class H264Player {
     this.canvas = null;
     this.ctx = null;
     this.onError = null;
+    this.onNeedKeyFrame = null;
     this.onCanvasResize = null;
     this.decoded = 0;
+    this.codedWidth = 0;
+    this.codedHeight = 0;
     this.configKey = '';
     this.pendingMetas = [];
     this.waitingForKey = true;
@@ -77,6 +80,8 @@ export class H264Player {
       this.decoder = null;
     }
     this.configKey = '';
+    this.codedWidth = 0;
+    this.codedHeight = 0;
     this.pendingMetas = [];
     this.waitingForKey = true;
   }
@@ -105,6 +110,8 @@ export class H264Player {
       });
       this.decoder = decoder;
       this.configKey = key;
+      this.codedWidth = width;
+      this.codedHeight = height;
       this.waitingForKey = true;
       return true;
     } catch (err) {
@@ -158,9 +165,21 @@ export class H264Player {
       if (!this.configure(width, height, codecStr, streamCodec)) return false;
     }
     if (!this.decoder) return false;
+    // Resolution changed without a keyframe: pause deltas and ask host for an IDR.
+    if (!isKey && width > 0 && height > 0 && this.codedWidth > 0 && (width !== this.codedWidth || height !== this.codedHeight)) {
+      this.waitingForKey = true;
+      this.onNeedKeyFrame?.();
+      return false;
+    }
     if (this.waitingForKey) {
       if (!isKey) return false;
       this.waitingForKey = false;
+    }
+    // Bound decode queue depth to avoid slow-motion backlog on low-end GPUs.
+    if (!isKey && this.decoder.decodeQueueSize > 4) {
+      this.waitingForKey = true;
+      this.onNeedKeyFrame?.();
+      return false;
     }
     try {
       this.pendingMetas.push(meta || null);

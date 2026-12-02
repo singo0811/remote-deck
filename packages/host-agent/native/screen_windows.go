@@ -170,6 +170,14 @@ var (
 	cachedDibH    int
 )
 
+func invalidateCaptureCache() {
+	captureMu.Lock()
+	dxgiCachedHash = ""
+	dxgiState.cachedOutW = 0
+	dxgiState.cachedOutH = 0
+	captureMu.Unlock()
+}
+
 func normalizeSessionKey(sessionID string) string {
 	if sessionID == "" {
 		return "default"
@@ -940,9 +948,9 @@ func encodeRefineFrame(
 	if err := enc.Encode(&captureRefineBuf, encImg); err != nil {
 		return nil, nil, err
 	}
-	if captureRefineBuf.Len() > 2_500_000 {
+	if captureRefineBuf.Len() > 900_000 {
 		captureRefineBuf.Reset()
-		if err := jpeg.Encode(&captureRefineBuf, encImg, &jpeg.Options{Quality: 96}); err != nil {
+		if err := jpeg.Encode(&captureRefineBuf, encImg, &jpeg.Options{Quality: 92}); err != nil {
 			return nil, nil, err
 		}
 		format = "jpeg"

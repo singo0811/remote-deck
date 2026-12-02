@@ -135,10 +135,11 @@ func startFfmpegVideoCmdWithOpts(args []string, withStdin bool, w, h, fps, kbps 
 			}
 		}, w, h, normCodec, chroma444)
 		err := cmd.Wait()
+		intentionalStop := !videoRunning.Load()
 		videoRunning.Store(false)
 		close(done)
 		tail := stderr.String()
-		if err != nil && tail != "" {
+		if err != nil && !intentionalStop && tail != "" {
 			writeJSONFrame(evtJSON, map[string]any{"op": "video_error", "error": tail})
 		} else {
 			writeJSONFrame(evtJSON, map[string]any{"op": "video_exit"})
@@ -153,7 +154,7 @@ func startFfmpegVideoCmdWithOpts(args []string, withStdin bool, w, h, fps, kbps 
 // the encoder's budget never did.
 func encoderTargetKbps(w, h, fps, quality int) int {
 	if w <= 0 || h <= 0 || fps <= 0 {
-		return 4000
+		return 2500
 	}
 	if quality < 30 {
 		quality = 30
@@ -161,14 +162,14 @@ func encoderTargetKbps(w, h, fps, quality int) int {
 	if quality > 95 {
 		quality = 95
 	}
-	// bits per pixel per frame: ~0.055 (thin) .. ~0.24 (generous high-sharpness)
-	bpp := 0.055 + float64(quality-30)/65.0*0.185
+	// bits per pixel per frame: ~0.032 (thin) .. ~0.115 (sharp without choking WAN/P2P)
+	bpp := 0.032 + float64(quality-30)/65.0*0.083
 	kbps := float64(w) * float64(h) * float64(fps) * bpp / 1000.0
-	if kbps < 1500 {
-		kbps = 1500
+	if kbps < 800 {
+		kbps = 800
 	}
-	if kbps > 40000 {
-		kbps = 40000
+	if kbps > 14000 {
+		kbps = 14000
 	}
 	return int(kbps)
 }
@@ -185,8 +186,8 @@ func encoderCrf(quality int) int {
 	return 32 - int(float64(quality-30)/65.0*16.0)
 }
 
-// encoderSharpCrf maps UI quality (30..95) onto an aggressive sharpness CRF/CQ (30..12)
-// for crisp small UI text and sharp desktop edges.
+// encoderSharpCrf maps UI quality (30..95) onto a sharp yet bounded CRF/CQ (32..12)
+// so normal presets (balanced/auto ~78-80) stay around CRF 17-18 without 500 KB+ bursts.
 func encoderSharpCrf(quality int) int {
 	if quality < 30 {
 		quality = 30
@@ -194,7 +195,7 @@ func encoderSharpCrf(quality int) int {
 	if quality > 95 {
 		quality = 95
 	}
-	return 30 - int(float64(quality-30)/65.0*18.0)
+	return 32 - int(float64(quality-30)/65.0*20.0)
 }
 
 func startVideoEncoderIfNeeded(w, h, fps, quality int) error {
@@ -250,7 +251,7 @@ func stopVideoEncoderLocked() {
 	if videoCmd != nil {
 		select {
 		case <-videoDone:
-		case <-time.After(600 * time.Millisecond):
+		case <-time.After(150 * time.Millisecond):
 			_ = videoCmd.Process.Kill()
 			<-videoDone
 		}

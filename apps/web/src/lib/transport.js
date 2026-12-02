@@ -512,6 +512,7 @@ export class RemoteTransport {
 
       let authed = false;
       let videoReceiving = false;
+      let lastGapKeyReqAt = 0;
       pc.ondatachannel = ({ channel: video }) => {
         if (video.label !== RTC_VIDEO_CHANNEL || !authed || this.activeChannel?.dc !== dc) {
           video.close();
@@ -523,7 +524,16 @@ export class RemoteTransport {
           if (this.activeChannel?.dc !== dc || !(data instanceof ArrayBuffer || data instanceof Uint8Array)) return;
           const frame = assembler.push(data);
           if (!frame) return;
-          if (!videoReceiving || frame.gap) this.handlers.onVideoDiscontinuity?.();
+          if (!videoReceiving || frame.gap) {
+            this.handlers.onVideoDiscontinuity?.();
+            if (frame.gap) {
+              const now = performance.now();
+              if (now - lastGapKeyReqAt > 900) {
+                lastGapKeyReqAt = now;
+                this.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
+              }
+            }
+          }
           videoReceiving = true;
           this.#handleBinary(frame.data, FRAME_KIND.VIDEO);
         };

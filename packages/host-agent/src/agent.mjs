@@ -163,7 +163,8 @@ const MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB backpressure limit
  * Kept small so a slow link shows a lower frame rate instead of an ever-growing
  * delay.
  */
-const VIDEO_LATENCY_BUDGET_BYTES = 200 * 1024;
+const VIDEO_LATENCY_BUDGET_BYTES = 768 * 1024;
+const VIDEO_RELAY_LATENCY_BUDGET_BYTES = 384 * 1024;
 
 /**
  * DNS lookup that always answers with one pinned address. Newer Node asks for
@@ -419,16 +420,25 @@ function wrapDataChannelTransport(dc) {
   };
 }
 
-function wrapVideoDataChannel(dc) {
+function wrapVideoDataChannel(dc, onNeedKey) {
   let seq = 0;
   let needsKey = true;
   return {
     isOpen: () => dc.readyState === 'open',
     sendFrame: (frame, key) => {
       seq += 1;
-      if ((needsKey && !key) || frame.byteLength > RTC_VIDEO_MAX_FRAME ||
-          dc.bufferedAmount + (key ? 0 : frame.byteLength) > VIDEO_LATENCY_BUDGET_BYTES) {
+      if (frame.byteLength > RTC_VIDEO_MAX_FRAME) {
         needsKey = true;
+        onNeedKey?.();
+        return;
+      }
+      if (needsKey && !key) {
+        onNeedKey?.();
+        return;
+      }
+      if (!key && (dc.bufferedAmount || 0) > VIDEO_LATENCY_BUDGET_BYTES) {
+        needsKey = true;
+        onNeedKey?.();
         return;
       }
       try {
@@ -436,6 +446,7 @@ function wrapVideoDataChannel(dc) {
         needsKey = false;
       } catch {
         needsKey = true;
+        onNeedKey?.();
       }
     },
     close: () => dc.close(),
@@ -620,19 +631,23 @@ export class HostAgent {
       if (!sess?.transport.isOpen() || !data?.length) return;
       if (this.videoCapture && (this.videoCapture.stop || this.videoCapture.session !== sess)) return;
       const envelope = encodeBinaryEnvelope(FRAME_KIND.VIDEO, meta || {}, data);
+      const key = Boolean(meta?.key);
       if (sess.videoTransport?.isOpen()) {
-        sess.videoTransport.sendFrame(envelope, Boolean(meta?.key));
+        sess.videoTransport.sendFrame(envelope, key);
       } else if (sess.transport.channelName === 'tunnel' || sess.transport.channelName === 'relay') {
         const queued = sess.transport.getBufferedAmount();
-        const key = Boolean(meta?.key);
-        if (queued > VIDEO_LATENCY_BUDGET_BYTES) {
+        if (!key && queued > VIDEO_RELAY_LATENCY_BUDGET_BYTES) {
           sess.waitingForVideoKey = true;
+          sess.requestVideoKey?.();
           return;
         }
-        if (sess.waitingForVideoKey && !key) return;
+        if (sess.waitingForVideoKey && !key) {
+          sess.requestVideoKey?.();
+          return;
+        }
         sess.waitingForVideoKey = false;
         sess.transport.sendBinary(envelope);
-      } else if (sess.transport.getBufferedAmount() <= VIDEO_LATENCY_BUDGET_BYTES || meta?.key) {
+      } else if (sess.transport.getBufferedAmount() <= VIDEO_LATENCY_BUDGET_BYTES || key) {
         sess.transport.sendBinary(envelope);
       }
     });
@@ -1934,7 +1949,7 @@ export class HostAgent {
     let receiverReady = false;
     const activateVideo = () => {
       if (receiverReady && transport.isOpen() && videoDc?.readyState === 'open' && !session.videoTransport) {
-        session.videoTransport = wrapVideoDataChannel(videoDc);
+        session.videoTransport = wrapVideoDataChannel(videoDc, () => session.requestVideoKey?.());
       }
     };
     session.prepareVideoTransport = (ready) => {
@@ -1998,6 +2013,8 @@ export class HostAgent {
     let abrStableTicks = 0;
     let abrCongestTicks = 0;
     let forceKeyPending = false;
+    let videoKickFrames = 0;
+    let idleVideoTrailingFrames = 0;
     let lastRecoveryKeyAt = 0;
     let lastForcedKeyAt = 0;
     let h264Congested = false;
@@ -2049,6 +2066,14 @@ export class HostAgent {
         this.#syncAudioStream();
         this.#syncClipboardWatch();
         this.#notifyStatus();
+      },
+      requestVideoKey: () => {
+        const nowMs = Date.now();
+        if (nowMs - lastRecoveryKeyAt > 900) {
+          lastRecoveryKeyAt = nowMs;
+          forceKeyPending = true;
+          videoKickFrames = Math.max(videoKickFrames, 3);
+        }
       },
       sendJson: (obj) => {
         transport.sendText(JSON.stringify(obj));
@@ -2309,6 +2334,7 @@ export class HostAgent {
       if (isVideo) {
         this.videoOwner = session;
         forceKeyPending = true;
+        videoKickFrames = Math.max(videoKickFrames, 3);
       } else {
         releaseVideo();
       }
@@ -2430,9 +2456,9 @@ export class HostAgent {
       const wanSocket = transport.channelName === 'tunnel' || transport.channelName === 'relay';
       const screenBudget = transport.channelName === 'lan'
         ? 1024 * 1024
-        : (wanSocket ? 256 * 1024 : 384 * 1024);
+        : (transport.channelName === 'webrtc' ? 768 * 1024 : 384 * 1024);
       if (h264 && !rtcVideo && !wanSocket) {
-        if (buffered > 524288) {
+        if (buffered > VIDEO_LATENCY_BUDGET_BYTES) {
           h264Congested = true;
           scheduleNextFrame(16);
           return;
@@ -2440,9 +2466,10 @@ export class HostAgent {
         if (h264Congested && buffered < 131072) {
           h264Congested = false;
           const nowMs = Date.now();
-          if (nowMs - lastRecoveryKeyAt > 1000) {
+          if (nowMs - lastRecoveryKeyAt > 900) {
             lastRecoveryKeyAt = nowMs;
             forceKeyPending = true;
+            videoKickFrames = Math.max(videoKickFrames, 3);
           }
         }
       }
@@ -2459,7 +2486,7 @@ export class HostAgent {
       }
 
       const congested = wanSocket
-        ? buffered > VIDEO_LATENCY_BUDGET_BYTES
+        ? buffered > VIDEO_RELAY_LATENCY_BUDGET_BYTES
         : (buffered > screenBudget * 0.75 || clientRttMs > 300);
       if (congested) {
         abrCongestTicks = (typeof abrCongestTicks === 'number' ? abrCongestTicks : 0) + 1;
@@ -2471,7 +2498,7 @@ export class HostAgent {
       } else if (buffered < 65536 && (wanSocket || clientRttMs < 120)) {
         abrCongestTicks = 0;
         abrStableTicks += 1;
-        if (abrStableTicks >= 18 && abrLevel > 0) {
+        if (abrStableTicks >= 60 && abrLevel > 0) {
           abrLevel -= 1;
           abrStableTicks = 0;
         }
@@ -2481,10 +2508,10 @@ export class HostAgent {
       }
 
       const eff = getEffectiveStreamParams();
-      const allowRefineForStream = streamConfig.idleRefine && (h264 || eff.quality < 90);
+      const allowRefineForStream = streamConfig.idleRefine === true && !wanSocket && (h264 || eff.quality < 90);
 
       // Idle lossless PNG refinement pass once motion pauses.
-      if (refinePending && allowRefineForStream && prevContentHash && buffered < 65536) {
+      if (refinePending && allowRefineForStream && prevContentHash && buffered < 32768) {
         refinePending = false;
         capturing = true;
         try {
@@ -2558,14 +2585,10 @@ export class HostAgent {
         const capStart = Date.now();
         const sendForceKey = forceKeyPending;
         forceKeyPending = false;
-        const keepRefinedIdle = Boolean(refinedHash && refinedHash === lastHash && !sendForceKey);
-        const drainingForRefine = Boolean(
-          allowRefineForStream &&
-          prevContentHash &&
-          contentStableSince > 0 &&
-          Date.now() - contentStableSince >= (wanSocket || transport.channelName === 'webrtc' ? 450 : 200)
-        );
-        const requestHash = h264 && (rtcVideo || wanSocket) && !keepRefinedIdle && !drainingForRefine ? '' : lastHash;
+        const kickVideo = h264 && (videoKickFrames > 0 || idleVideoTrailingFrames > 0 || sendForceKey);
+        if (videoKickFrames > 0) videoKickFrames -= 1;
+        if (idleVideoTrailingFrames > 0) idleVideoTrailingFrames -= 1;
+        const requestHash = kickVideo ? '' : lastHash;
         const request = this.captureBridge.captureFrame({
           sessionId: sessionKey,
           displayId: streamConfig.displayId,
@@ -2621,6 +2644,9 @@ export class HostAgent {
         };
         if (meta.video) {
           lastHash = meta.hash || '';
+          if (meta.hash && meta.hash !== prevContentHash) {
+            idleVideoTrailingFrames = Math.max(idleVideoTrailingFrames, 2);
+          }
           updateStableState();
           // Geometry / cursor heartbeat only; pixels arrive as VIDEO packets.
           if (transport.isOpen() && (!meta.unchanged || meta.cursorShape || cursorMoved || frameSeq % 15 === 0)) {
@@ -2737,7 +2763,7 @@ export class HostAgent {
             if (sendFailed && abrLevel < 3) abrLevel += 1;
           } else {
             framesSinceFullFrame += 1;
-            if (framesSinceFullFrame >= FULL_FRAME_REFRESH_FRAMES || transport.getBufferedAmount() > screenBudget * 0.75) {
+            if (framesSinceFullFrame >= FULL_FRAME_REFRESH_FRAMES) {
               framesSinceFullFrame = 0;
               lastHash = ''; // next capture is a full frame -> heals any stale patch
             } else {
@@ -2838,6 +2864,8 @@ export class HostAgent {
           contentStableSince = 0;
           refinedHash = '';
           refinePending = false;
+          forceKeyPending = true;
+          videoKickFrames = Math.max(videoKickFrames, 3);
           if (superseded) {
             superseded = false;
             this.#notifyStatus();
@@ -2851,28 +2879,28 @@ export class HostAgent {
         }
         case MSG.SCREEN_CONFIG: {
           if (!this.permissions.view) return;
+          let needsFreshFrame = false;
           if (typeof msg.displayId === 'number') {
             streamConfig.displayId = msg.displayId;
-            lastHash = '';
-            refinedHash = '';
+            needsFreshFrame = true;
           }
-          if (typeof msg.fps === 'number') streamConfig.fps = msg.fps;
+          if (typeof msg.fps === 'number' && msg.fps !== streamConfig.fps) {
+            streamConfig.fps = msg.fps;
+            needsFreshFrame = true;
+          }
           if (typeof msg.scale === 'number') {
             streamConfig.scale = msg.scale;
-            lastHash = '';
-            refinedHash = '';
+            needsFreshFrame = true;
           }
           if (typeof msg.quality === 'number') {
             streamConfig.quality = msg.quality;
-            lastHash = '';
-            refinedHash = '';
+            needsFreshFrame = true;
           }
           if (typeof msg.auto === 'boolean') {
             streamConfig.auto = msg.auto;
             abrLevel = 0;
             abrStableTicks = 0;
-            lastHash = '';
-            refinedHash = '';
+            needsFreshFrame = true;
           }
           if (typeof msg.allowDirty === 'boolean') {
             streamConfig.allowDirty = msg.allowDirty;
@@ -2880,44 +2908,35 @@ export class HostAgent {
           }
           if (typeof msg.chroma444 === 'boolean' && msg.chroma444 !== streamConfig.chroma444) {
             streamConfig.chroma444 = msg.chroma444;
-            lastHash = '';
-            refinedHash = '';
-            forceKeyPending = true;
+            needsFreshFrame = true;
           }
           if (typeof msg.idleRefine === 'boolean') {
             streamConfig.idleRefine = msg.idleRefine;
             if (!streamConfig.idleRefine) refinePending = false;
           }
           if (Number.isFinite(msg.clientMaxWidth)) {
-            streamConfig.clientMaxWidth = Math.max(0, Math.min(3840, Math.round(msg.clientMaxWidth)));
+            const nextClientW = Math.max(0, Math.min(3840, Math.round(msg.clientMaxWidth)));
+            if (Math.abs(nextClientW - (streamConfig.clientMaxWidth || 0)) >= 32) {
+              needsFreshFrame = true;
+            }
+            streamConfig.clientMaxWidth = nextClientW;
           }
           if (typeof msg.codec === 'string') applyCodec(msg.codec);
           if (msg.roi && typeof msg.roi.x === 'number') {
             streamConfig.roi = { x: msg.roi.x, y: msg.roi.y, w: msg.roi.w, h: msg.roi.h };
-            lastHash = '';
-            refinedHash = '';
-            forceKeyPending = true;
+            needsFreshFrame = true;
           } else if (msg.roi === null && streamConfig.roi !== null) {
             streamConfig.roi = null;
-            lastHash = '';
-            refinedHash = '';
-            forceKeyPending = true;
-          }
-          if (msg.forceKey === true) {
-            const nowMs = Date.now();
-            if (nowMs - lastForcedKeyAt > 300) {
-              lastForcedKeyAt = nowMs;
-              forceKeyPending = true;
-              lastHash = '';
-              refinedHash = '';
-            }
+            needsFreshFrame = true;
           }
           if (typeof msg.hiRes === 'boolean' && msg.hiRes !== streamConfig.hiRes) {
             streamConfig.hiRes = msg.hiRes;
-            lastHash = '';
-            refinedHash = '';
+            needsFreshFrame = true;
           }
           if (Number.isFinite(msg.maxWidth)) {
+            if (Math.max(0, Math.min(3840, Math.round(msg.maxWidth))) !== (streamConfig.maxWidth || 0)) {
+              needsFreshFrame = true;
+            }
             streamConfig.maxWidth = Math.max(0, Math.min(3840, Math.round(msg.maxWidth)));
           }
           if (typeof msg.singleFrame === 'boolean') {
@@ -2928,6 +2947,21 @@ export class HostAgent {
             lastCursorShapeId = 0;
             lastHash = '';
             refinedHash = '';
+          }
+          if (needsFreshFrame) {
+            lastHash = '';
+            refinedHash = '';
+            forceKeyPending = true;
+            videoKickFrames = Math.max(videoKickFrames, 3);
+          } else if (msg.forceKey === true) {
+            const nowMs = Date.now();
+            if (nowMs - lastForcedKeyAt > 300) {
+              lastForcedKeyAt = nowMs;
+              forceKeyPending = true;
+              videoKickFrames = Math.max(videoKickFrames, 3);
+              lastHash = '';
+              refinedHash = '';
+            }
           }
           return;
         }
@@ -2948,8 +2982,25 @@ export class HostAgent {
           return;
         }
         case MSG.PRIVACY_SET: {
-          if (!this.permissions.control) return;
-          await this.setPrivacy(Boolean(msg.enabled)).catch(() => {});
+          if (!this.permissions.control) {
+            session.sendJson({ type: MSG.PRIVACY_SET, ok: false, enabled: this.privacyEnabled, error: '未开启控制权限' });
+            return;
+          }
+          try {
+            const actual = await this.setPrivacy(Boolean(msg.enabled));
+            lastHash = '';
+            refinedHash = '';
+            forceKeyPending = true;
+            videoKickFrames = Math.max(videoKickFrames, 3);
+            session.sendJson({ type: MSG.PRIVACY_SET, ok: true, enabled: actual });
+          } catch (err) {
+            session.sendJson({
+              type: MSG.PRIVACY_SET,
+              ok: false,
+              enabled: this.privacyEnabled,
+              error: err?.message || '防窥黑屏切换失败',
+            });
+          }
           return;
         }
 

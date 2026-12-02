@@ -4,7 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER } from './Protocol';
 
-export const CURRENT_VERSION: string = '1.2.5';
+export const CURRENT_VERSION: string = '1.2.6';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
 
 const HOT_CONFIG_PREFS = 'remotedeck_hot_config';

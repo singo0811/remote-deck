@@ -296,9 +296,11 @@ button {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
   background: var(--bg-subtle);
   color: var(--text-muted);
   border: 1px solid var(--border);
@@ -1255,6 +1257,12 @@ button {
   display: none;
 }
 
+.session-workspace:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  background: #000;
+}
+
 .session-stage {
   position: relative;
   flex: 1;
@@ -1271,11 +1279,17 @@ button {
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 3px;
   overflow: visible;
   position: relative;
   z-index: 30;
+}
+
+@media (max-width: 900px) {
+  .session-docked-hud {
+    flex-wrap: wrap;
+  }
 }
 
 .session-docked-hud .btn-ghost,
@@ -1890,6 +1904,16 @@ button {
   justify-content: center;
   user-select: none;
   touch-action: none;
+}
+
+.canvas-stage.view-fit .canvas-transform {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.canvas-stage.view-fit .remote-canvas {
+  max-width: 100%;
+  max-height: 100%;
 }
 
 .canvas-stage.view-original {

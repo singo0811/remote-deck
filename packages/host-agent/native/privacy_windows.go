@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -25,31 +26,40 @@ var (
 	procTranslateMessage        = user32.NewProc("TranslateMessage")
 	procDispatchMessageW        = user32.NewProc("DispatchMessageW")
 	procPostMessageW            = user32.NewProc("PostMessageW")
-	procBeginPaint              = user32.NewProc("BeginPaint")
-	procEndPaint                = user32.NewProc("EndPaint")
-	procDrawTextW               = user32.NewProc("DrawTextW")
-	procSetWindowDisplayAffinity = user32.NewProc("SetWindowDisplayAffinity")
-	procCreateSolidBrush        = gdi32.NewProc("CreateSolidBrush")
-	procSetTextColor            = gdi32.NewProc("SetTextColor")
-	procSetBkMode               = gdi32.NewProc("SetBkMode")
+	procBeginPaint                = user32.NewProc("BeginPaint")
+	procEndPaint                  = user32.NewProc("EndPaint")
+	procDrawTextW                 = user32.NewProc("DrawTextW")
+	procSetWindowDisplayAffinity  = user32.NewProc("SetWindowDisplayAffinity")
+	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
+	procShowWindow                = user32.NewProc("ShowWindow")
+	procPostQuitMessage           = user32.NewProc("PostQuitMessage")
+	procGetWindowLongPtrW         = user32.NewProc("GetWindowLongPtrW")
+	procCreateSolidBrush          = gdi32.NewProc("CreateSolidBrush")
+	procSetTextColor              = gdi32.NewProc("SetTextColor")
+	procSetBkMode                 = gdi32.NewProc("SetBkMode")
 )
 
 const (
-	tokenQuery             = 0x0008
-	tokenElevationClass    = 20
-	wdaExcludeFromCapture  = 0x00000011
-	wsPopup                = 0x80000000
-	wsVisible              = 0x10000000
-	wsExTopmost            = 0x00000008
-	wsExTransparent        = 0x00000020
-	wsExToolWindow         = 0x00000080
-	wsExNoActivate         = 0x08000000
-	wmPaint                = 0x000F
-	wmClose                = 0x0010
-	wmDestroy              = 0x0002
-	dtCenter               = 0x00000001
-	dtVCenter              = 0x00000004
-	dtSingleLine           = 0x00000020
+	tokenQuery            = 0x0008
+	tokenElevationClass   = 20
+	wdaExcludeFromCapture = 0x00000011
+	wsPopup               = 0x80000000
+	wsExTopmost           = 0x00000008
+	wsExTransparent       = 0x00000020
+	wsExToolWindow        = 0x00000080
+	wsExLayered           = 0x00080000
+	wsExNoActivate        = 0x08000000
+	lwaAlpha              = 0x00000002
+	swShowNoActivate      = 4
+	gwlExStyle            = -20
+	wmPaint               = 0x000F
+	wmClose               = 0x0010
+	wmDestroy             = 0x0002
+	wmNcHitTest           = 0x0084
+	htTransparent         = ^uintptr(0)
+	dtCenter              = 0x00000001
+	dtVCenter             = 0x00000004
+	dtSingleLine          = 0x00000020
 )
 
 type tokenElevation struct {
@@ -111,41 +121,28 @@ type paintStruct struct {
 }
 
 var (
-	privacyMu   sync.Mutex
-	privacyHwnd uintptr
+	privacyOpMu      sync.Mutex
+	privacyMu        sync.Mutex
+	privacyHwnd      uintptr
+	privacyDone      chan struct{}
+	privacyClassOnce sync.Once
+	privacyBgBrush   uintptr
+	privacyNoticeU16 []uint16
+	privacyClassName *uint16
+	privacyTitleName *uint16
+	privacyWndProcCb uintptr
 )
 
-func setPrivacyScreen(enabled bool) error {
-	privacyMu.Lock()
-	if !enabled {
-		hwnd := privacyHwnd
-		privacyHwnd = 0
-		privacyMu.Unlock()
-		if hwnd != 0 {
-			procPostMessageW.Call(hwnd, wmClose, 0, 0)
-		}
-		return nil
-	}
-	if privacyHwnd != 0 {
-		privacyMu.Unlock()
-		return nil
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		hInst, _, _ := procGetModuleHandleW.Call(0)
-		className, _ := syscall.UTF16PtrFromString("RemoteDeckPrivacyOverlay")
-		bgBrush, _, _ := procCreateSolidBrush.Call(0x00000000)
-		if bgBrush != 0 {
-			defer procDeleteObject.Call(bgBrush)
-		}
-		noticeText, _ := syscall.UTF16FromString("RemoteDeck 隐私防窥保护已开启 — 仅控制端可见桌面")
-
-		wndProc := syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+func ensurePrivacyClass(hInst uintptr) {
+	privacyClassOnce.Do(func() {
+		privacyBgBrush, _, _ = procCreateSolidBrush.Call(0x00000000)
+		privacyNoticeU16, _ = syscall.UTF16FromString("RemoteDeck 隐私防窥保护已开启 - 仅控制端可见桌面")
+		privacyClassName, _ = syscall.UTF16PtrFromString("RemoteDeckPrivacyOverlay")
+		privacyTitleName, _ = syscall.UTF16PtrFromString("RemoteDeck Privacy")
+		privacyWndProcCb = syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			switch msg {
+			case wmNcHitTest:
+				return htTransparent
 			case wmPaint:
 				var ps paintStruct
 				hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -153,7 +150,7 @@ func setPrivacyScreen(enabled bool) error {
 					procSetBkMode.Call(hdc, 1) // TRANSPARENT
 					procSetTextColor.Call(hdc, 0x0094A3B8)
 					rc := ps.RcPaint
-					procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&noticeText[0])), uintptr(len(noticeText)-1), uintptr(unsafe.Pointer(&rc)), dtCenter|dtVCenter|dtSingleLine)
+					procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&privacyNoticeU16[0])), uintptr(len(privacyNoticeU16)-1), uintptr(unsafe.Pointer(&rc)), dtCenter|dtVCenter|dtSingleLine)
 					procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 				}
 				return 0
@@ -161,6 +158,7 @@ func setPrivacyScreen(enabled bool) error {
 				procDestroyWindow.Call(hwnd)
 				return 0
 			case wmDestroy:
+				procPostQuitMessage.Call(0)
 				return 0
 			}
 			r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
@@ -169,12 +167,55 @@ func setPrivacyScreen(enabled bool) error {
 
 		wc := wndClassExW{
 			CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-			LpfnWndProc:   wndProc,
+			LpfnWndProc:   privacyWndProcCb,
 			HInstance:     hInst,
-			HbrBackground: bgBrush,
-			LpszClassName: className,
+			HbrBackground: privacyBgBrush,
+			LpszClassName: privacyClassName,
 		}
 		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	})
+}
+
+func setPrivacyScreen(enabled bool) error {
+	privacyOpMu.Lock()
+	defer privacyOpMu.Unlock()
+
+	if !enabled {
+		privacyMu.Lock()
+		hwnd := privacyHwnd
+		done := privacyDone
+		privacyHwnd = 0
+		privacyDone = nil
+		privacyMu.Unlock()
+		if hwnd != 0 {
+			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+			if done != nil {
+				select {
+				case <-done:
+				case <-time.After(400 * time.Millisecond):
+				}
+			}
+		}
+		invalidateCaptureCache()
+		return nil
+	}
+
+	privacyMu.Lock()
+	already := privacyHwnd != 0
+	privacyMu.Unlock()
+	if already {
+		return nil
+	}
+
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+		ensurePrivacyClass(hInst)
 
 		vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
 		vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
@@ -187,53 +228,62 @@ func setPrivacyScreen(enabled bool) error {
 			vh = 1080
 		}
 
-		exStyle := uintptr(wsExTopmost | wsExTransparent | wsExToolWindow | wsExNoActivate)
-		style := uintptr(wsPopup | wsVisible)
-		title, _ := syscall.UTF16PtrFromString("RemoteDeck Privacy")
+		// WS_EX_LAYERED is required on Windows for WS_EX_TRANSPARENT to let mouse clicks pass through cleanly.
+		exStyle := uintptr(wsExTopmost | wsExLayered | wsExTransparent | wsExToolWindow | wsExNoActivate)
+		style := uintptr(wsPopup)
 
 		hwnd, _, err := procCreateWindowExW.Call(
 			exStyle,
-			uintptr(unsafe.Pointer(className)),
-			uintptr(unsafe.Pointer(title)),
+			uintptr(unsafe.Pointer(privacyClassName)),
+			uintptr(unsafe.Pointer(privacyTitleName)),
 			style,
 			vx, vy, vw, vh,
 			0, 0, hInst, 0,
 		)
 		if hwnd == 0 {
-			privacyMu.Unlock()
 			errCh <- fmt.Errorf("CreateWindowExW failed: %v", err)
 			return
 		}
 
-		// Exclude privacy window from BitBlt/screen capture (Windows 10 2004+)
+		procSetLayeredWindowAttributes.Call(hwnd, 0, 255, lwaAlpha)
+
+		// Exclude privacy window from BitBlt/DXGI screen capture (Windows 10 2004+) before showing.
 		ok, _, affErr := procSetWindowDisplayAffinity.Call(hwnd, wdaExcludeFromCapture)
 		if ok == 0 {
 			procDestroyWindow.Call(hwnd)
-			privacyMu.Unlock()
 			errCh <- fmt.Errorf("当前系统不支持防窥黑屏 (SetWindowDisplayAffinity: %v)", affErr)
 			return
 		}
 
+		procShowWindow.Call(hwnd, swShowNoActivate)
+
+		privacyMu.Lock()
 		privacyHwnd = hwnd
+		privacyDone = done
 		privacyMu.Unlock()
 		errCh <- nil
 
 		var m winMsg
 		for {
-			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), hwnd, 0, 0)
+			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 			if int32(ret) <= 0 {
 				break
 			}
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
-			privacyMu.Lock()
-			stillAlive := privacyHwnd == hwnd
-			privacyMu.Unlock()
-			if !stillAlive {
-				break
-			}
 		}
+
+		privacyMu.Lock()
+		if privacyHwnd == hwnd {
+			privacyHwnd = 0
+			privacyDone = nil
+		}
+		privacyMu.Unlock()
 	}()
 
-	return <-errCh
+	err := <-errCh
+	if err == nil {
+		invalidateCaptureCache()
+	}
+	return err
 }

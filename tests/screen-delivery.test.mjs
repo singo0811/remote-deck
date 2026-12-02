@@ -14,6 +14,7 @@ import {
   DC_CHUNK_PAYLOAD_BYTES,
   DcMessageAssembler,
   MSG,
+  RTC_VIDEO_CHANNEL,
   packetizeDcMessage,
 } from '../packages/shared/src/index.mjs';
 
@@ -204,5 +205,282 @@ test('WebRTC P2P delivers 400 KiB frames and multi-strip batches without superse
     transport.disconnect();
     await agent.stop();
     await relay.stop();
+  }
+});
+
+test('HostAgent quality switch & PRIVACY_SET force IDR + 3 kick frames on static desktop and ack privacy', { timeout: 15_000 }, async () => {
+  const agent = new HostAgent({ lanPort: 0, lanHost: '127.0.0.1', discoveryPort: 0, deviceId: 'RD-KICK-0001', pin: 'KICKTEST' });
+  agent.native.getSysInfo = async () => ({
+    elevated: false,
+    videoEncoder: true,
+    videoCapabilities: { h264: true, hevc: false, chroma444: false },
+  });
+  agent.native.listDisplays = async () => [{ id: 0, width: 1280, height: 720, primary: true }];
+  agent.native.setPrivacy = async (enabled) => Boolean(enabled);
+
+  const recordedReqs = [];
+  let seqCounter = 0;
+  agent.captureBridge = {
+    captureFrame: async (req) => {
+      recordedReqs.push({
+        idx: recordedReqs.length,
+        forceKey: Boolean(req.forceKey),
+        lastHash: req.lastHash,
+        quality: req.quality,
+        scale: req.scale,
+      });
+      seqCounter += 1;
+      await delay(15);
+      return {
+        meta: {
+          width: 1280,
+          height: 720,
+          seq: seqCounter,
+          hash: 'static-hash',
+          video: true,
+          unchanged: Boolean(req.lastHash && !req.forceKey),
+        },
+        jpeg: Buffer.alloc(0),
+      };
+    },
+  };
+
+  const serverMessages = [];
+  const transport = new RemoteTransport({
+    onAuthenticated: () => {
+      transport.sendJson({ type: MSG.SCREEN_START, codec: 'h264', quality: 80, fps: 30, scale: 1 });
+    },
+    onMessage: (msg) => {
+      serverMessages.push(msg);
+    },
+  });
+
+  async function waitFor(condition, message) {
+    const deadline = Date.now() + 8_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, message);
+      await delay(20);
+    }
+  }
+
+  try {
+    await agent.start();
+    await transport.connect({
+      mode: 'direct',
+      serverUrl: `ws://127.0.0.1:${agent.lanPort}/ws`,
+      deviceId: agent.deviceId,
+      pin: 'KICKTEST',
+    });
+
+    await waitFor(
+      () => recordedReqs.some((r) => r.lastHash === 'static-hash'),
+      'initial video kick frames did not settle onto static hash',
+    );
+
+    const beforeQualityIdx = recordedReqs.length;
+    transport.sendJson({ type: MSG.SCREEN_CONFIG, quality: 86, scale: 0.85, forceKey: true });
+
+    let qIdx = -1;
+    await waitFor(() => {
+      qIdx = recordedReqs.findIndex((r, i) => i >= beforeQualityIdx && r.forceKey && r.quality === 86);
+      return qIdx !== -1 && recordedReqs.length >= qIdx + 3;
+    }, 'quality switch did not trigger forceKey + 3 kick frames');
+
+    assert.equal(recordedReqs[qIdx].lastHash, '');
+    assert.equal(recordedReqs[qIdx + 1].lastHash, '');
+    assert.equal(recordedReqs[qIdx + 2].lastHash, '');
+
+    await waitFor(
+      () => recordedReqs.slice(qIdx + 3).some((r) => r.lastHash === 'static-hash'),
+      'video stream did not return to static hash after quality switch kick',
+    );
+
+    const beforePrivacyIdx = recordedReqs.length;
+    transport.sendJson({ type: MSG.PRIVACY_SET, enabled: true });
+
+    await waitFor(
+      () => serverMessages.some((m) => m.type === MSG.PRIVACY_SET),
+      'host did not acknowledge PRIVACY_SET',
+    );
+    const ack = serverMessages.find((m) => m.type === MSG.PRIVACY_SET);
+    assert.deepEqual(ack, { type: MSG.PRIVACY_SET, ok: true, enabled: true });
+    assert.equal(agent.privacyEnabled, true);
+
+    let pIdx = -1;
+    await waitFor(() => {
+      pIdx = recordedReqs.findIndex((r, i) => i >= beforePrivacyIdx && r.forceKey);
+      return pIdx !== -1 && recordedReqs.length >= pIdx + 3;
+    }, 'PRIVACY_SET did not force keyframe + 3 kick frames');
+    assert.equal(recordedReqs[pIdx].lastHash, '');
+    assert.equal(recordedReqs[pIdx + 1].lastHash, '');
+    assert.equal(recordedReqs[pIdx + 2].lastHash, '');
+  } finally {
+    transport.disconnect();
+    await agent.stop();
+  }
+});
+
+test('RemoteTransport requests throttled forceKey when unreliable WebRTC video detects packet gap', { timeout: 20_000 }, async (t) => {
+  const prevRtc = globalThis.RTCPeerConnection;
+  class CleanPeer extends RTCPeerConnection {
+    constructor() {
+      super({ iceServers: [] });
+    }
+  }
+  globalThis.RTCPeerConnection = CleanPeer;
+  t.after(() => { globalThis.RTCPeerConnection = prevRtc; });
+
+  const relay = createRelayServer({ port: 0, host: '127.0.0.1', iceServers: [] });
+  const { port } = await relay.start();
+  const serverUrl = `ws://127.0.0.1:${port}/ws`;
+  const pin = 'GAPTEST1';
+  const deviceId = 'RD-7070-7070';
+  const agent = new HostAgent({ lanPort: 0, lanHost: '127.0.0.1', discoveryPort: 0, relayUrl: serverUrl, deviceId, pin });
+  agent.getLanEndpoints = () => [];
+  agent.native.getSysInfo = async () => ({
+    elevated: false,
+    videoEncoder: true,
+    videoCapabilities: { h264: true, hevc: false, chroma444: false },
+  });
+  agent.native.listDisplays = async () => [{ id: 0, width: 1280, height: 720, primary: true }];
+
+  const frames = [];
+  const discontinuityEvents = [];
+  const transport = new RemoteTransport({
+    onAuthenticated: (_auth, channel) => {
+      if (channel === 'webrtc') {
+        transport.sendJson({ type: MSG.SCREEN_START, codec: 'h264' });
+      }
+    },
+    onVideoDiscontinuity: () => discontinuityEvents.push(Date.now()),
+    onVideoFrame: (meta, bytes) => frames.push({ meta, bytes: Uint8Array.from(bytes) }),
+  });
+
+  const sentJson = [];
+  const origSendJson = transport.sendJson.bind(transport);
+  transport.sendJson = (obj) => {
+    sentJson.push(obj);
+    return origSendJson(obj);
+  };
+
+  async function waitFor(condition, message) {
+    const deadline = Date.now() + 8_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, message);
+      await delay(20);
+    }
+  }
+
+  try {
+    agent.captureBridge = {
+      captureFrame: async () => {
+        await delay(25);
+        return { meta: { video: true, unchanged: true } };
+      },
+    };
+    await agent.start();
+    await waitFor(() => agent.relayConnected, 'host did not register');
+    await transport.connect({ mode: 'relay', serverUrl, deviceId, pin });
+    await waitFor(() => agent.videoOwner?.videoTransport?.isOpen(), 'unreliable video channel did not activate');
+
+    // Packet seq=1 establishes baseline delivery cleanly.
+    agent.native.emit('video_packet', { meta: { key: true, seq: 1 }, data: Uint8Array.of(1, 2, 3, 4) });
+    await waitFor(() => frames.length >= 1, 'baseline video frame did not arrive');
+
+    const forceKeysBeforeGap = sentJson.filter((m) => m.type === MSG.SCREEN_CONFIG && m.forceKey === true).length;
+    assert.equal(forceKeysBeforeGap, 0);
+
+    // Oversized packet takes seq=2 and is dropped by sender budget, creating a gap when seq=3 arrives.
+    agent.native.emit('video_packet', { meta: { key: false, seq: 2 }, data: new Uint8Array(2 * 1024 * 1024 + 64) });
+    assert.equal(sentJson.filter((m) => m.type === MSG.SCREEN_CONFIG && m.forceKey === true).length, 0);
+
+    const discBefore = discontinuityEvents.length;
+    agent.native.emit('video_packet', { meta: { key: true, seq: 3 }, data: Uint8Array.of(5, 6, 7, 8) });
+    await waitFor(
+      () => frames.length >= 2 && sentJson.filter((m) => m.type === MSG.SCREEN_CONFIG && m.forceKey === true).length === 1,
+      'video packet gap did not trigger throttled forceKey request',
+    );
+    assert.ok(discontinuityEvents.length > discBefore);
+
+    // A second gap immediately inside the 900 ms cooldown must be throttled client-side.
+    agent.native.emit('video_packet', { meta: { key: false, seq: 4 }, data: new Uint8Array(2 * 1024 * 1024 + 64) });
+    agent.native.emit('video_packet', { meta: { key: true, seq: 5 }, data: Uint8Array.of(9, 10) });
+    await waitFor(() => frames.length >= 3, 'third video frame did not arrive');
+    assert.equal(sentJson.filter((m) => m.type === MSG.SCREEN_CONFIG && m.forceKey === true).length, 1);
+  } finally {
+    transport.disconnect();
+    await agent.stop();
+    await relay.stop();
+  }
+});
+
+test('HostAgent keeps JPEG dirty-rect lastHash intact under moderate buffer pressure below screenBudget', { timeout: 15_000 }, async () => {
+  const agent = new HostAgent({ lanPort: 0, lanHost: '127.0.0.1', discoveryPort: 0, deviceId: 'RD-JPEG-0001', pin: 'JPEGTEST' });
+  agent.native.getSysInfo = async () => ({
+    elevated: false,
+    videoEncoder: false,
+    videoCapabilities: { h264: false, hevc: false, chroma444: false },
+  });
+  agent.native.listDisplays = async () => [{ id: 0, width: 1280, height: 720, primary: true }];
+
+  let frameNum = 0;
+  const reqHashes = [];
+  agent.captureBridge = {
+    captureFrame: async (req) => {
+      reqHashes.push(req.lastHash);
+      frameNum += 1;
+      await delay(15);
+      const isDirty = frameNum > 1 && Boolean(req.lastHash);
+      const meta = {
+        width: 1280,
+        height: 720,
+        seq: req.seq,
+        hash: `h-${frameNum}`,
+        ...(isDirty ? { dirty: { x: 0, y: 0, w: 64, h: 64 } } : {}),
+      };
+      return {
+        meta,
+        jpeg: Buffer.from([0xff, 0xd8, frameNum & 0xff]),
+      };
+    },
+  };
+
+  const transport = new RemoteTransport({
+    onAuthenticated: () => {
+      transport.sendJson({ type: MSG.SCREEN_START, codec: 'jpeg', allowDirty: true, fps: 30, quality: 85 });
+    },
+  });
+
+  async function waitFor(condition, message) {
+    const deadline = Date.now() + 8_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, message);
+      await delay(20);
+    }
+  }
+
+  try {
+    await agent.start();
+    await transport.connect({
+      mode: 'direct',
+      serverUrl: `ws://127.0.0.1:${agent.lanPort}/ws`,
+      deviceId: agent.deviceId,
+      pin: 'JPEGTEST',
+    });
+
+    await waitFor(() => agent.sessions.size === 1 && reqHashes.length >= 1, 'session did not start JPEG capture');
+    // Simulate moderate socket backlog: > 75% of LAN 1024 KiB screenBudget (768 KiB) but <= 1024 KiB.
+    for (const s of agent.sessions) {
+      s.transport.getBufferedAmount = () => 800 * 1024;
+    }
+
+    await waitFor(() => reqHashes.length >= 5, 'did not capture subsequent dirty-rect frames under congestion');
+    assert.equal(reqHashes[0], '');
+    for (let i = 1; i < 5; i += 1) {
+      assert.ok(reqHashes[i] && reqHashes[i].startsWith('h-'), `expected preserved lastHash at frame ${i}, got "${reqHashes[i]}"`);
+    }
+  } finally {
+    transport.disconnect();
+    await agent.stop();
   }
 });

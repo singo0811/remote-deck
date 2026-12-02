@@ -11,11 +11,11 @@ import { FilePanel } from './FilePanel.jsx';
 import { ChatDrawer } from './ChatDrawer.jsx';
 
 const QUALITY_PRESETS = {
-  auto: { fps: 24, scale: 1.0, quality: 86, auto: true },
-  eco: { fps: 12, scale: 0.6, quality: 65, auto: false },
-  balanced: { fps: 20, scale: 0.85, quality: 82, auto: false },
-  hd: { fps: 24, scale: 1.0, quality: 90, auto: false },
-  uhd: { fps: 24, scale: 1.0, quality: 95, auto: false },
+  auto: { fps: 30, scale: 1.0, quality: 80, auto: true },
+  eco: { fps: 15, scale: 0.65, quality: 62, auto: false },
+  balanced: { fps: 24, scale: 0.85, quality: 78, auto: false },
+  hd: { fps: 24, scale: 1.0, quality: 86, auto: false },
+  uhd: { fps: 24, scale: 1.0, quality: 92, auto: false },
 };
 
 export function SessionWorkspace({
@@ -46,13 +46,14 @@ export function SessionWorkspace({
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [privacyEnabled, setPrivacyEnabled] = useState(false);
   const [immersive, setImmersive] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [clipSync, setClipSync] = useState(false);
   const [codecMode, setCodecMode] = useState('jpeg');
   const [h264Ready, setH264Ready] = useState(false);
   const [clientCaps, setClientCaps] = useState({ h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '' });
   const [hostCaps, setHostCaps] = useState({ h264: false, hevc: false, chroma444: false });
   const [chroma444, setChroma444] = useState(false);
-  const [idleRefine, setIdleRefine] = useState(true);
+  const [idleRefine, setIdleRefine] = useState(false);
   const [sharpenEnabled, setSharpenEnabled] = useState(false);
   const [matchDisplay, setMatchDisplay] = useState(false);
   const [telemetry, setTelemetry] = useState({ rttMs: null, fps: 0, kbps: 0, channel: null });
@@ -106,12 +107,16 @@ export function SessionWorkspace({
   const clientCapsRef = useRef({ h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '' });
   const hostCapsRef = useRef({ h264: false, hevc: false, chroma444: false });
   const chroma444Ref = useRef(false);
-  const idleRefineRef = useRef(true);
+  const idleRefineRef = useRef(false);
   const viewModeRef = useRef('fit');
   const viewportPhysicalRef = useRef({ width: 0, height: 0 });
   const resyncTimerRef = useRef(0);
   const h264WatchdogRef = useRef(0);
+  const thumbTimerRef = useRef(0);
+  const lastKeyReqAtRef = useRef(0);
   const hiResRef = useRef(false);
+  const pointerLockedRef = useRef(false);
+  const canControlRef = useRef(true);
   const stageShellRef = useRef(null);
   const utf8Decoder = useRef(new TextDecoder());
 
@@ -123,6 +128,8 @@ export function SessionWorkspace({
   useEffect(() => { chroma444Ref.current = chroma444; }, [chroma444]);
   useEffect(() => { idleRefineRef.current = idleRefine; }, [idleRefine]);
   useEffect(() => { viewModeRef.current = viewMode; }, [viewMode]);
+  useEffect(() => { pointerLockedRef.current = pointerLocked; }, [pointerLocked]);
+  useEffect(() => { canControlRef.current = sessionInfo?.permissions?.control !== false; }, [sessionInfo]);
   useEffect(() => {
     chatOpenRef.current = chatOpen;
     if (chatOpen) setUnreadChat(0);
@@ -137,7 +144,7 @@ export function SessionWorkspace({
     const devId = sessionInfo?.deviceId || config.deviceId;
     if (!devId || !canvasElRef.current) return;
     const now = Date.now();
-    if (!force && now - lastThumbAtRef.current < 18000) return;
+    if (!force && now - lastThumbAtRef.current < 60000) return;
     const url = captureCanvasThumbnail(canvasElRef.current);
     if (url) {
       lastThumbAtRef.current = now;
@@ -151,11 +158,21 @@ export function SessionWorkspace({
     framePaintRafRef.current = window.requestAnimationFrame(() => {
       framePaintRafRef.current = 0;
       setFrameTick((n) => n + 1);
-      if (Date.now() - lastThumbAtRef.current > 18000) {
-        captureThumbnailNow(false);
+      if (!thumbTimerRef.current && Date.now() - lastThumbAtRef.current > 60000) {
+        thumbTimerRef.current = window.setTimeout(() => {
+          thumbTimerRef.current = 0;
+          captureThumbnailNow(false);
+        }, 120);
       }
     });
   };
+
+  const requestKeyFrame = useCallback(() => {
+    const now = Date.now();
+    if (now - lastKeyReqAtRef.current < 900) return;
+    lastKeyReqAtRef.current = now;
+    transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
+  }, []);
 
   const fallbackVideoCodec = (reason = 'timeout') => {
     if (chroma444Ref.current) {
@@ -225,6 +242,9 @@ export function SessionWorkspace({
     if (videoRef.current) {
       videoRef.current.onError = () => {
         fallbackVideoCodec('error');
+      };
+      videoRef.current.onNeedKeyFrame = () => {
+        requestKeyFrame();
       };
     }
     return () => { alive = false; };
@@ -329,6 +349,9 @@ export function SessionWorkspace({
       },
       onScreenFrame: (meta, jpegBytes) => {
         if (meta?.video || meta?.unchanged) {
+          if (latestFrameRef.current && !meta?.cursorShape && !isTouch && tier === 'desktop' && !pointerLockedRef.current && canControlRef.current) {
+            return;
+          }
           const item = { meta, jpegBytes: null };
           if (!latestFrameRef.current) latestFrameRef.current = item;
           frameQueueRef.current.push(item);
@@ -404,6 +427,15 @@ export function SessionWorkspace({
           codecModeRef.current = 'jpeg';
           setCodecMode('jpeg');
           notify('视频编码器不可用，已切换为 JPEG');
+        } else if (msg.type === MSG.PRIVACY_SET) {
+          if (msg.ok === false) {
+            setPrivacyEnabled(Boolean(msg.enabled));
+            notify(`防窥黑屏切换失败: ${msg.error || '远端未响应'}`);
+          } else {
+            const on = Boolean(msg.enabled);
+            setPrivacyEnabled(on);
+            notify(on ? '已开启远端防窥黑屏' : '已关闭远端防窥黑屏');
+          }
         } else if (msg.type === MSG.PTY_OPENED) {
           ptyEventsRef.current.push({ kind: 'opened', id: msg.id, mode: msg.mode });
           setPtyTick((n) => n + 1);
@@ -481,6 +513,10 @@ export function SessionWorkspace({
         window.clearTimeout(resyncTimerRef.current);
         resyncTimerRef.current = 0;
       }
+      if (thumbTimerRef.current) {
+        window.clearTimeout(thumbTimerRef.current);
+        thumbTimerRef.current = 0;
+      }
       captureThumbnailNow(true);
       try {
         if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -493,6 +529,14 @@ export function SessionWorkspace({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reconnectNonce]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -724,7 +768,7 @@ export function SessionWorkspace({
     <div ref={stageShellRef} className={`session-workspace ${isActiveTab ? '' : 'hidden'}`}>
       <SessionToolbar
         tier={tier}
-        pinned={hudPinned}
+        pinned={hudPinned && !isFullscreen}
         onTogglePin={() => setHudPinned((v) => !v)}
         sessionInfo={sessionInfo}
         telemetry={telemetry}
@@ -748,7 +792,15 @@ export function SessionWorkspace({
         qualityPreset={qualityPreset}
         onChangeQuality={(k) => {
           setQualityPreset(k);
-          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, ...(QUALITY_PRESETS[k] || QUALITY_PRESETS.balanced) });
+          if (codecModeRef.current === 'h264' || codecModeRef.current === 'hevc') {
+            videoRef.current?.reset();
+            armH264Watchdog();
+          }
+          transportRef.current?.sendJson({
+            type: MSG.SCREEN_CONFIG,
+            ...(QUALITY_PRESETS[k] || QUALITY_PRESETS.balanced),
+            forceKey: true,
+          });
         }}
         codecMode={codecMode}
         h264Ready={h264Ready}
@@ -893,6 +945,7 @@ export function SessionWorkspace({
               viewMode={viewMode}
               sharpenEnabled={sharpenEnabled}
               onViewportSize={handleViewportSize}
+              onRequestKeyFrame={requestKeyFrame}
               canvasRefExternal={canvasElRef}
               immersive={immersive}
               onToggleImmersive={() => setImmersive((v) => !v)}

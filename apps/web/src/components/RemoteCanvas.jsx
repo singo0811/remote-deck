@@ -14,6 +14,7 @@ export function RemoteCanvas({
   viewMode = 'fit',
   sharpenEnabled = false,
   onViewportSize = null,
+  onRequestKeyFrame = null,
   canvasRefExternal = null,
   immersive = false,
   onToggleImmersive,
@@ -55,7 +56,10 @@ export function RemoteCanvas({
   const [dragOverFiles, setDragOverFiles] = useState(false);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [canvasDim, setCanvasDim] = useState({ w: 0, h: 0 });
+  const [stageCss, setStageCss] = useState({ w: 0, h: 0 });
   const [dpr, setDpr] = useState(() => (typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1));
+  const onRequestKeyFrameRef = useRef(onRequestKeyFrame);
+  onRequestKeyFrameRef.current = onRequestKeyFrame;
   const rawId = useId();
   const sharpFilterId = `rd-sharp-${String(rawId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
@@ -159,20 +163,31 @@ export function RemoteCanvas({
     const stage = stageRef.current;
     if (!stage) return undefined;
     let timer = 0;
+    const updateStageCss = () => {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const cssW = Math.round(rect.width);
+      const cssH = Math.round(rect.height);
+      setStageCss((cur) => (cur.w === cssW && cur.h === cssH ? cur : { w: cssW, h: cssH }));
+    };
     const publish = () => {
       const nextDpr = window.devicePixelRatio || 1;
       setDpr(nextDpr);
       const rect = stage.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      const cssW = Math.round(rect.width);
+      const cssH = Math.round(rect.height);
+      setStageCss((cur) => (cur.w === cssW && cur.h === cssH ? cur : { w: cssW, h: cssH }));
       onViewportSize?.({
         physicalWidth: Math.round(rect.width * nextDpr),
         physicalHeight: Math.round(rect.height * nextDpr),
-        cssWidth: Math.round(rect.width),
-        cssHeight: Math.round(rect.height),
+        cssWidth: cssW,
+        cssHeight: cssH,
         dpr: nextDpr,
       });
     };
     const schedule = () => {
+      updateStageCss();
       window.clearTimeout(timer);
       timer = window.setTimeout(publish, 280);
     };
@@ -235,13 +250,10 @@ export function RemoteCanvas({
 
     const drawAt = (meta, drawable) => {
       const dirty = meta?.dirty;
-      // A patch for a different frame size (scale/zoom changed) cannot be
-      // placed yet: resize + clear, then let the following strips fill in.
+      // Drop stale partial patches from an earlier resolution/scale and ask host for a full frame/IDR.
       if (dirty && meta?.width > 0 && meta?.height > 0 && (canvas.width !== meta.width || canvas.height !== meta.height)) {
-        canvas.width = meta.width;
-        canvas.height = meta.height;
-        canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-        setCanvasDim({ w: canvas.width, h: canvas.height });
+        onRequestKeyFrameRef.current?.();
+        return;
       }
       if (
         dirty &&
@@ -295,8 +307,12 @@ export function RemoteCanvas({
             }),
           );
           try {
-            for (const entry of decoded) {
+            const hasNewerFull = Boolean(frameQueueRef?.current?.some((p) => p?.jpegBytes && !p?.meta?.dirty));
+            const lastFullIdx = decoded.reduce((acc, e, idx) => (e.bmp && !e.meta?.dirty ? idx : acc), -1);
+            for (let i = 0; i < decoded.length; i += 1) {
+              const entry = decoded[i];
               applyCursorMeta(entry.meta);
+              if (hasNewerFull || i < lastFullIdx) continue;
               if (entry.bmp) drawAt(entry.meta, entry.bmp);
             }
           } finally {
@@ -952,9 +968,21 @@ export function RemoteCanvas({
   };
 
   const hasFrame = Boolean(frameRef.current);
-  const originalCssStyle = viewMode === 'original' && canvasDim.w > 0 && canvasDim.h > 0
-    ? { width: `${canvasDim.w / dpr}px`, height: `${canvasDim.h / dpr}px`, imageRendering: 'pixelated' }
-    : { imageRendering: zoom >= 2 ? 'pixelated' : 'auto' };
+  let originalCssStyle = { imageRendering: zoom >= 2 ? 'pixelated' : 'auto' };
+  if (viewMode === 'original' && canvasDim.w > 0 && canvasDim.h > 0) {
+    originalCssStyle = {
+      width: `${canvasDim.w / dpr}px`,
+      height: `${canvasDim.h / dpr}px`,
+      imageRendering: 'pixelated',
+    };
+  } else if (viewMode === 'fit' && canvasDim.w > 0 && canvasDim.h > 0 && stageCss.w > 0 && stageCss.h > 0) {
+    const scale = Math.min(stageCss.w / canvasDim.w, stageCss.h / canvasDim.h);
+    originalCssStyle = {
+      width: `${Math.max(1, Math.floor(canvasDim.w * scale))}px`,
+      height: `${Math.max(1, Math.floor(canvasDim.h * scale))}px`,
+      imageRendering: zoom >= 2 ? 'pixelated' : 'auto',
+    };
+  }
   const canvasInlineStyle = {
     ...originalCssStyle,
     ...(sharpenEnabled ? { filter: `url(#${sharpFilterId})` } : null),
@@ -1060,9 +1088,7 @@ export function RemoteCanvas({
         )}
         <div
           className="canvas-transform"
-          style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          }}
+          style={zoom > 1.001 || pan.x !== 0 || pan.y !== 0 ? { transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` } : undefined}
         >
           <canvas
             ref={(node) => {

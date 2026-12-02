@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -31,7 +32,9 @@ var (
 
 func ffmpegEncodersList(ffmpeg string) string {
 	encListOnce.Do(func() {
-		out, err := exec.Command(ffmpeg, "-hide_banner", "-encoders").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders").Output()
 		if err == nil {
 			encListCache = string(out)
 		}
@@ -54,7 +57,9 @@ func videoCapabilities() map[string]any {
 }
 
 func testQsvEncoder(ffmpeg, encoder, muxer string) bool {
-	cmd := exec.Command(ffmpeg,
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg,
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=0.2",
 		"-c:v", encoder, "-f", muxer, "pipe:1",
@@ -85,7 +90,9 @@ func useQsvHevc444Encoder(ffmpeg string) bool {
 		if !strings.Contains(ffmpegEncodersList(ffmpeg), "hevc_qsv") {
 			return
 		}
-		cmd := exec.Command(ffmpeg,
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ffmpeg,
 			"-hide_banner", "-loglevel", "error",
 			"-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=0.2",
 			"-c:v", "hevc_qsv", "-profile:v", "rext", "-pix_fmt", "vuyx", "-f", "hevc", "pipe:1",
@@ -201,11 +208,11 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 	crf := encoderSharpCrf(quality)
 	maxKbps := kbps + kbps/2
 	bufKbps := maxKbps * 2
-	gop := fps * 6
-	if gop < 120 {
-		gop = 120
-	} else if gop > 240 {
-		gop = 240
+	gop := fps * 2
+	if gop < 40 {
+		gop = 40
+	} else if gop > 60 {
+		gop = 60
 	}
 
 	muxFormat := "h264"
@@ -252,6 +259,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 				"-preset", "p4",
 				"-tune", "ull",
 				"-zerolatency", "1",
+				"-forced-idr", "1",
 				"-spatial-aq", "1",
 				"-aq-strength", "8",
 				"-profile:v", "rext",
@@ -270,6 +278,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 				"-preset", "p4",
 				"-tune", "ull",
 				"-zerolatency", "1",
+				"-forced-idr", "1",
 				"-spatial-aq", "1",
 				"-aq-strength", "8",
 				"-profile:v", "main",
@@ -327,6 +336,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 				"-preset", "p4",
 				"-tune", "ull",
 				"-zerolatency", "1",
+				"-forced-idr", "1",
 				"-spatial-aq", "1",
 				"-aq-strength", "8",
 				"-profile:v", "high444p",
@@ -345,6 +355,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 				"-preset", "p4",
 				"-tune", "ull",
 				"-zerolatency", "1",
+				"-forced-idr", "1",
 				"-spatial-aq", "1",
 				"-aq-strength", "8",
 				"-profile:v", "high",
