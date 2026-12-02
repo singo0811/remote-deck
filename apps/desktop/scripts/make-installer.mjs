@@ -122,11 +122,13 @@ exit /b 0
 const uninstallCmd = `@echo off
 setlocal EnableExtensions
 title RemoteDeck 卸载
-set "DEST=%LOCALAPPDATA%\\Programs\\RemoteDeck-${version}"
+set "DEST=%~dp0"
+if "%DEST:~-1%"=="\\" set "DEST=%DEST:~0,-1%"
 
 echo.
 echo   正在卸载 RemoteDeck...
 taskkill /IM RemoteDeck.exe /F >nul 2>&1
+taskkill /IM remote-native.exe /F >nul 2>&1
 taskkill /IM remote-deck-svc.exe /F >nul 2>&1
 
 reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RemoteDeck" /f >nul 2>&1
@@ -140,9 +142,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%PS%" >nul 2>&1
 del "%PS%" >nul 2>&1
 
 echo   删除程序文件...
-for /d %%D in ("%LOCALAPPDATA%\\Programs\\RemoteDeck*") do (
-  start "" /min cmd /c "timeout /t 2 >nul & rd /s /q \\"%%~fD\\""
-)
+if "%DEST%"=="" goto :skip_rm
+if "%DEST:~-1%"==":" goto :skip_rm
+start "" /min cmd /c "timeout /t 2 >nul & rd /s /q \\"%DEST%\\""
+:skip_rm
 
 echo   卸载完成。
 timeout /t 2 >nul

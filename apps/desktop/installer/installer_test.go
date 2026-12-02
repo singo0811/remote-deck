@@ -18,8 +18,38 @@ import (
 
 func TestParseInstallerArgs(t *testing.T) {
 	opts := parseInstallerArgs([]string{"/S", "--wait-pid", "4321", "--no-launch", "--dest=C:\\Temp\\rd"})
-	if !opts.Silent || opts.WaitPid != 4321 || !opts.NoLaunch || opts.Dest != `C:\Temp\rd` || !opts.CustomDest {
+	if !opts.Silent || opts.WaitPid != 4321 || !opts.NoLaunch || opts.Dest != `C:\Temp\rd` || !opts.ExtractOnly {
 		t.Fatalf("unexpected parsed opts: %+v", opts)
+	}
+}
+
+func TestInstallPathHelpers(t *testing.T) {
+	cases := [][2]string{
+		{`D:\`, `D:\RemoteDeck`},
+		{`D:`, `D:\RemoteDeck`},
+		{`d:/`, `D:\RemoteDeck`},
+		{`D:\Apps\RemoteDeck`, `D:\Apps\RemoteDeck`},
+	}
+	for _, c := range cases {
+		if got := normalizeInstallDir(c[0]); got != c[1] {
+			t.Fatalf("normalizeInstallDir(%q) = %q, want %q", c[0], got, c[1])
+		}
+	}
+
+	appendCases := [][2]string{
+		{`D:\`, `D:\RemoteDeck`},
+		{`D:\Tools`, `D:\Tools\RemoteDeck`},
+		{`D:\Tools\RemoteDeck`, `D:\Tools\RemoteDeck`},
+	}
+	for _, c := range appendCases {
+		if got := appendAppDirIfNeeded(c[0]); got != c[1] {
+			t.Fatalf("appendAppDirIfNeeded(%q) = %q, want %q", c[0], got, c[1])
+		}
+	}
+
+	hint := formatDiskSpaceHint(`C:\RemoteDeck`)
+	if !strings.Contains(hint, "可用空间") || !strings.Contains(hint, "C:") {
+		t.Fatalf("unexpected disk space hint: %q", hint)
 	}
 }
 

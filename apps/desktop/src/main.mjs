@@ -62,14 +62,15 @@ if (process.argv.includes('--secure-desktop')) {
   process.env.REMOTEDECK_SECURE_DESKTOP = '1';
 }
 
-// A second launch normally just focuses the first window. That is wrong when the
-// first one is the headless boot-service instance (SYSTEM session, no window at
-// all): the user starts the app, it quits immediately, and nothing appears.
-// So the headless instance never takes the singleton lock, and a second launch
-// continues as a UI-only client of the host that already owns the LAN port.
+// A second GUI launch wakes the existing window via `second-instance` and exits
+// immediately instead of creating a duplicate Tray + BrowserWindow. The headless
+// boot-service instance skips `requestSingleInstanceLock()`, so GUI launches
+// started after boot-service still obtain the lock and reuse the port client.
 const isHeadlessInstance = process.argv.includes('--headless') || process.env.REMOTEDECK_SECURE_DESKTOP === '1';
 const gotLock = isSmokeTest || isHeadlessInstance ? true : app.requestSingleInstanceLock();
-const uiOnlyInstance = !isHeadlessInstance && !gotLock;
+if (!gotLock) {
+  app.quit();
+}
 
 let mainWindow = null;
 let sessionPillWindow = null;
@@ -642,7 +643,7 @@ function refreshTrayMenu(status) {
 }
 
 function showMainWindow() {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -745,16 +746,6 @@ async function startHostAgent() {
   if (preferredPort === 0) {
     agent = makeAgent(0);
     return await agent.start();
-  }
-
-  // A second launch (single-instance lock held by the headless boot service)
-  // just borrows that host so the window still works.
-  if (uiOnlyInstance) {
-    const existing = await probeLocalHost(preferredPort);
-    if (existing && existing.deviceId) {
-      reusedHostStatus = { ...existing, lanPort: preferredPort, reusedHost: true };
-      return reusedHostStatus;
-    }
   }
 
   const retryDelays = [250, 500, 750, 1000, 1000, 1000, 1000, 1000];
@@ -1213,11 +1204,12 @@ function registerIpc() {
   });
 }
 
-app.on('second-instance', () => {
-  showMainWindow();
-});
+if (gotLock) {
+  app.on('second-instance', () => {
+    showMainWindow();
+  });
 
-app.whenReady().then(async () => {
+  app.whenReady().then(async () => {
   await loadSettings();
   updater = createDesktopUpdater({
     repo: DEFAULT_GITHUB_REPO,
@@ -1347,7 +1339,8 @@ app.whenReady().then(async () => {
     await agent.stop();
     app.quit();
   }
-});
+  });
+}
 
 app.on('before-quit', async () => {
   isQuitting = true;

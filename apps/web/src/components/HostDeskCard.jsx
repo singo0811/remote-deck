@@ -636,7 +636,7 @@ export function HostSettingsPanel({
               <div className="settings-row">
                 <div>
                   <div className="settings-row-title">
-                    软件更新 (程序 v{updateState?.currentVersion || '1.2.1'}
+                    软件更新 (程序 v{updateState?.currentVersion || '1.2.2'}
                     {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
                       ? ` / 界面 v${updateState.activeWebVersion}`
                       : ''}
