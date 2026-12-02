@@ -14,14 +14,23 @@ parentPort.on('message', async (msg) => {
   if (!msg) return;
   if (msg.type === 'capture') {
     try {
-      const { meta, jpeg } = await bridge.captureFrame(msg.req);
-      const buf = jpeg && jpeg.length ? Buffer.from(jpeg) : null;
-      if (buf) {
-        const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-        parentPort.postMessage({ type: 'frame', id: msg.id, meta, jpeg: ab }, [ab]);
-      } else {
-        parentPort.postMessage({ type: 'frame', id: msg.id, meta, jpeg: null });
-      }
+      const { meta, jpeg, frames } = await bridge.captureFrame(msg.req);
+      const rawFrames = Array.isArray(frames) && frames.length > 0 ? frames : [{ meta, jpeg }];
+      const transfers = [];
+      const outFrames = rawFrames.map((f) => {
+        const buf = f?.jpeg && f.jpeg.length ? Buffer.from(f.jpeg) : null;
+        if (buf) {
+          const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+          transfers.push(ab);
+          return { meta: f.meta, jpeg: ab };
+        }
+        return { meta: f.meta, jpeg: null };
+      });
+      const last = outFrames[outFrames.length - 1];
+      parentPort.postMessage(
+        { type: 'frame', id: msg.id, meta: last.meta, jpeg: last.jpeg, frames: outFrames },
+        transfers,
+      );
     } catch (err) {
       parentPort.postMessage({ type: 'error', id: msg.id, message: String(err?.message || err) });
     }

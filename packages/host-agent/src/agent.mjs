@@ -16,6 +16,11 @@ import {
   RTC_VIDEO_CHANNEL,
   RTC_VIDEO_MAX_FRAME,
   RTC_VIDEO_READY,
+  DC_CHUNK_KIND,
+  DC_CHUNK_PAYLOAD_BYTES,
+  DC_MAX_MESSAGE_BYTES,
+  DcMessageAssembler,
+  packetizeDcMessage,
   packetizeRtcVideo,
   collectLocalAddresses,
   decodeBinaryEnvelope,
@@ -82,8 +87,14 @@ class WorkerCaptureBridge {
             entry.reject(new Error(msg.message));
             return;
           }
-          const jpeg = msg.jpeg ? Buffer.from(msg.jpeg) : Buffer.alloc(0);
-          entry.resolve({ meta: msg.meta, jpeg });
+          const frames = Array.isArray(msg.frames) && msg.frames.length > 0
+            ? msg.frames.map((f) => ({
+                meta: f.meta,
+                jpeg: f.jpeg ? Buffer.from(f.jpeg) : Buffer.alloc(0),
+              }))
+            : [{ meta: msg.meta, jpeg: msg.jpeg ? Buffer.from(msg.jpeg) : Buffer.alloc(0) }];
+          const last = frames[frames.length - 1];
+          entry.resolve({ meta: last.meta, jpeg: last.jpeg, frames });
         }
       });
       this.worker.on('error', (err) => {
@@ -284,8 +295,7 @@ export function effectiveStreamParams(streamConfig, { abrLevel = 0, channel = 'l
 }
 
 // Dirty-rect patches cannot self-heal, so periodically resend a full frame.
-// Rare on purpose: a full frame costs several normal frames' time (visible hitch).
-const FULL_FRAME_REFRESH_FRAMES = 240;
+const FULL_FRAME_REFRESH_FRAMES = 120;
 // Per-frame timing trace for diagnosing pacing: set REMOTEDECK_TIMING_LOG to a
 // file path and every frame appends one JSON line.
 const TIMING_LOG = process.env.REMOTEDECK_TIMING_LOG || '';
@@ -330,10 +340,22 @@ function wrapWsTransport(ws, channelName, remoteAddress = '') {
     isOpen: () => ws.readyState === WebSocket.OPEN,
     getBufferedAmount: () => ws.bufferedAmount || 0,
     sendText: (text) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(text);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+      try {
+        ws.send(text);
+        return true;
+      } catch {
+        return false;
+      }
     },
     sendBinary: (u8) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(u8, { binary: true });
+      if (ws.readyState !== WebSocket.OPEN) return false;
+      try {
+        ws.send(u8, { binary: true });
+        return true;
+      } catch {
+        return false;
+      }
     },
     close: (code = 1000, reason = '') => {
       try {
@@ -344,15 +366,50 @@ function wrapWsTransport(ws, channelName, remoteAddress = '') {
 }
 
 function wrapDataChannelTransport(dc) {
+  let peerChunking = false;
+  let nextMsgId = 1;
+  const getMaxMessageSize = () => (
+    peerChunking
+      ? DC_MAX_MESSAGE_BYTES
+      : Math.max(16384, Math.min(dc.sctp?.remoteMaxMessageSize || 65536, 262144) - 512)
+  );
   return {
     channelName: 'webrtc',
     isOpen: () => dc.readyState === 'open',
     getBufferedAmount: () => dc.bufferedAmount || 0,
+    setChunking: (enabled) => {
+      peerChunking = Boolean(enabled);
+    },
+    isChunkingEnabled: () => peerChunking,
+    getMaxMessageSize,
     sendText: (text) => {
-      if (dc.readyState === 'open') dc.send(text);
+      if (dc.readyState !== 'open') return false;
+      try {
+        dc.send(text);
+        return true;
+      } catch {
+        return false;
+      }
     },
     sendBinary: (u8) => {
-      if (dc.readyState === 'open') dc.send(Buffer.from(u8));
+      if (dc.readyState !== 'open') return false;
+      try {
+        if (peerChunking && u8.byteLength > DC_CHUNK_PAYLOAD_BYTES) {
+          const msgId = nextMsgId;
+          nextMsgId = (nextMsgId + 1) >>> 0 || 1;
+          for (const packet of packetizeDcMessage(msgId, u8)) {
+            dc.send(Buffer.from(packet));
+          }
+          return true;
+        }
+        if (u8.byteLength > getMaxMessageSize()) {
+          return false;
+        }
+        dc.send(Buffer.from(u8));
+        return true;
+      } catch {
+        return false;
+      }
     },
     close: () => {
       try {
@@ -501,6 +558,7 @@ export class HostAgent {
 
     /** @type {Set<any>} */
     this.sessions = new Set();
+    this.sessionSeq = 0;
     /** @type {Set<any>} */
     this.audioSessions = new Set();
     /** @type {Set<any>} */
@@ -613,6 +671,10 @@ export class HostAgent {
 
   getHostStatus() {
     const lanEndpoints = this.getLanEndpoints();
+    let activeSessions = 0;
+    for (const s of this.sessions) {
+      if (!s.isSuperseded?.()) activeSessions += 1;
+    }
     return {
       deviceId: this.deviceId,
       deviceName: this.deviceName,
@@ -639,7 +701,7 @@ export class HostAgent {
       passwordMode: this.passwordMode,
       hasPermanentPin: Boolean(this.permanentPin),
       mac: this.mac || '',
-      activeSessions: this.sessions.size,
+      activeSessions,
     };
   }
 
@@ -699,7 +761,7 @@ export class HostAgent {
       ts: Date.now(),
     };
     for (const s of this.sessions) {
-      if (s.transport.isOpen()) s.sendJson(payload);
+      if (!s.isSuperseded?.() && s.transport.isOpen()) s.sendJson(payload);
     }
     return payload;
   }
@@ -1767,7 +1829,7 @@ export class HostAgent {
   #prepareRtcPeer(sessionId, iceServers) {
     this.#closeRtcPeer(sessionId);
     try {
-      const pc = new RTCPeerConnection({ iceServers });
+      const pc = new RTCPeerConnection({ iceServers, maxMessageSize: 262144 });
       const entry = { pc, pendingCandidates: [] };
       this.rtcPeers.set(sessionId, entry);
 
@@ -1862,7 +1924,12 @@ export class HostAgent {
   }
 
   #attachDataChannelSession(transport, dc, entry) {
-    const session = this.#createSessionController(transport);
+    const dcAssembler = new DcMessageAssembler();
+    const session = this.#createSessionController(transport, {
+      onAuthenticated: () => {
+        entry.relaySession?.markSuperseded?.();
+      },
+    });
     let videoDc;
     let receiverReady = false;
     const activateVideo = () => {
@@ -1876,7 +1943,7 @@ export class HostAgent {
         activateVideo();
       } else if (!videoDc) {
         try {
-          entry.relaySession?.stopScreen();
+          entry.relaySession?.markSuperseded?.();
           // This werift version treats maxRetransmits: 0 as unlimited in SCTP.
           // A short packet lifetime also expires data still waiting to be sent.
           videoDc = entry.pc.createDataChannel(RTC_VIDEO_CHANNEL, { ordered: false, maxPacketLifeTime: 150 });
@@ -1891,22 +1958,37 @@ export class HostAgent {
       const raw = ev.data;
       if (typeof raw === 'string') {
         session.handleIncoming(raw, false);
-      } else {
-        session.handleIncoming(raw, true);
+        return;
       }
+      const bytes = raw instanceof Uint8Array
+        ? raw
+        : raw instanceof ArrayBuffer
+          ? new Uint8Array(raw)
+          : ArrayBuffer.isView(raw)
+            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+            : null;
+      if (bytes && bytes.byteLength >= 1 && bytes[0] === DC_CHUNK_KIND) {
+        const assembled = dcAssembler.push(bytes);
+        if (assembled) session.handleIncoming(assembled, true);
+        return;
+      }
+      session.handleIncoming(raw, true);
     };
     dc.onclose = () => session.dispose();
     dc.onerror = () => session.dispose();
     session.start();
   }
 
-  #createSessionController(transport) {
+  #createSessionController(transport, opts = {}) {
+    const sessionKey = `s${++this.sessionSeq}`;
+    let superseded = false;
     const nonce = generateNonce();
     let authenticated = false;
     let awaitingApproval = false;
     let failedAttempts = 0;
     let streaming = false;
     let streamTimer = null;
+    let streamTimerKind = 'none';
     let capturing = false;
     let frameSeq = 0;
     let lastHash = '';
@@ -1945,10 +2027,29 @@ export class HostAgent {
     };
     const ownedPtys = new Set();
 
+    const clearStreamTimer = () => {
+      if (!streamTimer) return;
+      if (streamTimerKind === 'timeout') clearTimeout(streamTimer);
+      else if (streamTimerKind === 'immediate') clearImmediate(streamTimer);
+      streamTimer = null;
+      streamTimerKind = 'none';
+    };
+
     const session = {
       transport,
       ownedPtys,
       isAuthenticated: () => authenticated,
+      isSuperseded: () => superseded,
+      markSuperseded: () => {
+        if (superseded) return;
+        superseded = true;
+        session.stopScreen();
+        this.audioSessions.delete(session);
+        this.clipboardWatchers.delete(session);
+        this.#syncAudioStream();
+        this.#syncClipboardWatch();
+        this.#notifyStatus();
+      },
       sendJson: (obj) => {
         transport.sendText(JSON.stringify(obj));
       },
@@ -1973,7 +2074,7 @@ export class HostAgent {
       },
       stopScreen: () => {
         streaming = false;
-        clearImmediate(streamTimer);
+        clearStreamTimer();
         stopPacer();
         releaseVideo();
         streamConfig.codec = 'jpeg';
@@ -2112,6 +2213,9 @@ export class HostAgent {
                   return;
                 }
               }
+              if (msg.dcChunking === true) {
+                transport.setChunking?.(true);
+              }
               authenticated = true;
               const displays = await this.refreshDisplays();
               session.sendJson({
@@ -2127,10 +2231,13 @@ export class HostAgent {
                 videoEncoder: this.videoEncoderAvailable,
                 videoCapabilities: this.videoCapabilities,
                 inputAcknowledgements: true,
+                dcChunking: true,
                 lanEndpoints: this.getLanEndpoints(),
                 tunnelUrl: this.tunnelUrl || '',
                 mac: this.mac || '',
               });
+              opts.onAuthenticated?.();
+              this.#notifyStatus();
             } else {
               failedAttempts += 1;
               const windowMs = Math.max(this.authLockoutMs * 2, 120_000);
@@ -2261,7 +2368,8 @@ export class HostAgent {
       } catch {}
       pacer = null;
     };
-    const scheduleNextFrame = () => {
+    const scheduleNextFrame = (delayMs = 0) => {
+      clearStreamTimer();
       if (!streaming || !transport.isOpen()) return;
       const eff = getEffectiveStreamParams();
       const nominal = Math.max(20, Math.round(1000 / Math.max(1, Math.min(30, eff.fps))));
@@ -2280,10 +2388,18 @@ export class HostAgent {
         schedAt = 0;
         return;
       }
+      if (delayMs > 0) {
+        schedAt = Date.now();
+        schedDelay = delayMs;
+        streamTimerKind = 'timeout';
+        streamTimer = setTimeout(captureAndPush, delayMs);
+        return;
+      }
       // Native pacing owns the clock; come straight back to ask for the next
       // frame. setImmediate keeps us off the timer queue entirely.
       schedAt = 0;
       schedDelay = 0;
+      streamTimerKind = 'immediate';
       streamTimer = setImmediate(captureAndPush);
     };
 
@@ -2297,7 +2413,7 @@ export class HostAgent {
         schedAt = 0;
       }
       if (capturing) {
-        scheduleNextFrame();
+        scheduleNextFrame(16);
         return;
       }
       const buffered = transport.getBufferedAmount();
@@ -2312,10 +2428,13 @@ export class HostAgent {
       }
       const rtcVideo = h264 && session.videoTransport?.isOpen();
       const wanSocket = transport.channelName === 'tunnel' || transport.channelName === 'relay';
+      const screenBudget = transport.channelName === 'lan'
+        ? 1024 * 1024
+        : (wanSocket ? 256 * 1024 : 384 * 1024);
       if (h264 && !rtcVideo && !wanSocket) {
         if (buffered > 524288) {
           h264Congested = true;
-          scheduleNextFrame();
+          scheduleNextFrame(16);
           return;
         }
         if (h264Congested && buffered < 131072) {
@@ -2327,47 +2446,51 @@ export class HostAgent {
           }
         }
       }
-      if (buffered > MAX_BUFFERED_BYTES) {
-        if (streamConfig.auto && abrLevel < 3) {
+      const congestionLimit = h264 ? MAX_BUFFERED_BYTES : screenBudget;
+      if (buffered > congestionLimit) {
+        if (abrLevel < 3) {
           abrLevel += 1;
           abrStableTicks = 0;
           lastHash = '';
           refinedHash = '';
         }
-        scheduleNextFrame();
+        scheduleNextFrame(16);
         return;
       }
 
-      if (streamConfig.auto) {
-        const congested = wanSocket ? buffered > VIDEO_LATENCY_BUDGET_BYTES : buffered > 1572864 || clientRttMs > 300;
-        if (congested) {
-          abrCongestTicks = (typeof abrCongestTicks === 'number' ? abrCongestTicks : 0) + 1;
-          if ((abrCongestTicks >= 2 || buffered > 2621440) && abrLevel < 3) {
-            abrLevel += 1;
-            abrCongestTicks = 0;
-          }
-          abrStableTicks = 0;
-        } else if (buffered < 131072 && (wanSocket || clientRttMs < 120)) {
+      const congested = wanSocket
+        ? buffered > VIDEO_LATENCY_BUDGET_BYTES
+        : (buffered > screenBudget * 0.75 || clientRttMs > 300);
+      if (congested) {
+        abrCongestTicks = (typeof abrCongestTicks === 'number' ? abrCongestTicks : 0) + 1;
+        if ((abrCongestTicks >= 2 || buffered > screenBudget) && abrLevel < 3) {
+          abrLevel += 1;
           abrCongestTicks = 0;
-          abrStableTicks += 1;
-          if (abrStableTicks >= 18 && abrLevel > 0) {
-            abrLevel -= 1;
-            abrStableTicks = 0;
-          }
-        } else {
-          abrCongestTicks = 0;
-          abrStableTicks = Math.max(0, abrStableTicks - 1);
         }
+        abrStableTicks = 0;
+      } else if (buffered < 65536 && (wanSocket || clientRttMs < 120)) {
+        abrCongestTicks = 0;
+        abrStableTicks += 1;
+        if (abrStableTicks >= 18 && abrLevel > 0) {
+          abrLevel -= 1;
+          abrStableTicks = 0;
+        }
+      } else {
+        abrCongestTicks = 0;
+        abrStableTicks = Math.max(0, abrStableTicks - 1);
       }
 
+      const eff = getEffectiveStreamParams();
+      const allowRefineForStream = streamConfig.idleRefine && (h264 || eff.quality < 90);
+
       // Idle lossless PNG refinement pass once motion pauses.
-      if (refinePending && streamConfig.idleRefine && prevContentHash && buffered < 262144) {
+      if (refinePending && allowRefineForStream && prevContentHash && buffered < 65536) {
         refinePending = false;
         capturing = true;
         try {
           frameSeq += 1;
-          const eff = getEffectiveStreamParams();
           const { meta, jpeg } = await this.captureBridge.captureFrame({
+            sessionId: sessionKey,
             displayId: streamConfig.displayId,
             scale: eff.scale,
             maxWidth: eff.maxWidth || 0,
@@ -2391,11 +2514,7 @@ export class HostAgent {
             roiH: streamConfig.roi ? streamConfig.roi.h : 0,
           });
           if (streaming && meta && jpeg && jpeg.length > 0 && transport.isOpen()) {
-            const resolvedHash = meta.hash || prevContentHash;
-            refinedHash = resolvedHash;
-            prevContentHash = resolvedHash;
-            lastHash = resolvedHash;
-            transport.sendBinary(encodeBinaryEnvelope(FRAME_KIND.SCREEN, {
+            const sent = transport.sendBinary(encodeBinaryEnvelope(FRAME_KIND.SCREEN, {
               displayId: meta.displayId,
               width: meta.width,
               height: meta.height,
@@ -2412,6 +2531,15 @@ export class HostAgent {
               refined: true,
               ts: Date.now(),
             }, jpeg));
+            if (sent !== false) {
+              const resolvedHash = meta.hash || prevContentHash;
+              refinedHash = resolvedHash;
+              prevContentHash = resolvedHash;
+              lastHash = resolvedHash;
+            } else {
+              lastHash = '';
+              refinedHash = '';
+            }
           }
         } catch {
           // Keep regular streaming loop healthy if a refine frame fails.
@@ -2426,20 +2554,20 @@ export class HostAgent {
       const startedAt = Date.now();
       try {
         frameSeq += 1;
-        const eff = getEffectiveStreamParams();
         const captureScale = eff.scale;
         const capStart = Date.now();
         const sendForceKey = forceKeyPending;
         forceKeyPending = false;
         const keepRefinedIdle = Boolean(refinedHash && refinedHash === lastHash && !sendForceKey);
         const drainingForRefine = Boolean(
-          streamConfig.idleRefine &&
+          allowRefineForStream &&
           prevContentHash &&
           contentStableSince > 0 &&
-          Date.now() - contentStableSince >= (wanSocket ? 360 : 180)
+          Date.now() - contentStableSince >= (wanSocket || transport.channelName === 'webrtc' ? 450 : 200)
         );
         const requestHash = h264 && (rtcVideo || wanSocket) && !keepRefinedIdle && !drainingForRefine ? '' : lastHash;
         const request = this.captureBridge.captureFrame({
+          sessionId: sessionKey,
           displayId: streamConfig.displayId,
           scale: captureScale,
           maxWidth: eff.maxWidth || 0,
@@ -2465,30 +2593,35 @@ export class HostAgent {
           roiH: streamConfig.roi ? streamConfig.roi.h : 0,
         });
         if (h264) this.videoCapture = { session, request, stop: false };
-        const { meta, jpeg } = await request;
+        const result = await request;
+        const { meta, jpeg } = result;
         if (!streaming || (h264 && this.videoCapture.stop)) return;
-        lastHash = meta.hash || '';
-        if (meta.hash) {
-          if (meta.hash !== prevContentHash) {
-            prevContentHash = meta.hash;
-            contentStableSince = Date.now();
-            refinedHash = '';
-            refinePending = false;
-          } else if (streamConfig.idleRefine && refinedHash !== meta.hash) {
-            const waitMs = wanSocket ? 520 : 320;
-            const bufLimit = wanSocket ? 131072 : 262144;
-            if (contentStableSince > 0 && Date.now() - contentStableSince >= waitMs && buffered < bufLimit) {
-              refinePending = true;
-            }
-          }
-        }
+        const outFrames = Array.isArray(result.frames) && result.frames.length > 0
+          ? result.frames
+          : [{ meta, jpeg }];
         if (meta.cursorShape && meta.cursorShape.id) {
           lastCursorShapeId = meta.cursorShape.id;
         }
         const cursorMoved =
           Math.abs((meta.cursorX ?? 0) - lastCursorSentX) > 0.001 ||
           Math.abs((meta.cursorY ?? 0) - lastCursorSentY) > 0.001;
+        const updateStableState = () => {
+          if (!meta.hash) return;
+          if (meta.hash !== prevContentHash) {
+            prevContentHash = meta.hash;
+            contentStableSince = Date.now();
+            refinedHash = '';
+            refinePending = false;
+          } else if (allowRefineForStream && refinedHash !== meta.hash) {
+            const waitMs = wanSocket || transport.channelName === 'webrtc' ? 600 : 320;
+            if (contentStableSince > 0 && Date.now() - contentStableSince >= waitMs && transport.getBufferedAmount() < 65536) {
+              refinePending = true;
+            }
+          }
+        };
         if (meta.video) {
+          lastHash = meta.hash || '';
+          updateStableState();
           // Geometry / cursor heartbeat only; pixels arrive as VIDEO packets.
           if (transport.isOpen() && (!meta.unchanged || meta.cursorShape || cursorMoved || frameSeq % 15 === 0)) {
             lastCursorSentX = meta.cursorX ?? 0.5;
@@ -2508,6 +2641,8 @@ export class HostAgent {
             }, new Uint8Array(0)));
           }
         } else if (meta.unchanged) {
+          lastHash = meta.hash || '';
+          updateStableState();
           if (streamConfig.separateCursor && transport.isOpen() && (meta.cursorShape || cursorMoved)) {
             lastCursorSentX = meta.cursorX ?? 0.5;
             lastCursorSentY = meta.cursorY ?? 0.5;
@@ -2525,56 +2660,91 @@ export class HostAgent {
               unchanged: true,
             }, new Uint8Array(0)));
           }
-        } else if (!meta.unchanged && jpeg && jpeg.length > 0 && transport.isOpen()) {
-          // Dirty-rect patches never self-heal: one dropped patch leaves stale
-          // pixels on screen (looks like two windows overlapping). Force a full
-          // frame periodically and whenever the transport is under pressure.
-          framesSinceFullFrame += 1;
-          if (framesSinceFullFrame >= FULL_FRAME_REFRESH_FRAMES || buffered > MAX_BUFFERED_BYTES * 0.6) {
-            framesSinceFullFrame = 0;
-            lastHash = ''; // next capture is a full frame -> heals any stale patch
-          }
-          const frameMeta = {
-            displayId: meta.displayId,
-            width: meta.width,
-            height: meta.height,
-            nativeWidth: meta.nativeWidth,
-            nativeHeight: meta.nativeHeight,
-            seq: meta.seq,
-            cursorX: meta.cursorX,
-            cursorY: meta.cursorY,
-            cursorShape: meta.cursorShape || undefined,
-            ts: Date.now(),
-            t: meta.t,
-            fullWidth: meta.fullWidth,
-            fullHeight: meta.fullHeight,
-            roi: meta.roi,
-            echo: lastPointerEcho && Date.now() - lastPointerEcho.ts < 4000 ? lastPointerEcho : undefined,
-            tw: Date.now() - capStart,
-            bt: meta.bt,
-            gdi: meta.gdi,
-            lvl: abrLevel,
-            ef: eff.fps,
-            es: eff.scale,
-          };
-          if (meta.dirty) {
-            frameMeta.dirty = meta.dirty;
-          }
+        } else if (transport.isOpen()) {
+          // Dirty-rect patches never self-heal: send every part in order, verify
+          // delivery before advancing lastHash, and force periodic full frames.
           const capCost = Date.now() - capStart;
           captureEma = captureEma * 0.85 + capCost * 0.15;
-          const encAt = Date.now();
-          const envelope = encodeBinaryEnvelope(FRAME_KIND.SCREEN, frameMeta, jpeg);
-          transport.sendBinary(envelope);
-          const sentAt = Date.now();
-          timingLog({
-            wakeLag,
-            capture: encAt - capStart,
-            encode: sentAt - encAt,
-            native: meta.t,
-            bytes: jpeg.length,
-            total: sentAt - wakeAt,
-            dirty: meta.dirty ? 1 : 0,
-          });
+          const sentTs = Date.now();
+          const curEcho = lastPointerEcho && sentTs - lastPointerEcho.ts < 4000 ? lastPointerEcho : undefined;
+          let sentCount = 0;
+          let sendFailed = false;
+          let totalBytes = 0;
+          const totalParts = outFrames.length;
+          for (let idx = 0; idx < totalParts; idx += 1) {
+            const part = outFrames[idx];
+            const partMeta = part?.meta || meta;
+            const partBytes = part?.jpeg;
+            if (!partBytes || partBytes.length === 0) continue;
+            const isLastPart = idx === totalParts - 1;
+            const frameMeta = {
+              displayId: partMeta.displayId ?? meta.displayId,
+              width: partMeta.width ?? meta.width,
+              height: partMeta.height ?? meta.height,
+              nativeWidth: partMeta.nativeWidth ?? meta.nativeWidth,
+              nativeHeight: partMeta.nativeHeight ?? meta.nativeHeight,
+              seq: partMeta.seq ?? meta.seq,
+              cursorX: partMeta.cursorX ?? meta.cursorX,
+              cursorY: partMeta.cursorY ?? meta.cursorY,
+              cursorShape: (isLastPart ? meta.cursorShape : partMeta.cursorShape) || undefined,
+              ts: sentTs,
+              t: partMeta.t ?? meta.t,
+              fullWidth: partMeta.fullWidth ?? meta.fullWidth,
+              fullHeight: partMeta.fullHeight ?? meta.fullHeight,
+              roi: partMeta.roi ?? meta.roi,
+              echo: isLastPart ? curEcho : undefined,
+              tw: sentTs - capStart,
+              bt: partMeta.bt ?? meta.bt,
+              gdi: partMeta.gdi ?? meta.gdi,
+              lvl: abrLevel,
+              ef: eff.fps,
+              es: eff.scale,
+            };
+            if (partMeta.dirty) {
+              frameMeta.dirty = partMeta.dirty;
+            }
+            if (partMeta.more === true && !isLastPart) {
+              frameMeta.more = true;
+            }
+            const encAt = Date.now();
+            const envelope = encodeBinaryEnvelope(FRAME_KIND.SCREEN, frameMeta, partBytes);
+            const ok = transport.sendBinary(envelope);
+            if (ok === false) {
+              sendFailed = true;
+              break;
+            }
+            sentCount += 1;
+            totalBytes += partBytes.length;
+            if (isLastPart) {
+              timingLog({
+                wakeLag,
+                capture: encAt - capStart,
+                encode: Date.now() - encAt,
+                native: meta.t,
+                bytes: totalBytes,
+                total: Date.now() - wakeAt,
+                dirty: frameMeta.dirty ? 1 : 0,
+                parts: totalParts,
+              });
+            }
+          }
+          if (sendFailed || sentCount === 0) {
+            lastHash = '';
+            refinedHash = '';
+            prevContentHash = '';
+            refinePending = false;
+            framesSinceFullFrame = 0;
+            if (sendFailed && abrLevel < 3) abrLevel += 1;
+          } else {
+            framesSinceFullFrame += 1;
+            if (framesSinceFullFrame >= FULL_FRAME_REFRESH_FRAMES || transport.getBufferedAmount() > screenBudget * 0.75) {
+              framesSinceFullFrame = 0;
+              lastHash = ''; // next capture is a full frame -> heals any stale patch
+            } else {
+              lastHash = meta.hash || '';
+            }
+            updateStableState();
+          }
         }
       } catch (err) {
         // Video encoder unavailable (e.g. ffmpeg missing) -> fall back to JPEG silently.
@@ -2668,6 +2838,10 @@ export class HostAgent {
           contentStableSince = 0;
           refinedHash = '';
           refinePending = false;
+          if (superseded) {
+            superseded = false;
+            this.#notifyStatus();
+          }
           if (!streaming) {
             streaming = true;
             startPacer();
@@ -2731,7 +2905,7 @@ export class HostAgent {
           }
           if (msg.forceKey === true) {
             const nowMs = Date.now();
-            if (nowMs - lastForcedKeyAt > 1000) {
+            if (nowMs - lastForcedKeyAt > 300) {
               lastForcedKeyAt = nowMs;
               forceKeyPending = true;
               lastHash = '';
@@ -3117,7 +3291,7 @@ export class HostAgent {
             ts: Number(msg.ts) || Date.now(),
           };
           for (const s of this.sessions) {
-            if (s.transport.isOpen()) s.sendJson(payload);
+            if (!s.isSuperseded?.() && s.transport.isOpen()) s.sendJson(payload);
           }
           this.onChatMessage?.(payload);
           return;

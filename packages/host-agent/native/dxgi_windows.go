@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"runtime"
 	"sync"
@@ -275,6 +276,20 @@ func (d *dxgiCapturer) captureToBuffer(disp displayInfo, dst []byte, outW, outH 
 			d.disabledTill = time.Now().Add(5 * time.Second)
 		}
 		return false, false, fmt.Errorf("AcquireNextFrame failed: 0x%x", u)
+	}
+
+	// Cursor-only updates return S_OK with LastPresentTime==0 and AccumulatedFrames==0;
+	// reuse the cached desktop pixels when the target resolution already matches.
+	lastPresent := binary.LittleEndian.Uint64(frameInfo[0:8])
+	accumFrames := binary.LittleEndian.Uint32(frameInfo[16:20])
+	if lastPresent == 0 && accumFrames == 0 {
+		need := outW * outH * 4
+		if d.cachedOutW == outW && d.cachedOutH == outH && len(d.cachedScaled) == need {
+			comRelease(res)
+			syscall.SyscallN(comMethod(d.dupl, 14), d.dupl) // ReleaseFrame
+			copy(dst, d.cachedScaled)
+			return true, false, nil
+		}
 	}
 
 	var tex uintptr

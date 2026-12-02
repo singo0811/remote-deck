@@ -5,7 +5,15 @@ import {
   decodeBinaryEnvelope,
   encodeBinaryEnvelope,
 } from './protocol.js';
-import { RTC_VIDEO_CHANNEL, RTC_VIDEO_READY, RtcVideoAssembler } from '@remote-deck/shared/rtc-video';
+import {
+  DC_CHUNK_KIND,
+  DC_CHUNK_PAYLOAD_BYTES,
+  DcMessageAssembler,
+  RTC_VIDEO_CHANNEL,
+  RTC_VIDEO_READY,
+  RtcVideoAssembler,
+  packetizeDcMessage,
+} from '@remote-deck/shared/rtc-video';
 
 function isAuthFailure(err) {
   const m = String(err?.message || '');
@@ -62,6 +70,7 @@ export class RemoteTransport {
     this.wasAuthenticated = false;
     this.reconnectTimer = null;
     this.reconnectAttempt = 0;
+    this.lastScreenSeq = -1;
   }
 
   emitStatus(status, detail = '') {
@@ -486,6 +495,7 @@ export class RemoteTransport {
       const dc = pc.createDataChannel('remotedeck', { ordered: true });
       dc.binaryType = 'arraybuffer';
       this.rtcDc = dc;
+      const dcAssembler = new DcMessageAssembler();
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate && signalingWs.readyState === WebSocket.OPEN) {
@@ -533,9 +543,21 @@ export class RemoteTransport {
       };
       dc.onmessage = (ev) => {
         if (typeof ev.data !== 'string') {
-          if (authed && this.activeChannel?.dc === dc) {
-            this.#handleBinary(ev.data, undefined, videoReceiving ? FRAME_KIND.VIDEO : undefined);
+          if (!authed || this.activeChannel?.dc !== dc) return;
+          let raw = ev.data;
+          const bytes = raw instanceof Uint8Array
+            ? raw
+            : raw instanceof ArrayBuffer
+              ? new Uint8Array(raw)
+              : ArrayBuffer.isView(raw)
+                ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                : null;
+          if (bytes && bytes.byteLength >= 1 && bytes[0] === DC_CHUNK_KIND) {
+            const assembled = dcAssembler.push(bytes);
+            if (!assembled) return;
+            raw = assembled;
           }
+          this.#handleBinary(raw, undefined, videoReceiving ? FRAME_KIND.VIDEO : undefined);
           return;
         }
         let msg;
@@ -543,7 +565,7 @@ export class RemoteTransport {
 
         if (!authed && msg.type === MSG.AUTH_CHALLENGE) {
           const proof = computeChallengeProof(pin, msg.nonce, msg.deviceId);
-          dc.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
+          dc.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof, dcChunking: true }));
           return;
         }
         if (!authed && msg.type === MSG.AUTH_OK) {
@@ -559,12 +581,25 @@ export class RemoteTransport {
           if (msg.videoEncoder && msg.permissions?.view !== false && this.handlers.onVideoFrame) {
             dc.send(JSON.stringify({ type: RTC_VIDEO_READY }));
           }
+          const useChunking = Boolean(msg.dcChunking);
+          let nextDcMsgId = 1;
           this.#activateChannel({
             kind: 'webrtc',
             dc,
             authInfo: msg,
             sendText: (t) => dc.send(t),
-            sendBinary: (u8) => dc.send(u8),
+            sendBinary: (u8) => {
+              const bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
+              if (useChunking && bytes.byteLength > DC_CHUNK_PAYLOAD_BYTES) {
+                const msgId = nextDcMsgId;
+                nextDcMsgId = (nextDcMsgId + 1) >>> 0 || 1;
+                for (const packet of packetizeDcMessage(msgId, bytes)) {
+                  dc.send(packet);
+                }
+                return;
+              }
+              dc.send(bytes);
+            },
             bufferedAmount: () => dc.bufferedAmount || 0,
             close: () => dc.close(),
           }, Boolean(prevChannel));
@@ -592,6 +627,7 @@ export class RemoteTransport {
 
   #activateChannel(channel, isUpgrade = false) {
     this.activeChannel = channel;
+    this.lastScreenSeq = -1;
     this.sessionInfo = channel.authInfo;
     this.wasAuthenticated = true;
     this.reconnectAttempt = 0;
@@ -694,7 +730,13 @@ export class RemoteTransport {
       if ((onlyKind !== undefined && env.kind !== onlyKind) || env.kind === ignoredKind) return;
       this.bytesThisWindow += raw?.byteLength || 0;
       if (env.kind === FRAME_KIND.SCREEN) {
-        this.framesThisWindow += 1;
+        const seq = env.meta?.seq;
+        if (!env.meta?.unchanged && !env.meta?.video) {
+          if (seq === undefined || seq !== this.lastScreenSeq) {
+            this.framesThisWindow += 1;
+            if (seq !== undefined) this.lastScreenSeq = seq;
+          }
+        }
         this.handlers.onScreenFrame?.(env.meta, env.payload);
       } else if (env.kind === FRAME_KIND.PTY_OUT) {
         this.handlers.onPtyOutput?.(env.meta?.id, env.payload);

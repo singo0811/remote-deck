@@ -14,6 +14,7 @@ export const FRAME_KIND = Object.freeze({
   VIDEO: 6,
   PHONE_VIDEO: 7,
   PHONE_AUDIO: 8,
+  CHUNK: 9,
 });
 
 export const MSG = Object.freeze({

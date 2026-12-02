@@ -67,3 +67,90 @@ export class RtcVideoAssembler {
     return { data, gap };
   }
 }
+
+export const DC_CHUNK_KIND = 9;
+export const DC_CHUNK_HEADER_BYTES = 10;
+export const DC_CHUNK_PAYLOAD_BYTES = 48 * 1024;
+export const DC_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
+const DC_MAX_CHUNKS = Math.ceil(DC_MAX_MESSAGE_BYTES / DC_CHUNK_PAYLOAD_BYTES);
+
+function toChunkBytes(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  return new Uint8Array(0);
+}
+
+/**
+ * Splits large binary envelopes (e.g. UHD full frames / lossless PNG refine)
+ * into SCTP-safe chunks below WebRTC max-message-size (64 KiB / 256 KiB).
+ * Format: [1B kind=9][1B flags (bit0=last)][4B BE msgId][2B BE index][2B BE count][payload]
+ */
+export function* packetizeDcMessage(msgId, payload) {
+  const bytes = toChunkBytes(payload);
+  if (bytes.byteLength === 0 || bytes.byteLength > DC_MAX_MESSAGE_BYTES) return;
+  const id = (Number(msgId) >>> 0);
+  const count = Math.ceil(bytes.byteLength / DC_CHUNK_PAYLOAD_BYTES);
+  for (let index = 0; index < count; index += 1) {
+    const slice = bytes.subarray(index * DC_CHUNK_PAYLOAD_BYTES, (index + 1) * DC_CHUNK_PAYLOAD_BYTES);
+    const packet = new Uint8Array(DC_CHUNK_HEADER_BYTES + slice.byteLength);
+    const dv = new DataView(packet.buffer);
+    packet[0] = DC_CHUNK_KIND;
+    packet[1] = index === count - 1 ? 1 : 0;
+    dv.setUint32(2, id, false);
+    dv.setUint16(6, index, false);
+    dv.setUint16(8, count, false);
+    packet.set(slice, DC_CHUNK_HEADER_BYTES);
+    yield packet;
+  }
+}
+
+export class DcMessageAssembler {
+  constructor() {
+    this.pending = new Map();
+  }
+
+  push(raw, now = Date.now()) {
+    const bytes = toChunkBytes(raw);
+    if (bytes.byteLength <= DC_CHUNK_HEADER_BYTES || bytes.byteLength > DC_CHUNK_HEADER_BYTES + DC_CHUNK_PAYLOAD_BYTES) {
+      return null;
+    }
+    if (bytes[0] !== DC_CHUNK_KIND) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const msgId = dv.getUint32(2, false);
+    const index = dv.getUint16(6, false);
+    const count = dv.getUint16(8, false);
+    if (count === 0 || count > DC_MAX_CHUNKS || index >= count) return null;
+    const payload = bytes.subarray(DC_CHUNK_HEADER_BYTES);
+    if (index + 1 < count && payload.byteLength !== DC_CHUNK_PAYLOAD_BYTES) return null;
+    if (index * DC_CHUNK_PAYLOAD_BYTES + payload.byteLength > DC_MAX_MESSAGE_BYTES) return null;
+
+    for (const [id, entry] of this.pending) {
+      if (now - entry.started > 8000) this.pending.delete(id);
+    }
+
+    let entry = this.pending.get(msgId);
+    if (!entry) {
+      while (this.pending.size >= 16) {
+        this.pending.delete(this.pending.keys().next().value);
+      }
+      entry = { started: now, parts: new Array(count), received: 0, length: 0 };
+      this.pending.set(msgId, entry);
+    }
+    if (entry.parts.length !== count || entry.parts[index]) return null;
+    entry.parts[index] = payload;
+    entry.received += 1;
+    entry.length += payload.byteLength;
+    if (entry.received !== count) return null;
+
+    this.pending.delete(msgId);
+    if (entry.length > DC_MAX_MESSAGE_BYTES) return null;
+    const assembled = new Uint8Array(entry.length);
+    let offset = 0;
+    for (const part of entry.parts) {
+      assembled.set(part, offset);
+      offset += part.byteLength;
+    }
+    return assembled;
+  }
+}

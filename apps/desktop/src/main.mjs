@@ -1,5 +1,5 @@
 import electron from 'electron';
-const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, Notification, screen, shell } = electron;
+const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, Notification, powerSaveBlocker, screen, shell } = electron;
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -77,6 +77,21 @@ let sessionPillWindow = null;
 let tray = null;
 let agent = null;
 let reusedHostStatus = null;
+let powerBlockerId = null;
+
+function syncPowerSaveBlocker(activeCount) {
+  if (isSmokeTest) return;
+  try {
+    if (activeCount > 0 && powerBlockerId === null) {
+      powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } else if (activeCount <= 0 && powerBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(powerBlockerId)) {
+        powerSaveBlocker.stop(powerBlockerId);
+      }
+      powerBlockerId = null;
+    }
+  } catch {}
+}
 
 /** Status of the host this window drives: ours, or the one already on the port. */
 function currentStatus() {
@@ -549,6 +564,7 @@ function broadcastStatus(status) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('rd:host-status', status);
   }
+  syncPowerSaveBlocker(Number(status?.activeSessions || 0));
   syncSessionPill(status);
   refreshTrayMenu(status);
 }
@@ -1236,6 +1252,7 @@ if (gotLock) {
     },
     onBeforeQuitForUpdate: async () => {
       isQuitting = true;
+      syncPowerSaveBlocker(0);
       if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
         sessionPillWindow.destroy();
         sessionPillWindow = null;
@@ -1281,6 +1298,7 @@ if (gotLock) {
       preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -1344,6 +1362,7 @@ if (gotLock) {
 
 app.on('before-quit', async () => {
   isQuitting = true;
+  syncPowerSaveBlocker(0);
   if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
     sessionPillWindow.destroy();
     sessionPillWindow = null;

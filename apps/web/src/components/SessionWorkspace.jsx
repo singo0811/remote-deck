@@ -342,15 +342,13 @@ export function SessionWorkspace({
           frameQueueRef.current = [frame];
         } else {
           frameQueueRef.current.push(frame);
-          if (frameQueueRef.current.length > 24) {
-            frameQueueRef.current = frameQueueRef.current.slice(-24);
+          if (frameQueueRef.current.length > 48) {
+            frameQueueRef.current = frameQueueRef.current.slice(-48);
             if (!resyncTimerRef.current) {
               resyncTimerRef.current = window.setTimeout(() => {
                 resyncTimerRef.current = 0;
-                const tr = transportRef.current;
-                tr?.sendJson({ type: MSG.SCREEN_CONFIG, allowDirty: false });
-                window.setTimeout(() => tr?.sendJson({ type: MSG.SCREEN_CONFIG, allowDirty: true }), 120);
-              }, 1200);
+                transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
+              }, 500);
             }
           }
         }
@@ -479,6 +477,10 @@ export function SessionWorkspace({
     });
 
     return () => {
+      if (resyncTimerRef.current) {
+        window.clearTimeout(resyncTimerRef.current);
+        resyncTimerRef.current = 0;
+      }
       captureThumbnailNow(true);
       try {
         if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -491,6 +493,16 @@ export function SessionWorkspace({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reconnectNonce]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && transportRef.current?.activeChannel) {
+        transportRef.current.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   const handleToggleAudio = async () => {
     if (!audioRef.current) audioRef.current = new RemoteAudioPlayer();

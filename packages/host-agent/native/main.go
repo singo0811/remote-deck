@@ -83,8 +83,9 @@ func writeScreenFrame(meta map[string]any, jpeg []byte) {
 }
 
 type captureReq struct {
-	ReqID       string  `json:"reqId"`
-	DisplayID   int     `json:"displayId"`
+	ReqID          string  `json:"reqId"`
+	SessionID      string  `json:"sessionId"`
+	DisplayID      int     `json:"displayId"`
 	Scale       float64 `json:"scale"`
 	MaxWidth    int     `json:"maxWidth"`
 	SingleFrame bool    `json:"singleFrame"`

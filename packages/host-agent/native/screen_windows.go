@@ -129,18 +129,30 @@ type iconInfo struct {
 	HbmColor uintptr
 }
 
+type sessionFrameState struct {
+	buf      []byte
+	w        int
+	h        int
+	dispID   int
+	hash     string
+	lastUsed time.Time
+}
+
+const maxSessionFrameStates = 4
+
 var (
-	dispCacheMu    sync.RWMutex
-	dispCache      []displayInfo
-	dispCacheAt    time.Time
-	captureMu      sync.Mutex
-	captureRawBuf  []byte
-	prevRawBuf     []byte
-	roiVideoBuf    []byte
-	prevVideoRoiKey string
-	prevRawW       int
-	prevRawH       int
-	prevRawDispID  int
+	dispCacheMu      sync.RWMutex
+	dispCache        []displayInfo
+	dispCacheAt      time.Time
+	captureMu        sync.Mutex
+	captureRawBuf    []byte
+	sessionFrames    = make(map[string]*sessionFrameState)
+	dxgiCachedHash   string
+	dxgiCachedW      int
+	dxgiCachedH      int
+	dxgiCachedDispID int
+	roiVideoBuf      []byte
+	prevVideoRoiKey  string
 	captureRGBA      *image.RGBA
 	captureJpegBuf   bytes.Buffer
 	captureRefineBuf bytes.Buffer
@@ -157,6 +169,57 @@ var (
 	cachedDibW    int
 	cachedDibH    int
 )
+
+func normalizeSessionKey(sessionID string) string {
+	if sessionID == "" {
+		return "default"
+	}
+	return sessionID
+}
+
+func getSessionFrameState(states map[string]*sessionFrameState, sessionID string) *sessionFrameState {
+	return states[normalizeSessionKey(sessionID)]
+}
+
+func canUseDirtyAgainstState(st *sessionFrameState, allowDirty, forceKey bool, lastHash string, outW, outH, dispID, needRaw int) bool {
+	if !allowDirty || forceKey || lastHash == "" || st == nil {
+		return false
+	}
+	return st.hash == lastHash && st.w == outW && st.h == outH && st.dispID == dispID && len(st.buf) == needRaw
+}
+
+func saveSessionFrameState(states map[string]*sessionFrameState, sessionID string, raw []byte, outW, outH, dispID int, hash string, now time.Time) {
+	key := normalizeSessionKey(sessionID)
+	st := states[key]
+	if st == nil {
+		if len(states) >= maxSessionFrameStates {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range states {
+				if oldestKey == "" || v.lastUsed.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.lastUsed
+				}
+			}
+			if oldestKey != "" {
+				delete(states, oldestKey)
+			}
+		}
+		st = &sessionFrameState{}
+		states[key] = st
+	}
+	need := len(raw)
+	if cap(st.buf) < need {
+		st.buf = make([]byte, need)
+	}
+	st.buf = st.buf[:need]
+	copy(st.buf, raw)
+	st.w = outW
+	st.h = outH
+	st.dispID = dispID
+	st.hash = hash
+	st.lastUsed = now
+}
 
 func listDisplaysFresh() ([]displayInfo, error) {
 	displays, err := listDisplaysRaw()
@@ -364,30 +427,13 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		}
 	}
 
-	_ = desktopChanged
 	if !req.SeparateCursor {
 		drawSystemCursor(hdcMem, disp, outW, outH)
+		dxgiCachedHash = ""
 	}
 	procGdiFlush.Call()
 
-	// Compute sampled FNV-1a hash + cursor position to skip unchanged frames quickly
-	h := fnv.New64a()
-	step := 64
-	for i := 0; i < len(raw); i += step {
-		end := i + 16
-		if end > len(raw) {
-			end = len(raw)
-		}
-		_, _ = h.Write(raw[i:end])
-	}
 	cursor := readNormalizedCursor(disp)
-	if !req.SeparateCursor {
-		var curBuf [8]byte
-		binary.LittleEndian.PutUint32(curBuf[0:4], uint32(cursor.px))
-		binary.LittleEndian.PutUint32(curBuf[4:8], uint32(cursor.py))
-		_, _ = h.Write(curBuf[:])
-	}
-	frameHash := fmt.Sprintf("%x", h.Sum64())
 	var cursorShapeOut map[string]any
 	if req.SeparateCursor {
 		if shape := captureCursorShape(); shape != nil && shape.ID != req.CursorShapeID {
@@ -400,6 +446,55 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 				"png": shape.PngB64,
 			}
 		}
+	}
+
+	// Fast unchanged path when DXGI reported no desktop damage and cursor is separate.
+	if usedDxgi && !desktopChanged && !req.ForceKey && !req.RefineLossless && !req.Video &&
+		req.SeparateCursor && req.LastHash != "" && dxgiCachedHash == req.LastHash &&
+		dxgiCachedW == outW && dxgiCachedH == outH && dxgiCachedDispID == disp.ID {
+		resp := map[string]any{
+			"reqId":        req.ReqID,
+			"displayId":    disp.ID,
+			"width":        outW,
+			"height":       outH,
+			"nativeWidth":  disp.Width,
+			"nativeHeight": disp.Height,
+			"seq":          req.Seq,
+			"hash":         dxgiCachedHash,
+			"unchanged":    true,
+			"cursorX":      cursor.nx,
+			"cursorY":      cursor.ny,
+		}
+		if cursorShapeOut != nil {
+			resp["cursorShape"] = cursorShapeOut
+		}
+		return resp, nil, nil
+	}
+
+	// Compute sampled FNV-1a hash + cursor position to skip unchanged frames quickly
+	h := fnv.New64a()
+	step := 64
+	for i := 0; i < len(raw); i += step {
+		end := i + 16
+		if end > len(raw) {
+			end = len(raw)
+		}
+		_, _ = h.Write(raw[i:end])
+	}
+	if !req.SeparateCursor {
+		var curBuf [8]byte
+		binary.LittleEndian.PutUint32(curBuf[0:4], uint32(cursor.px))
+		binary.LittleEndian.PutUint32(curBuf[4:8], uint32(cursor.py))
+		_, _ = h.Write(curBuf[:])
+	}
+	frameHash := fmt.Sprintf("%x", h.Sum64())
+	if usedDxgi && req.SeparateCursor {
+		dxgiCachedHash = frameHash
+		dxgiCachedW = outW
+		dxgiCachedH = outH
+		dxgiCachedDispID = disp.ID
+	} else {
+		dxgiCachedHash = ""
 	}
 
 	// Idle static sharpness refinement: emit one lossless PNG (full 4:4:4 RGB)
@@ -538,14 +633,15 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		return resp, nil, nil
 	}
 
-	// Detect dirty regions when the previous frame buffer matches dimensions.
-	// Several independent rectangles are kept (typing + clock + cursor), instead
-	// of one big bounding box that re-encodes half the screen.
+	// Detect dirty regions only when the previous frame state belongs to this
+	// exact session, display, resolution, and baseline hash.
 	useDirty := false
 	var rects []dirtyRect
-	if req.AllowDirty && req.LastHash != "" && prevRawW == outW && prevRawH == outH && prevRawDispID == disp.ID && len(prevRawBuf) == needRaw {
-		rects = computeDirtyRects(prevRawBuf, raw, outW, outH, maxDirtyRects)
+	sessState := getSessionFrameState(sessionFrames, req.SessionID)
+	if canUseDirtyAgainstState(sessState, req.AllowDirty, req.ForceKey, req.LastHash, outW, outH, disp.ID, needRaw) {
+		rects = computeDirtyRects(sessState.buf, raw, outW, outH, maxDirtyRects)
 		if len(rects) == 0 {
+			saveSessionFrameState(sessionFrames, req.SessionID, raw, outW, outH, disp.ID, frameHash, startedAt)
 			resp := map[string]any{
 				"reqId":        req.ReqID,
 				"displayId":    disp.ID,
@@ -573,14 +669,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		}
 	}
 
-	if cap(prevRawBuf) < needRaw {
-		prevRawBuf = make([]byte, needRaw)
-	}
-	prevRawBuf = prevRawBuf[:needRaw]
-	copy(prevRawBuf, raw)
-	prevRawW = outW
-	prevRawH = outH
-	prevRawDispID = disp.ID
+	saveSessionFrameState(sessionFrames, req.SessionID, raw, outW, outH, disp.ID, frameHash, startedAt)
 
 	baseMeta := func() map[string]any {
 		m := map[string]any{
@@ -622,25 +711,28 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 	}
 
 	if useDirty {
-		// First rectangle goes back to the caller, the rest are emitted directly.
-		first := rects[0]
-		captureJpegBuf.Reset()
-		jpegBytes, err := encodeRect(first, &captureJpegBuf)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, r := range rects[1:] {
+		// Emit rects[0..n-2] with more=true and return the final rect so the
+		// caller knows when the complete batch for this reqId has arrived.
+		for i := 0; i < len(rects)-1; i++ {
+			r := rects[i]
 			captureJpegBuf.Reset()
 			extra, encErr := encodeRect(r, &captureJpegBuf)
 			if encErr != nil {
-				continue
+				return nil, nil, encErr
 			}
 			m := baseMeta()
 			m["dirty"] = map[string]int{"x": r.X, "y": r.Y, "w": r.W, "h": r.H}
+			m["more"] = true
 			writeScreenFrame(m, extra)
 		}
+		last := rects[len(rects)-1]
+		captureJpegBuf.Reset()
+		jpegBytes, err := encodeRect(last, &captureJpegBuf)
+		if err != nil {
+			return nil, nil, err
+		}
 		meta := baseMeta()
-		meta["dirty"] = map[string]int{"x": first.X, "y": first.Y, "w": first.W, "h": first.H}
+		meta["dirty"] = map[string]int{"x": last.X, "y": last.Y, "w": last.W, "h": last.H}
 		return meta, jpegBytes, nil
 	}
 
@@ -677,24 +769,22 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		}
 	}
 
-	if captureRGBA == nil || captureRGBA.Bounds().Dx() != outW || captureRGBA.Bounds().Dy() != outH {
-		captureRGBA = image.NewRGBA(image.Rect(0, 0, outW, outH))
-	}
-	rgba := captureRGBA
-	bgraToRgbaParallel(raw, rgba.Pix, outW, outH)
-
 	// Split the full frame into horizontal strips encoded in parallel: JPEG is
-	// single-threaded, and on a 3440x1440 desktop that was the fps ceiling.
+	// single-threaded, and on >=1280px desktops that was the fps ceiling.
 	// Each strip is a valid JPEG, sent as an independent dirty rectangle, which
 	// the client already knows how to composite.
 	//
-	// Never split the "keyframe" (lastHash == "" means the client lost its
+	// Never split the "keyframe" (lastHash == "" or forceKey: the client lost its
 	// baseline, e.g. after a scale/zoom change): it must arrive as ONE plain
 	// frame so the client can resize its canvas before patches land.
-	keyFrame := req.LastHash == ""
-	if req.AllowDirty && !req.SingleFrame && !keyFrame && outW >= 1800 && outH >= 240 && quality >= 50 {
+	keyFrame := req.LastHash == "" || req.ForceKey
+	if req.AllowDirty && !req.SingleFrame && !keyFrame && outW >= 1280 && outH >= 240 && quality >= 50 {
 		stripCount := runtime.NumCPU()
-		if stripCount > 6 {
+		if outW < 1800 {
+			if stripCount > 4 {
+				stripCount = 4
+			}
+		} else if stripCount > 6 {
 			stripCount = 6
 		}
 		if stripCount > 1 {
@@ -715,6 +805,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 				stripJpegBufs = append(stripJpegBufs, nb)
 			}
 			var wg sync.WaitGroup
+			activeStrips := 0
 			for i := 0; i < stripCount; i++ {
 				y0 := i * stripH
 				y1 := y0 + stripH
@@ -724,6 +815,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 				if y0 >= y1 {
 					break
 				}
+				activeStrips++
 				wg.Add(1)
 				go func(idx, top, bottom int) {
 					defer wg.Done()
@@ -747,28 +839,37 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 			}
 			wg.Wait()
 
-			var first []byte
-			firstY, firstH := 0, 0
-			for i := 0; i < stripCount; i++ {
+			valid := make([]stripResult, 0, activeStrips)
+			allStripsOK := true
+			for i := 0; i < activeStrips; i++ {
 				r := results[i]
-				if r.err != nil || r.data == nil {
-					continue
+				if r.err != nil || len(r.data) == 0 {
+					allStripsOK = false
+					break
 				}
-				m := baseMeta()
-				m["dirty"] = map[string]int{"x": 0, "y": r.y0, "w": outW, "h": r.h}
-				if first == nil {
-					first, firstY, firstH = r.data, r.y0, r.h
-					continue
-				}
-				writeScreenFrame(m, r.data)
+				valid = append(valid, r)
 			}
-			if first != nil {
+			if allStripsOK && len(valid) > 0 {
+				for i := 0; i < len(valid)-1; i++ {
+					r := valid[i]
+					m := baseMeta()
+					m["dirty"] = map[string]int{"x": 0, "y": r.y0, "w": outW, "h": r.h}
+					m["more"] = true
+					writeScreenFrame(m, r.data)
+				}
+				last := valid[len(valid)-1]
 				meta := baseMeta()
-				meta["dirty"] = map[string]int{"x": 0, "y": firstY, "w": outW, "h": firstH}
-				return meta, first, nil
+				meta["dirty"] = map[string]int{"x": 0, "y": last.y0, "w": outW, "h": last.h}
+				return meta, last.data, nil
 			}
 		}
 	}
+
+	if captureRGBA == nil || captureRGBA.Bounds().Dx() != outW || captureRGBA.Bounds().Dy() != outH {
+		captureRGBA = image.NewRGBA(image.Rect(0, 0, outW, outH))
+	}
+	rgba := captureRGBA
+	bgraToRgbaParallel(raw, rgba.Pix, outW, outH)
 
 	captureJpegBuf.Reset()
 	if err := jpeg.Encode(&captureJpegBuf, rgba, &jpeg.Options{Quality: quality}); err != nil {

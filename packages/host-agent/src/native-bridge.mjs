@@ -52,7 +52,7 @@ export class NativeBridge extends EventEmitter {
     this.proc = null;
     this.rxBuffer = Buffer.alloc(0);
     this.pending = new Map();
-    this.captureQueue = [];
+    this.capturePending = new Map();
     this.reqCounter = 0;
     this.closing = false;
   }
@@ -98,11 +98,11 @@ export class NativeBridge extends EventEmitter {
       entry.reject(err);
     }
     this.pending.clear();
-    while (this.captureQueue.length > 0) {
-      const item = this.captureQueue.shift();
+    for (const item of this.capturePending.values()) {
       clearTimeout(item.timer);
       item.reject(err);
     }
+    this.capturePending.clear();
   }
 
   #writeFrame(typeByte, payloadBuf) {
@@ -136,6 +136,11 @@ export class NativeBridge extends EventEmitter {
     }
   }
 
+  /** @internal Feeds raw native stdout frames (used by tests). */
+  pushStdoutData(chunk) {
+    this.#onStdoutData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+
   #handleFrame(frameType, payload) {
     if (frameType === EVT.JSON || frameType === EVT.CLIPBOARD) {
       let msg;
@@ -152,10 +157,15 @@ export class NativeBridge extends EventEmitter {
         else entry.resolve(msg);
         return;
       }
-      if (msg.op === 'capture_error' && this.captureQueue.length > 0) {
-        const entry = this.captureQueue.shift();
-        clearTimeout(entry.timer);
-        entry.reject(new Error(msg.error || 'capture error'));
+      if (msg.op === 'capture_error' && this.capturePending.size > 0) {
+        const entry = msg.reqId
+          ? this.capturePending.get(msg.reqId)
+          : this.capturePending.values().next().value;
+        if (entry) {
+          this.capturePending.delete(entry.reqId);
+          clearTimeout(entry.timer);
+          entry.reject(new Error(msg.error || 'capture error'));
+        }
         return;
       }
       if (msg.op === 'pty_error') {
@@ -183,11 +193,15 @@ export class NativeBridge extends EventEmitter {
       if (4 + metaLen > payload.length) return;
       const meta = JSON.parse(payload.subarray(4, 4 + metaLen).toString('utf8'));
       const jpeg = payload.subarray(4 + metaLen);
-      const entry = this.captureQueue.shift();
-      if (entry) {
-        clearTimeout(entry.timer);
-        entry.resolve({ meta, jpeg });
-      }
+      const entry = meta.reqId
+        ? this.capturePending.get(meta.reqId)
+        : this.capturePending.values().next().value;
+      if (!entry) return;
+      entry.frames.push({ meta, jpeg });
+      if (meta.more === true) return;
+      this.capturePending.delete(entry.reqId);
+      clearTimeout(entry.timer);
+      entry.resolve({ meta, jpeg, frames: entry.frames });
       return;
     }
 
@@ -262,25 +276,23 @@ export class NativeBridge extends EventEmitter {
     return res.displays || [];
   }
 
-  captureFrame({ displayId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
+  captureFrame({ sessionId = '', displayId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
     this.start();
     const reqId = this.#nextReqId();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        const idx = this.captureQueue.findIndex((item) => item.reqId === reqId);
-        if (idx >= 0) this.captureQueue.splice(idx, 1);
+        this.capturePending.delete(reqId);
         reject(new Error('Screen capture timed out'));
       }, 5000);
-      this.captureQueue.push({ reqId, resolve, reject, timer });
+      this.capturePending.set(reqId, { reqId, frames: [], resolve, reject, timer });
       try {
         this.#sendJson(CMD.CAPTURE, {
-          reqId, displayId, scale, maxWidth, quality, lastHash, seq, allowDirty,
+          reqId, sessionId, displayId, scale, maxWidth, quality, lastHash, seq, allowDirty,
           singleFrame, separateCursor, cursorShapeId, forceKey, video, videoCodec, chroma444, refineLossless, fps, paceMs, roiX, roiY, roiW, roiH,
         });
       } catch (err) {
         clearTimeout(timer);
-        const idx = this.captureQueue.findIndex((item) => item.reqId === reqId);
-        if (idx >= 0) this.captureQueue.splice(idx, 1);
+        this.capturePending.delete(reqId);
         reject(err);
       }
     });

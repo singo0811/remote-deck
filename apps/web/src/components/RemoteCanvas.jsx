@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { MSG } from '../lib/protocol.js';
 import { QUICK_HOTKEYS, eventToVk } from '../lib/keymap.js';
 
@@ -71,6 +71,21 @@ export function RemoteCanvas({
   const drawingChainRef = useRef(Promise.resolve());
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
+  const pendingMoveRef = useRef(null);
+  const moveFlushTimerRef = useRef(0);
+  const relAccumRef = useRef({ dx: 0, dy: 0 });
+  const relFlushTimerRef = useRef(0);
+
+  const useNativeDesktopCursor = Boolean(canControl && !isTouch && touchMode !== 'trackpad' && !pointerLocked);
+  const useNativeCursorRef = useRef(useNativeDesktopCursor);
+  useNativeCursorRef.current = useNativeDesktopCursor;
+
+  const nativeCursorCss = useMemo(() => {
+    if (!useNativeDesktopCursor || !cursorShape?.png) return '';
+    const hx = Math.max(0, Math.min(31, Math.round(cursorShape.hx || 0)));
+    const hy = Math.max(0, Math.min(31, Math.round(cursorShape.hy || 0)));
+    return `url("data:image/png;base64,${cursorShape.png}") ${hx} ${hy}, default`;
+  }, [useNativeDesktopCursor, cursorShape]);
 
   useEffect(() => {
     zoomRef.current = zoom;
@@ -206,93 +221,110 @@ export function RemoteCanvas({
       : (frameRef.current ? [frameRef.current] : []);
     if (queued.length === 0) return;
 
-    const decodeAndDraw = async (item) => {
-      const { meta, jpegBytes } = item;
+    const applyCursorMeta = (meta) => {
       if (typeof meta?.cursorX === 'number' && typeof meta?.cursorY === 'number') {
         virtualCursorRef.current = { x: meta.cursorX, y: meta.cursorY };
-        setCursorUi({ x: meta.cursorX, y: meta.cursorY });
+        if (!useNativeCursorRef.current) {
+          setCursorUi({ x: meta.cursorX, y: meta.cursorY });
+        }
       }
       if (meta?.cursorShape && meta.cursorShape.png) {
         setCursorShape(meta.cursorShape);
       }
-      // H.264/HEVC or unchanged cursor-only frames carry no image payload.
-      if (!jpegBytes || jpegBytes.byteLength === 0) return;
-      const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
-      const blob = new Blob([jpegBytes], { type: mime });
-      const drawAt = (drawable) => {
-        const dirty = meta?.dirty;
-        // A patch for a different frame size (scale/zoom changed) cannot be
-        // placed yet: resize + clear, then let the following strips fill in.
-        if (dirty && meta?.width > 0 && meta?.height > 0 && (canvas.width !== meta.width || canvas.height !== meta.height)) {
-          canvas.width = meta.width;
-          canvas.height = meta.height;
-          canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-          setCanvasDim({ w: canvas.width, h: canvas.height });
-        }
-        if (
-          dirty &&
-          meta?.width > 0 &&
-          meta?.height > 0 &&
-          canvas.width === meta.width &&
-          canvas.height === meta.height
-        ) {
-          canvas.getContext('2d').drawImage(drawable, dirty.x, dirty.y);
-          return;
-        }
-        if (meta?.roi && meta.fullWidth > 0 && meta.fullHeight > 0) {
-          if (canvas.width !== meta.fullWidth || canvas.height !== meta.fullHeight) {
-            canvas.width = meta.fullWidth;
-            canvas.height = meta.fullHeight;
-            setCanvasDim({ w: canvas.width, h: canvas.height });
-          }
-          canvas.getContext('2d').drawImage(
-            drawable,
-            meta.roi.x * canvas.width,
-            meta.roi.y * canvas.height,
-            meta.roi.w * canvas.width,
-            meta.roi.h * canvas.height,
-          );
-          return;
-        }
-        const targetW = meta?.width || drawable.width;
-        const targetH = meta?.height || drawable.height;
-        if (canvas.width !== targetW || canvas.height !== targetH) {
-          canvas.width = targetW;
-          canvas.height = targetH;
-          setCanvasDim({ w: canvas.width, h: canvas.height });
-        }
-        canvas.getContext('2d').drawImage(drawable, 0, 0);
-      };
+    };
 
-      if (typeof createImageBitmap === 'function') {
-        const bmp = await createImageBitmap(blob);
-        try {
-          drawAt(bmp);
-        } finally {
-          bmp.close();
-        }
-      } else {
-        const url = URL.createObjectURL(blob);
-        try {
-          await new Promise((resolve) => {
-            const img = new Image();
-            img.onload = () => {
-              drawAt(img);
-              resolve();
-            };
-            img.onerror = resolve;
-            img.src = url;
-          });
-        } finally {
-          URL.revokeObjectURL(url);
-        }
+    const drawAt = (meta, drawable) => {
+      const dirty = meta?.dirty;
+      // A patch for a different frame size (scale/zoom changed) cannot be
+      // placed yet: resize + clear, then let the following strips fill in.
+      if (dirty && meta?.width > 0 && meta?.height > 0 && (canvas.width !== meta.width || canvas.height !== meta.height)) {
+        canvas.width = meta.width;
+        canvas.height = meta.height;
+        canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+        setCanvasDim({ w: canvas.width, h: canvas.height });
       }
+      if (
+        dirty &&
+        meta?.width > 0 &&
+        meta?.height > 0 &&
+        canvas.width === meta.width &&
+        canvas.height === meta.height
+      ) {
+        canvas.getContext('2d').drawImage(drawable, dirty.x, dirty.y);
+        return;
+      }
+      if (meta?.roi && meta.fullWidth > 0 && meta.fullHeight > 0) {
+        if (canvas.width !== meta.fullWidth || canvas.height !== meta.fullHeight) {
+          canvas.width = meta.fullWidth;
+          canvas.height = meta.fullHeight;
+          setCanvasDim({ w: canvas.width, h: canvas.height });
+        }
+        canvas.getContext('2d').drawImage(
+          drawable,
+          meta.roi.x * canvas.width,
+          meta.roi.y * canvas.height,
+          meta.roi.w * canvas.width,
+          meta.roi.h * canvas.height,
+        );
+        return;
+      }
+      const targetW = meta?.width || drawable.width;
+      const targetH = meta?.height || drawable.height;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        setCanvasDim({ w: canvas.width, h: canvas.height });
+      }
+      canvas.getContext('2d').drawImage(drawable, 0, 0);
     };
 
     drawingChainRef.current = drawingChainRef.current
       .then(async () => {
+        if (typeof createImageBitmap === 'function') {
+          const decoded = await Promise.all(
+            queued.map(async (item) => {
+              const { meta, jpegBytes } = item;
+              if (!jpegBytes || jpegBytes.byteLength === 0) return { meta, bmp: null };
+              const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
+              try {
+                const bmp = await createImageBitmap(new Blob([jpegBytes], { type: mime }));
+                return { meta, bmp };
+              } catch {
+                return { meta, bmp: null };
+              }
+            }),
+          );
+          try {
+            for (const entry of decoded) {
+              applyCursorMeta(entry.meta);
+              if (entry.bmp) drawAt(entry.meta, entry.bmp);
+            }
+          } finally {
+            for (const entry of decoded) {
+              entry.bmp?.close();
+            }
+          }
+          return;
+        }
         for (const item of queued) {
-          await decodeAndDraw(item);
+          const { meta, jpegBytes } = item;
+          applyCursorMeta(meta);
+          if (!jpegBytes || jpegBytes.byteLength === 0) continue;
+          const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
+          const url = URL.createObjectURL(new Blob([jpegBytes], { type: mime }));
+          try {
+            await new Promise((resolve) => {
+              const img = new Image();
+              img.onload = () => {
+                drawAt(meta, img);
+                resolve();
+              };
+              img.onerror = resolve;
+              img.src = url;
+            });
+          } finally {
+            URL.revokeObjectURL(url);
+          }
         }
       })
       .catch(() => {});
@@ -314,6 +346,26 @@ export function RemoteCanvas({
     return 'left';
   };
 
+  const clearPendingMouseMove = () => {
+    pendingMoveRef.current = null;
+    if (moveFlushTimerRef.current) {
+      window.clearTimeout(moveFlushTimerRef.current);
+      moveFlushTimerRef.current = 0;
+    }
+  };
+
+  const flushPendingRelMove = () => {
+    if (relFlushTimerRef.current) {
+      window.clearTimeout(relFlushTimerRef.current);
+      relFlushTimerRef.current = 0;
+    }
+    const { dx, dy } = relAccumRef.current;
+    if (dx !== 0 || dy !== 0) {
+      relAccumRef.current = { dx: 0, dy: 0 };
+      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move_rel', dx, dy });
+    }
+  };
+
   // Desktop mouse handlers
   const handleMouseMove = (e) => {
     if (!canControl || isTouch) return;
@@ -321,22 +373,44 @@ export function RemoteCanvas({
       const dx = Math.round(e.movementX || 0);
       const dy = Math.round(e.movementY || 0);
       if (dx !== 0 || dy !== 0) {
-        transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move_rel', dx, dy });
+        relAccumRef.current.dx += dx;
+        relAccumRef.current.dy += dy;
+        if (!relFlushTimerRef.current) {
+          relFlushTimerRef.current = window.setTimeout(flushPendingRelMove, 8);
+        }
       }
       return;
     }
+    const pos = clientToNormalized(e.clientX, e.clientY);
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 16) return;
-    lastMoveSentRef.current = now;
-    const { x, y } = clientToNormalized(e.clientX, e.clientY);
-    transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x, y });
+    const elapsed = now - lastMoveSentRef.current;
+    if (elapsed >= 12) {
+      clearPendingMouseMove();
+      lastMoveSentRef.current = now;
+      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: pos.x, y: pos.y });
+      return;
+    }
+    pendingMoveRef.current = pos;
+    if (!moveFlushTimerRef.current) {
+      moveFlushTimerRef.current = window.setTimeout(() => {
+        moveFlushTimerRef.current = 0;
+        const latest = pendingMoveRef.current;
+        pendingMoveRef.current = null;
+        if (latest) {
+          lastMoveSentRef.current = performance.now();
+          transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: latest.x, y: latest.y });
+        }
+      }, Math.max(1, Math.ceil(12 - elapsed)));
+    }
   };
 
   const handleMouseDown = (e) => {
     if (!canControl || isTouch) return;
     // Keep the hidden IME sink focused (do not let the canvas steal focus away).
     e.preventDefault();
+    clearPendingMouseMove();
     if (document.pointerLockElement === canvasRef.current) {
+      flushPendingRelMove();
       transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: buttonName(e.button) });
       return;
     }
@@ -347,7 +421,9 @@ export function RemoteCanvas({
 
   const handleMouseUp = (e) => {
     if (!canControl || isTouch) return;
+    clearPendingMouseMove();
     if (document.pointerLockElement === canvasRef.current) {
+      flushPendingRelMove();
       transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: buttonName(e.button) });
       return;
     }
@@ -400,6 +476,14 @@ export function RemoteCanvas({
 
   useEffect(() => () => {
     clearLongTimer();
+    if (moveFlushTimerRef.current) {
+      window.clearTimeout(moveFlushTimerRef.current);
+      moveFlushTimerRef.current = 0;
+    }
+    if (relFlushTimerRef.current) {
+      window.clearTimeout(relFlushTimerRef.current);
+      relFlushTimerRef.current = 0;
+    }
     if (rippleTimerRef.current) {
       clearTimeout(rippleTimerRef.current);
       rippleTimerRef.current = null;
@@ -874,6 +958,7 @@ export function RemoteCanvas({
   const canvasInlineStyle = {
     ...originalCssStyle,
     ...(sharpenEnabled ? { filter: `url(#${sharpFilterId})` } : null),
+    ...(nativeCursorCss ? { cursor: nativeCursorCss } : null),
   };
 
   return (
@@ -985,7 +1070,7 @@ export function RemoteCanvas({
               if (canvasRefExternal) canvasRefExternal.current = node;
             }}
             tabIndex={0}
-            className={`remote-canvas ${canControl && cursorShape?.png && !isTouch && touchMode !== 'trackpad' ? 'has-remote-cursor' : ''}`}
+            className={`remote-canvas ${canControl && cursorShape?.png && pointerLocked ? 'has-remote-cursor' : ''}`}
             style={canvasInlineStyle}
             onMouseMove={handleMouseMove}
             onMouseDown={handleMouseDown}
@@ -994,7 +1079,7 @@ export function RemoteCanvas({
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
           />
-          {hasFrame && cursorShape?.png && (
+          {hasFrame && cursorShape?.png && !useNativeDesktopCursor && (
             <img
               src={`data:image/png;base64,${cursorShape.png}`}
               alt=""
