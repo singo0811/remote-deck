@@ -214,13 +214,19 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       const id = String(device?.deviceId || '').trim().toUpperCase();
       if (!username || !id) return { ok: false, error: '未登录' };
       const user = state.users[username];
+      const kind = String(device?.kind || 'pc').trim().toLowerCase().slice(0, 16) || 'pc';
+      if (id.startsWith('WEB-') || kind === 'web') {
+        return { ok: true, ignored: true, user: publicUser(user) };
+      }
       user.devices = Array.isArray(user.devices) ? user.devices : [];
       if (!user.devices.includes(id)) user.devices.push(id);
       user.deviceMeta = user.deviceMeta || {};
+      const prev = user.deviceMeta[id] || {};
       user.deviceMeta[id] = {
-        name: String(device.name || '').slice(0, 48),
-        platform: String(device.platform || '').slice(0, 16),
-        kind: String(device.kind || 'pc').slice(0, 16),
+        name: String(device?.name || prev.name || '').slice(0, 48),
+        platform: String(device?.platform || prev.platform || '').slice(0, 16),
+        kind,
+        signedIn: true,
         lastSeenAt: Date.now(),
       };
       scheduleSave();
@@ -228,24 +234,32 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     },
 
     /** Detailed view of an account's machines with liveness. */
-    listDevices(token, isOnline) {
+    listDevices(token, getLiveInfo) {
       const username = verifyToken(token);
       if (!username) return { ok: false, error: '未登录' };
       const user = state.users[username];
       const meta = user.deviceMeta || {};
-      const devices = (user.devices || []).map((id) => {
-        const info = meta[id] || {};
-        const lastSeen = Number(info.lastSeenAt || 0);
+      const devices = [];
+      for (const id of user.devices || []) {
+        const info = meta[id];
+        const lastSeen = Number(info?.lastSeenAt || 0);
+        if (!info || (!info.signedIn && lastSeen <= 0)) continue;
+        const kind = String(info.kind || 'pc').toLowerCase();
+        if (String(id).toUpperCase().startsWith('WEB-') || kind === 'web') continue;
         const fresh = lastSeen > 0 && Date.now() - lastSeen < 120000;
-        return {
+        const live = typeof getLiveInfo === 'function' ? getLiveInfo(id) : false;
+        const liveOnline = typeof live === 'object' && live !== null ? Boolean(live.online) : Boolean(live);
+        const liveName = typeof live === 'object' && live !== null ? String(live.name || '') : '';
+        const livePlatform = typeof live === 'object' && live !== null ? String(live.platform || '') : '';
+        devices.push({
           deviceId: id,
-          name: info.name || id,
-          platform: info.platform || '',
+          name: info.name || liveName || id,
+          platform: info.platform || livePlatform || '',
           kind: info.kind || 'pc',
           lastSeenAt: lastSeen,
-          online: Boolean(isOnline ? isOnline(id) || fresh : fresh),
-        };
-      });
+          online: Boolean(liveOnline || fresh),
+        });
+      }
       return { ok: true, devices };
     },
   };

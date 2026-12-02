@@ -828,7 +828,12 @@ export function createRelayServer(options = {}) {
       if (action === 'devices' && req.method === 'GET') {
         const result = accounts.listDevices(token, (id) => {
           const dev = devices.get(id);
-          return Boolean(dev && dev.controlWs && dev.controlWs.readyState === WebSocket.OPEN);
+          if (!dev) return false;
+          return {
+            online: Boolean(dev.controlWs && dev.controlWs.readyState === WebSocket.OPEN),
+            name: dev.deviceName || '',
+            platform: dev.platform || '',
+          };
         });
         json(result.ok ? 200 : 401, result);
         return;

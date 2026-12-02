@@ -357,6 +357,42 @@ test('Relay /api/devices isolates anonymous callers, bound accounts, and secret-
     const userDevData = await userDevRes.json();
     assert.deepEqual(userDevData.devices.map((d) => d.deviceId), ['RD-8001-0001']);
 
+    // /api/auth/devices ("My Devices") excludes bind-only remote machines and WEB-* entries
+    const acctDevsBefore = await (await fetch(`${relayHttp}/api/auth/devices`, {
+      headers: { authorization: `Bearer ${regData.token}` },
+    })).json();
+    assert.deepEqual(acctDevsBefore.devices, []);
+
+    const webRegRes = await (await fetch(`${relayHttp}/api/auth/device`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${regData.token}`,
+      },
+      body: JSON.stringify({ deviceId: 'WEB-127.0.0.1', name: '网页', platform: 'web', kind: 'web' }),
+    })).json();
+    assert.equal(webRegRes.ok, true);
+    assert.equal(webRegRes.ignored, true);
+
+    const pcRegRes = await (await fetch(`${relayHttp}/api/auth/device`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${regData.token}`,
+      },
+      body: JSON.stringify({ deviceId: 'RD-8001-0001', name: 'My-PC', platform: 'win32', kind: 'pc' }),
+    })).json();
+    assert.equal(pcRegRes.ok, true);
+
+    const acctDevsAfter = await (await fetch(`${relayHttp}/api/auth/devices`, {
+      headers: { authorization: `Bearer ${regData.token}` },
+    })).json();
+    assert.equal(acctDevsAfter.ok, true);
+    assert.equal(acctDevsAfter.devices.length, 1);
+    assert.equal(acctDevsAfter.devices[0].deviceId, 'RD-8001-0001');
+    assert.equal(acctDevsAfter.devices[0].name, 'My-PC');
+    assert.equal(acctDevsAfter.devices[0].online, true);
+
     // 3. Matching X-Relay-Secret sees all connected devices
     const secretDevRes = await fetch(`${relayHttp}/api/devices`, {
       headers: { 'x-relay-secret': relaySecret },
