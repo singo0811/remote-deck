@@ -519,13 +519,12 @@ export function createRelayServer(options = {}) {
     const hapSize = ok ? formatBytesLabel(payload.harmony?.size) : '';
     const hapSha = ok && payload.harmony?.sha256 ? escapeHtml(payload.harmony.sha256) : '';
     const notes = ok && payload.notes ? escapeHtml(payload.notes) : '';
-    const githubUrl = escapeHtml(payload?.releaseUrl || `https://github.com/${githubRepo}/releases`);
     return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RemoteDeck 国内直连下载</title>
+  <title>RemoteDeck 客户端下载</title>
   <style>
     body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f4f6f9;color:#111827;margin:0;padding:32px 16px;}
     .card{max-width:680px;margin:0 auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 8px 30px rgba(15,23,42,.08);}
@@ -538,14 +537,12 @@ export function createRelayServer(options = {}) {
     .btn:hover{background:#1d4ed8;}
     .meta{font-size:12px;color:#6b7280;word-break:break-all;}
     pre{background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;padding:12px;white-space:pre-wrap;font-size:13px;line-height:1.5;overflow:auto;}
-    .foot{margin-top:16px;font-size:13px;color:#6b7280;}
-    .foot a{color:#2563eb;text-decoration:none;}
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>RemoteDeck 官方直连下载 ${version ? `(v${version})` : ''}</h1>
-    <p class="sub">免加速国内节点直连下载，被控端与控制端电脑建议保持同版本。</p>
+    <h1>RemoteDeck 客户端下载 ${version ? `(v${version})` : ''}</h1>
+    <p class="sub">请下载安装最新版本，建议被控端与控制端保持同一版本。</p>
     ${ok ? `
     <div class="row">
       <div class="box">
@@ -560,8 +557,7 @@ export function createRelayServer(options = {}) {
       </div>
     </div>
     ${notes ? `<h3>更新说明</h3><pre>${notes}</pre>` : ''}
-    ` : '<p>暂未获取到版本清单，请稍后重试或访问 GitHub Releases。</p>'}
-    <div class="foot">备用地址：<a href="${githubUrl}" target="_blank" rel="noreferrer">${githubUrl}</a></div>
+    ` : '<p>暂未获取到版本信息，请稍后重试。</p>'}
   </div>
 </body>
 </html>`;

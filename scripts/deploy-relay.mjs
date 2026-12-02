@@ -1,14 +1,13 @@
 /**
  * Deploy relay-server / shared / web/dist and sync local release artifacts
- * to the domestic relay server so users without a VPN can check & download updates.
+ * to the relay server for update checking and installer delivery.
  *
  * Usage:
- *   node scripts/deploy-relay.mjs [--skip-code] [--skip-assets] [--host 192.140.176.253]
+ *   node scripts/deploy-relay.mjs --host <server-host> [--key <ssh-key>] [--domain <domain>] [--skip-code] [--skip-assets]
  */
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,11 +16,11 @@ const repoRoot = path.resolve(__dirname, '..');
 
 function parseArgs(argv) {
   const opts = {
-    host: process.env.RELAY_SSH_HOST || '192.140.176.253',
+    host: process.env.RELAY_SSH_HOST || '',
     user: process.env.RELAY_SSH_USER || 'root',
-    key: process.env.RELAY_SSH_KEY || path.join(os.homedir(), '.ssh', 'remotedeck_deploy'),
+    key: process.env.RELAY_SSH_KEY || '',
     appDir: process.env.RELAY_APP_DIR || '/opt/remotedeck-relay',
-    domain: process.env.RELAY_DOMAIN || 'miaosizhineng.online',
+    domain: process.env.RELAY_DOMAIN || '',
     service: process.env.RELAY_SERVICE || 'remotedeck-relay',
     skipCode: false,
     skipAssets: false,
@@ -69,6 +68,9 @@ async function listRelativeFiles(relDir) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (!opts.host) {
+    throw new Error('Missing relay host. Pass --host <host> or set RELAY_SSH_HOST.');
+  }
   const sshBase = buildSshBaseArgs(opts);
   const target = `${opts.user}@${opts.host}`;
   const appDir = opts.appDir.replace(/\/+$/, '');
@@ -182,11 +184,11 @@ async function main() {
           `curl -fsS "http://127.0.0.1:19600/api/updates/latest" | head -c 500`,
         ].join(' && '),
       ],
-      `Activating ${tag} on ${opts.domain}`,
+      `Activating ${tag} on ${opts.domain || opts.host}`,
     );
   }
 
-  console.log(`\nRelay deploy/sync complete (${opts.domain}).`);
+  console.log(`\nRelay deploy/sync complete (${opts.domain || opts.host}).`);
 }
 
 main().catch((err) => {

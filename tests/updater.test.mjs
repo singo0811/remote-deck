@@ -499,7 +499,7 @@ test('relay update mirror rewrites URLs, caches pull-through assets, serves HEAD
           harmonyAsset: 'RemoteDeck-1.2.4-harmony.hap',
           harmonySize: hapPayload.length,
           harmonySha256: hapSha,
-          notes: '免加速国内镜像测试',
+          notes: '修复已知问题，提升稳定性',
         }),
       );
       return;
@@ -559,6 +559,9 @@ test('relay update mirror rewrites URLs, caches pull-through assets, serves HEAD
   assert.ok(dlHtml.includes('v1.2.4'));
   assert.ok(dlHtml.includes('/api/updates/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe'));
   assert.equal(dlHtml.includes('·'), false);
+  assert.equal(dlHtml.toUpperCase().includes('VPN'), false);
+  assert.equal(dlHtml.includes('免加速'), false);
+  assert.equal(dlHtml.toLowerCase().includes('github.com'), false);
 
   // 3. Invalid traversal / disallowed filenames return HTTP 400
   const bad1 = await fetch(`${relayBase}/api/updates/download/v1.2.4/..%2Fsecret`);
