@@ -1696,6 +1696,7 @@ export class HostAgent {
     }
     const opts = { handshakeTimeout: 12000, ...(secure ? { agent: this.relayAgent } : {}) };
     const ws = new WebSocket(target, opts);
+    ws.lastServerActivityAt = Date.now();
     if (role === 'primary' || !this.relayWs) this.relayWs = ws;
     if (!this.relaySockets) this.relaySockets = new Set();
     this.relaySockets.add(ws);
@@ -1705,7 +1706,15 @@ export class HostAgent {
       try { ws.terminate?.(); } catch {}
     };
 
+    ws.on('pong', () => {
+      ws.lastServerActivityAt = Date.now();
+    });
+    ws.on('ping', () => {
+      ws.lastServerActivityAt = Date.now();
+    });
+
     ws.on('open', () => {
+      ws.lastServerActivityAt = Date.now();
       // Another socket already won: drop this one.
       if (this.relayConnected && this.relayWs !== ws) {
         retire();
@@ -1736,6 +1745,7 @@ export class HostAgent {
     });
 
     ws.on('message', (data, isBinary) => {
+      ws.lastServerActivityAt = Date.now();
       if (isBinary) return;
       let msg;
       try {
@@ -1770,7 +1780,14 @@ export class HostAgent {
       }
 
       if (msg.type === MSG.PEER_LEFT && msg.sessionId) {
-        this.#closeRtcPeer(msg.sessionId);
+        const entry = this.rtcPeers.get(msg.sessionId);
+        const rtcHealthy = Boolean(
+          entry &&
+          (entry.controlDc?.readyState === 'open' || entry.pc?.connectionState === 'connected')
+        );
+        if (!rtcHealthy) {
+          this.#closeRtcPeer(msg.sessionId);
+        }
       }
     });
 
@@ -1811,41 +1828,86 @@ export class HostAgent {
   }
 
   #sendHeartbeat() {
-    if (this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
-      this.relayWs.send(JSON.stringify({
+    const ws = this.relayWs;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      if (Date.now() - (ws.lastServerActivityAt || 0) > 55000) {
+        try {
+          ws.terminate();
+        } catch {}
+        return;
+      }
+      ws.send(JSON.stringify({
         type: MSG.AGENT_HEARTBEAT,
+        ts: Date.now(),
         displays: this.displays,
         lanEndpoints: this.getLanEndpoints(),
         tunnelUrl: this.tunnelUrl,
       }));
+      try {
+        ws.ping?.();
+      } catch {}
     }
   }
 
   #handleRelaySessionRequest(sessionId, iceServers) {
-    // 1. Open dedicated relay session data WebSocket for seamless fallback
+    // 1. Prepare WebRTC PeerConnection for P2P upgrade first so sessionWs open can coordinate cleanly
+    const entry = this.#prepareRtcPeer(sessionId, iceServers);
+
+    // 2. Open dedicated relay session data WebSocket for seamless fallback
     const u = new URL(normalizeRelayWsUrl(this.relayUrl));
     u.searchParams.set('role', 'agent-session');
     u.searchParams.set('sessionId', sessionId);
     u.searchParams.set('deviceId', this.deviceId);
     u.searchParams.set('token', this.sessionBindSecret);
 
-    const sessionWs = new WebSocket(u.toString());
+    const sessionUrl = u.toString();
+    const secure = sessionUrl.startsWith('wss:');
+    if (secure && !this.relayAgent) {
+      this.relayAgent = new https.Agent({ maxVersion: 'TLSv1.2', keepAlive: false });
+    }
+    const sessionWs = new WebSocket(sessionUrl, {
+      handshakeTimeout: 12000,
+      ...(secure && this.relayAgent ? { agent: this.relayAgent } : {}),
+    });
     sessionWs.on('open', () => {
-      const entry = this.rtcPeers.get(sessionId);
-      if (entry) entry.relaySession = this.#attachSession(wrapWsTransport(sessionWs, 'relay'), sessionWs);
-      else this.#attachSession(wrapWsTransport(sessionWs, 'relay'), sessionWs);
+      const session = this.#attachSession(wrapWsTransport(sessionWs, 'relay'), sessionWs, {
+        onAuthenticated: () => {
+          if (entry?.rtcAuthed) {
+            session.markSuperseded?.();
+          }
+        },
+        onResumeFromSuperseded: () => {
+          if (entry?.rtcSession) {
+            const dead = entry.rtcSession;
+            entry.rtcSession = null;
+            dead.dispose();
+          }
+          this.#closeRtcPeer(sessionId);
+        },
+      });
+      if (entry) {
+        entry.relaySession = session;
+        if (entry.rtcAuthed) {
+          session.markSuperseded?.();
+        }
+      }
     });
     sessionWs.on('error', () => {});
-
-    // 2. Prepare WebRTC PeerConnection for P2P upgrade
-    this.#prepareRtcPeer(sessionId, iceServers);
   }
 
   #prepareRtcPeer(sessionId, iceServers) {
     this.#closeRtcPeer(sessionId);
     try {
       const pc = new RTCPeerConnection({ iceServers, maxMessageSize: 262144 });
-      const entry = { pc, pendingCandidates: [] };
+      const entry = {
+        pc,
+        pendingCandidates: [],
+        sessionId,
+        controlDc: null,
+        rtcSession: null,
+        rtcAuthed: false,
+        relaySession: null,
+      };
       this.rtcPeers.set(sessionId, entry);
 
       pc.onicecandidate = (ev) => {
@@ -1877,11 +1939,15 @@ export class HostAgent {
 
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          this.#closeRtcPeer(sessionId);
+          if (this.rtcPeers.get(sessionId) === entry) {
+            this.#closeRtcPeer(sessionId);
+          }
         }
       };
+      return entry;
     } catch {
       // WebRTC unavailable; relay WS still serves the session
+      return null;
     }
   }
 
@@ -1927,8 +1993,8 @@ export class HostAgent {
     } catch {}
   }
 
-  #attachSession(transport, ws) {
-    const session = this.#createSessionController(transport);
+  #attachSession(transport, ws, opts = {}) {
+    const session = this.#createSessionController(transport, opts);
     ws.on('message', (data, isBinary) => {
       session.handleIncoming(data, isBinary);
     });
@@ -1940,11 +2006,14 @@ export class HostAgent {
 
   #attachDataChannelSession(transport, dc, entry) {
     const dcAssembler = new DcMessageAssembler();
+    entry.controlDc = dc;
     const session = this.#createSessionController(transport, {
       onAuthenticated: () => {
+        entry.rtcAuthed = true;
         entry.relaySession?.markSuperseded?.();
       },
     });
+    entry.rtcSession = session;
     let videoDc;
     let receiverReady = false;
     const activateVideo = () => {
@@ -1989,8 +2058,14 @@ export class HostAgent {
       }
       session.handleIncoming(raw, true);
     };
-    dc.onclose = () => session.dispose();
-    dc.onerror = () => session.dispose();
+    const onDcEnd = () => {
+      session.dispose();
+      if (this.rtcPeers.get(entry.sessionId) === entry) {
+        this.#closeRtcPeer(entry.sessionId);
+      }
+    };
+    dc.onclose = onDcEnd;
+    dc.onerror = onDcEnd;
     session.start();
   }
 
@@ -2065,6 +2140,12 @@ export class HostAgent {
         this.clipboardWatchers.delete(session);
         this.#syncAudioStream();
         this.#syncClipboardWatch();
+        this.#notifyStatus();
+      },
+      clearSuperseded: () => {
+        if (!superseded) return;
+        superseded = false;
+        opts.onResumeFromSuperseded?.();
         this.#notifyStatus();
       },
       requestVideoKey: () => {
@@ -2838,6 +2919,9 @@ export class HostAgent {
         }
         case MSG.SCREEN_START: {
           if (!this.permissions.view) return;
+          if (superseded) {
+            session.clearSuperseded();
+          }
           if (typeof msg.displayId === 'number') streamConfig.displayId = msg.displayId;
           if (typeof msg.fps === 'number') streamConfig.fps = msg.fps;
           if (typeof msg.scale === 'number') streamConfig.scale = msg.scale;
@@ -2866,10 +2950,6 @@ export class HostAgent {
           refinePending = false;
           forceKeyPending = true;
           videoKickFrames = Math.max(videoKickFrames, 3);
-          if (superseded) {
-            superseded = false;
-            this.#notifyStatus();
-          }
           if (!streaming) {
             streaming = true;
             startPacer();

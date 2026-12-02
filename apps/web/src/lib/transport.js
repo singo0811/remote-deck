@@ -71,6 +71,9 @@ export class RemoteTransport {
     this.reconnectTimer = null;
     this.reconnectAttempt = 0;
     this.lastScreenSeq = -1;
+    this.relayBackupChannel = null;
+    this.signalingKeepaliveTimer = null;
+    this.lastRxAt = 0;
   }
 
   emitStatus(status, detail = '') {
@@ -375,6 +378,9 @@ export class RemoteTransport {
 
       ws.onclose = () => {
         if (!settled) fail(new Error('服务器连接提前关闭'));
+        if (this.relayBackupChannel?.ws === ws) {
+          this.relayBackupChannel = null;
+        }
         if (this.activeChannel?.ws === ws && !this.closed) {
           this.#handleUnexpectedDrop('连接已断开');
         }
@@ -459,8 +465,8 @@ export class RemoteTransport {
           return;
         }
 
-        if (msg.type === MSG.AUTH_OK && !this.activeChannel) {
-          this.#activateChannel({
+        if (msg.type === MSG.AUTH_OK) {
+          const relayChannel = {
             kind: 'relay',
             ws,
             authInfo: msg,
@@ -468,15 +474,29 @@ export class RemoteTransport {
             sendBinary: (u8) => ws.send(u8),
             bufferedAmount: () => ws.bufferedAmount || 0,
             close: () => ws.close(),
-          });
-          settled = true;
-          resolve();
+          };
+          this.relayBackupChannel = relayChannel;
+          if (!this.activeChannel) {
+            this.#activateChannel(relayChannel);
+            settled = true;
+            resolve();
+          }
           return;
         }
 
         if (msg.type === MSG.AUTH_ERROR && !this.activeChannel) {
           fail(new Error(msg.error || '密码错误'));
           try { ws.close(); } catch {}
+          return;
+        }
+
+        if (msg.type === MSG.PEER_LEFT) {
+          if (this.relayBackupChannel?.ws === ws) {
+            this.relayBackupChannel = null;
+          }
+          if (this.activeChannel?.ws === ws && !this.closed) {
+            this.#handleUnexpectedDrop('远端连接已中断');
+          }
           return;
         }
 
@@ -503,6 +523,16 @@ export class RemoteTransport {
             type: MSG.RTC_ICE,
             candidate: ev.candidate,
           }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (
+          (pc.connectionState === 'failed' || pc.connectionState === 'closed') &&
+          this.activeChannel?.dc === dc &&
+          !this.closed
+        ) {
+          this.#handleChannelDrop(this.activeChannel, 'P2P 连接已中断');
         }
       };
 
@@ -638,10 +668,13 @@ export class RemoteTransport {
   #activateChannel(channel, isUpgrade = false) {
     this.activeChannel = channel;
     this.lastScreenSeq = -1;
+    this.lastRxAt = performance.now();
     this.sessionInfo = channel.authInfo;
     this.wasAuthenticated = true;
     this.reconnectAttempt = 0;
     clearTimeout(this.reconnectTimer);
+    clearInterval(this.signalingKeepaliveTimer);
+    this.signalingKeepaliveTimer = null;
 
     if (channel.ws && channel.ws !== this.signalingWs) {
       channel.ws.onmessage = (ev) => {
@@ -663,15 +696,58 @@ export class RemoteTransport {
     if (channel.dc) {
       channel.dc.onclose = () => {
         if (this.activeChannel === channel && !this.closed) {
-          this.#handleUnexpectedDrop('连接已断开');
+          this.#handleChannelDrop(channel, '连接已断开');
         }
       };
+    }
+
+    if (channel.kind === 'webrtc' && this.signalingWs) {
+      this.signalingKeepaliveTimer = setInterval(() => {
+        const sws = this.signalingWs;
+        if (this.closed || this.activeChannel?.kind !== 'webrtc' || !sws) {
+          clearInterval(this.signalingKeepaliveTimer);
+          this.signalingKeepaliveTimer = null;
+          return;
+        }
+        if (sws.readyState === WebSocket.OPEN) {
+          try {
+            sws.send(JSON.stringify({ type: MSG.PING, ts: performance.now() }));
+          } catch {}
+        }
+      }, 15000);
+      this.signalingKeepaliveTimer.unref?.();
     }
 
     this.#startTelemetry();
     this.handlers.onAuthenticated?.(channel.authInfo, channel.kind);
     if (isUpgrade) this.handlers.onChannelUpgrade?.(channel.kind);
     this.emitStatus('connected', channel.kind);
+  }
+
+  #handleChannelDrop(channel, reason) {
+    if (this.activeChannel !== channel || this.closed) return;
+    if (
+      channel.kind === 'webrtc' &&
+      this.relayBackupChannel &&
+      this.relayBackupChannel.ws === this.signalingWs &&
+      this.relayBackupChannel.ws?.readyState === WebSocket.OPEN
+    ) {
+      this.activeChannel = null;
+      if (this.rtcDc) {
+        this.rtcDc.onclose = null;
+        try { this.rtcDc.close(); } catch {}
+        this.rtcDc = null;
+      }
+      if (this.rtcPc) {
+        this.rtcPc.onconnectionstatechange = null;
+        try { this.rtcPc.close(); } catch {}
+        this.rtcPc = null;
+      }
+      this.handlers.onVideoDiscontinuity?.();
+      this.#activateChannel(this.relayBackupChannel, true);
+      return;
+    }
+    this.#handleUnexpectedDrop(reason);
   }
 
   #handleUnexpectedDrop(reason) {
@@ -685,20 +761,25 @@ export class RemoteTransport {
 
   #scheduleReconnect() {
     if (this.closed || !this.lastConnectArgs) return;
-    if (this.reconnectAttempt >= 5) {
+    if (this.reconnectAttempt >= 8) {
       this.wasAuthenticated = false;
       this.emitStatus('disconnected', '多次重连失败，请重新连接');
       return;
     }
     this.reconnectAttempt += 1;
     const delay = Math.min(8000, 1200 * this.reconnectAttempt);
-    this.emitStatus('reconnecting', `连接波动，正在自动重连 (${this.reconnectAttempt}/5)...`);
+    this.emitStatus('reconnecting', `连接波动，正在自动重连 (${this.reconnectAttempt}/8)...`);
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(async () => {
       if (this.closed || !this.lastConnectArgs) return;
       try {
         await this.#connectAttempt(this.lastConnectArgs, true);
-      } catch {
+      } catch (err) {
+        if (isAuthFailure(err)) {
+          this.wasAuthenticated = false;
+          this.emitStatus('disconnected', err?.message || '密码校验失败');
+          return;
+        }
         if (!this.closed) {
           this.#scheduleReconnect();
         }
@@ -710,6 +791,11 @@ export class RemoteTransport {
     clearInterval(this.pingTimer);
     clearInterval(this.statsTimer);
     this.pingTimer = setInterval(() => {
+      const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (!hidden && this.activeChannel && this.lastRxAt > 0 && performance.now() - this.lastRxAt > 20000) {
+        this.#handleChannelDrop(this.activeChannel, '连接心跳超时');
+        return;
+      }
       this.sendJson({ type: MSG.PING, ts: performance.now(), rttMs: this.rttMs });
     }, 2000);
     this.sendJson({ type: MSG.PING, ts: performance.now(), rttMs: this.rttMs });
@@ -727,6 +813,7 @@ export class RemoteTransport {
   }
 
   #handleControlMessage(msg) {
+    this.lastRxAt = performance.now();
     if (msg.type === MSG.PONG && typeof msg.ts === 'number') {
       this.rttMs = Math.max(1, Math.round(performance.now() - msg.ts));
       return;
@@ -735,6 +822,7 @@ export class RemoteTransport {
   }
 
   #handleBinary(raw, onlyKind, ignoredKind) {
+    this.lastRxAt = performance.now();
     try {
       const env = decodeBinaryEnvelope(raw);
       if ((onlyKind !== undefined && env.kind !== onlyKind) || env.kind === ignoredKind) return;
@@ -773,6 +861,9 @@ export class RemoteTransport {
     }
     clearInterval(this.pingTimer);
     clearInterval(this.statsTimer);
+    clearInterval(this.signalingKeepaliveTimer);
+    this.signalingKeepaliveTimer = null;
+    this.relayBackupChannel = null;
     if (this.activeChannel) {
       try { this.activeChannel.close(); } catch {}
       this.activeChannel = null;

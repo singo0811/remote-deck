@@ -288,7 +288,9 @@ export function SessionWorkspace({
         onStateChange?.(tabId, { rttMs: stats.rttMs, channel: stats.channel });
       },
       onChannelUpgrade: (channel) => {
-        notify(`链路已升级为 ${channel === 'webrtc' ? 'WebRTC P2P' : channel}`);
+        if (channel === 'webrtc') notify('链路已升级为 WebRTC P2P');
+        else if (channel === 'relay') notify('P2P 波动，已平滑切回中继通道');
+        else notify(`链路已切换为 ${channel}`);
       },
       onVideoDiscontinuity: () => videoRef.current?.reset(),
       onAuthenticated: (authInfo, channel) => {
@@ -541,6 +543,9 @@ export function SessionWorkspace({
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible' && transportRef.current?.activeChannel) {
+        if (typeof performance !== 'undefined') {
+          transportRef.current.lastRxAt = performance.now();
+        }
         transportRef.current.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
       }
     };

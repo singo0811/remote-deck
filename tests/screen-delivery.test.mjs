@@ -484,3 +484,211 @@ test('HostAgent keeps JPEG dirty-rect lastHash intact under moderate buffer pres
     await agent.stop();
   }
 });
+
+test('Relay sends WebSocket ping frames and returns MSG.PONG ACK on AGENT_HEARTBEAT', { timeout: 10_000 }, async () => {
+  const relay = createRelayServer({ port: 0, host: '127.0.0.1', wsPingIntervalMs: 60 });
+  const { port } = await relay.start();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+
+  try {
+    let pingCount = 0;
+    const messages = [];
+    ws.on('ping', () => {
+      pingCount += 1;
+    });
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) messages.push(JSON.parse(data.toString('utf8')));
+    });
+
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+
+    ws.send(JSON.stringify({ type: MSG.AGENT_REGISTER, deviceId: 'RD-PING-0001', deviceName: 'ping-test' }));
+    const deadline = Date.now() + 3_000;
+    while (!messages.some((m) => m.type === MSG.AGENT_REGISTERED) || pingCount < 2) {
+      assert.ok(Date.now() < deadline, 'did not receive AGENT_REGISTERED and >= 2 server pings');
+      await delay(25);
+    }
+
+    ws.send(JSON.stringify({ type: MSG.AGENT_HEARTBEAT, ts: 424242, displays: [], lanEndpoints: [] }));
+    const pongDeadline = Date.now() + 2_000;
+    while (!messages.some((m) => m.type === MSG.PONG && m.ts === 424242)) {
+      assert.ok(Date.now() < pongDeadline, 'did not receive MSG.PONG ACK for AGENT_HEARTBEAT');
+      await delay(20);
+    }
+    const pong = messages.find((m) => m.type === MSG.PONG && m.ts === 424242);
+    assert.ok(typeof pong.serverTs === 'number');
+  } finally {
+    ws.close();
+    await relay.stop();
+  }
+});
+
+test('Signaling WebSocket close (PEER_LEFT) does not kill an active healthy WebRTC P2P session', { timeout: 25_000 }, async (t) => {
+  const prevRtc = globalThis.RTCPeerConnection;
+  class CleanPeer extends RTCPeerConnection {
+    constructor() {
+      super({ iceServers: [] });
+    }
+  }
+  globalThis.RTCPeerConnection = CleanPeer;
+  t.after(() => { globalThis.RTCPeerConnection = prevRtc; });
+
+  const relay = createRelayServer({ port: 0, host: '127.0.0.1', iceServers: [] });
+  const { port } = await relay.start();
+  const serverUrl = `ws://127.0.0.1:${port}/ws`;
+  const pin = 'P2PKEEP1';
+  const deviceId = 'RD-7171-7171';
+  const agent = new HostAgent({ lanPort: 0, lanHost: '127.0.0.1', discoveryPort: 0, relayUrl: serverUrl, deviceId, pin });
+  agent.getLanEndpoints = () => [];
+  agent.native.getSysInfo = async () => ({
+    elevated: false,
+    videoEncoder: true,
+    videoCapabilities: { h264: true, hevc: false, chroma444: false },
+  });
+  agent.native.listDisplays = async () => [{ id: 0, width: 1280, height: 720, primary: true }];
+
+  const statuses = [];
+  const videoFrames = [];
+  const transport = new RemoteTransport({
+    onStatus: ({ status }) => statuses.push(status),
+    onAuthenticated: (_auth, channel) => {
+      if (channel === 'webrtc') {
+        transport.sendJson({ type: MSG.SCREEN_START, codec: 'h264' });
+      }
+    },
+    onVideoFrame: (meta, bytes) => videoFrames.push({ meta, bytes: Uint8Array.from(bytes) }),
+  });
+
+  async function waitFor(condition, message) {
+    const deadline = Date.now() + 15_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, message);
+      await delay(25);
+    }
+  }
+
+  try {
+    agent.captureBridge = {
+      captureFrame: async () => {
+        await delay(25);
+        return { meta: { video: true, unchanged: true } };
+      },
+    };
+    await agent.start();
+    await waitFor(() => agent.relayConnected, 'host did not register');
+    await transport.connect({ mode: 'relay', serverUrl, deviceId, pin });
+    await waitFor(
+      () => transport.activeChannel?.kind === 'webrtc' && agent.videoOwner?.videoTransport?.isOpen(),
+      'did not upgrade to WebRTC',
+    );
+
+    // Drop signaling WS to simulate NAT/proxy idle eviction while WebRTC is live.
+    const oldSig = transport.signalingWs;
+    oldSig.close();
+    await waitFor(() => oldSig.readyState === WebSocket.CLOSED, 'signaling socket did not close');
+    await delay(200);
+
+    // WebRTC P2P must remain active and keep delivering video frames without reconnecting.
+    assert.equal(transport.activeChannel?.kind, 'webrtc');
+    assert.equal(statuses.includes('reconnecting'), false);
+    assert.equal(statuses.includes('disconnected'), false);
+
+    agent.native.emit('video_packet', { meta: { key: true, seq: 11 }, data: Uint8Array.of(9, 8, 7, 6) });
+    await waitFor(() => videoFrames.length >= 1, 'WebRTC stopped delivering video after signaling drop');
+    assert.deepEqual(videoFrames[0].bytes, Uint8Array.of(9, 8, 7, 6));
+    assert.equal(agent.getHostStatus().activeSessions, 1);
+  } finally {
+    transport.disconnect();
+    await agent.stop();
+    await relay.stop();
+  }
+});
+
+test('WebRTC drop falls back seamlessly to open Relay channel without reconnecting or double-counting', { timeout: 25_000 }, async (t) => {
+  const prevRtc = globalThis.RTCPeerConnection;
+  class CleanPeer extends RTCPeerConnection {
+    constructor() {
+      super({ iceServers: [] });
+    }
+  }
+  globalThis.RTCPeerConnection = CleanPeer;
+  t.after(() => { globalThis.RTCPeerConnection = prevRtc; });
+
+  const relay = createRelayServer({ port: 0, host: '127.0.0.1', iceServers: [] });
+  const { port } = await relay.start();
+  const serverUrl = `ws://127.0.0.1:${port}/ws`;
+  const pin = 'FALLBACK';
+  const deviceId = 'RD-7272-7272';
+  const agent = new HostAgent({ lanPort: 0, lanHost: '127.0.0.1', discoveryPort: 0, relayUrl: serverUrl, deviceId, pin });
+  agent.getLanEndpoints = () => [];
+  agent.native.getSysInfo = async () => ({
+    elevated: false,
+    videoEncoder: false,
+    videoCapabilities: { h264: false, hevc: false, chroma444: false },
+  });
+  agent.native.listDisplays = async () => [{ id: 0, width: 1280, height: 720, primary: true }];
+
+  const statuses = [];
+  const upgrades = [];
+  const receivedFrames = [];
+  let seqNum = 0;
+
+  const transport = new RemoteTransport({
+    onStatus: ({ status }) => statuses.push(status),
+    onChannelUpgrade: (ch) => upgrades.push(ch),
+    onAuthenticated: () => {
+      transport.sendJson({ type: MSG.SCREEN_START, codec: 'jpeg', allowDirty: false, fps: 24, quality: 80 });
+    },
+    onScreenFrame: (meta, bytes) => {
+      receivedFrames.push({ channel: transport.activeChannel?.kind, meta, len: bytes.byteLength });
+    },
+  });
+
+  async function waitFor(condition, message) {
+    const deadline = Date.now() + 15_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, message);
+      await delay(25);
+    }
+  }
+
+  try {
+    agent.captureBridge = {
+      captureFrame: async (req) => {
+        seqNum += 1;
+        await delay(20);
+        return {
+          meta: { width: 1280, height: 720, seq: req.seq, hash: `f-${seqNum}` },
+          jpeg: Buffer.from([0xff, 0xd8, seqNum & 0xff, 0xd9]),
+        };
+      },
+    };
+    await agent.start();
+    await waitFor(() => agent.relayConnected, 'host did not register');
+    await transport.connect({ mode: 'relay', serverUrl, deviceId, pin });
+    await waitFor(
+      () => transport.activeChannel?.kind === 'webrtc' && receivedFrames.some((f) => f.channel === 'webrtc'),
+      'did not upgrade to WebRTC and receive frames',
+    );
+
+    const beforeCount = receivedFrames.length;
+    // Close WebRTC DataChannel while signalingWs backup Relay channel stays open.
+    transport.rtcDc.close();
+
+    await waitFor(
+      () => transport.activeChannel?.kind === 'relay' && receivedFrames.slice(beforeCount).some((f) => f.channel === 'relay'),
+      'did not seamlessly fall back to Relay and resume frames',
+    );
+    assert.deepEqual(upgrades, ['webrtc', 'relay']);
+    assert.equal(statuses.includes('reconnecting'), false);
+    assert.equal(statuses.includes('disconnected'), false);
+    assert.equal(agent.getHostStatus().activeSessions, 1);
+  } finally {
+    transport.disconnect();
+    await agent.stop();
+    await relay.stop();
+  }
+});

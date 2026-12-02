@@ -54,6 +54,7 @@ export function createRelayServer(options = {}) {
   const githubReleaseBase = String(options.githubReleaseBase ?? 'https://github.com').replace(/\/+$/, '');
   const updatesFetchImpl = options.updatesFetchImpl ?? fetch;
   const updatesCacheTtlMs = Number(options.updatesCacheTtlMs ?? 300000);
+  const wsPingIntervalMs = Number(options.wsPingIntervalMs ?? 20000);
   const resolvedDataDir = String(options.dataDir ?? process.env.RELAY_DATA_DIR ?? '').trim();
   const releasesDir = options.releasesDir
     ? path.resolve(options.releasesDir)
@@ -65,6 +66,7 @@ export function createRelayServer(options = {}) {
   let updatesCache = null;
   let updatesCacheAt = 0;
   let upstreamRefreshPromise = null;
+  let wsHeartbeatTimer = null;
   const serverAbort = new AbortController();
 
   function resolveRequestOrigin(req) {
@@ -976,6 +978,10 @@ export function createRelayServer(options = {}) {
   }
 
   wss.on('connection', (ws, _req, url) => {
+    ws.missedPongs = 0;
+    ws.on('pong', () => {
+      ws.missedPongs = 0;
+    });
     const roleParam = url.searchParams.get('role');
     const sessionParam = url.searchParams.get('sessionId');
     const deviceParam = url.searchParams.get('deviceId');
@@ -1004,6 +1010,7 @@ export function createRelayServer(options = {}) {
       sendJson(sess.controllerWs, { type: MSG.RELAY_READY, sessionId: sessionParam });
 
       ws.on('message', (data, isBinary) => {
+        ws.missedPongs = 0;
         if (sess.controllerWs && sess.controllerWs.readyState === WebSocket.OPEN) {
           sess.controllerWs.send(data, { binary: isBinary });
         }
@@ -1020,6 +1027,7 @@ export function createRelayServer(options = {}) {
     let boundControllerSessionId = null;
 
     ws.on('message', (data, isBinary) => {
+      ws.missedPongs = 0;
       if (boundControllerSessionId) {
         const sess = sessions.get(boundControllerSessionId);
         if (!sess) return;
@@ -1109,6 +1117,11 @@ export function createRelayServer(options = {}) {
           if (Array.isArray(msg.lanEndpoints)) dev.lanEndpoints = msg.lanEndpoints;
           if (msg.tunnelUrl !== undefined) dev.tunnelUrl = msg.tunnelUrl;
         }
+        sendJson(ws, {
+          type: MSG.PONG,
+          ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+          serverTs: Date.now(),
+        });
         return;
       }
 
@@ -1198,6 +1211,24 @@ export function createRelayServer(options = {}) {
           resolve();
         });
       });
+      if (wsPingIntervalMs > 0 && !wsHeartbeatTimer) {
+        wsHeartbeatTimer = setInterval(() => {
+          for (const client of wss.clients) {
+            if (client.readyState !== WebSocket.OPEN) continue;
+            client.missedPongs = (client.missedPongs || 0) + 1;
+            if (client.missedPongs > 3) {
+              try {
+                client.terminate();
+              } catch {}
+              continue;
+            }
+            try {
+              client.ping();
+            } catch {}
+          }
+        }, wsPingIntervalMs);
+        wsHeartbeatTimer.unref?.();
+      }
       const addr = httpServer.address();
       const boundPort = typeof addr === 'object' && addr ? addr.port : port;
       // A relay without a shared secret accepts any agent that registers, so a
@@ -1221,6 +1252,10 @@ export function createRelayServer(options = {}) {
       };
     },
     async stop() {
+      if (wsHeartbeatTimer) {
+        clearInterval(wsHeartbeatTimer);
+        wsHeartbeatTimer = null;
+      }
       serverAbort.abort(new Error('server stopped'));
       for (const client of wss.clients) {
         client.close(1001, 'server shutting down');
