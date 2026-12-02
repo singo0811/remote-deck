@@ -75,3 +75,19 @@ test('built web bundle ships separate-cursor, pointer-lock, drag-drop upload and
     assert.ok(css.includes(cls), `app.css is missing: ${cls}`);
   }
 });
+
+test('built web bundle enforces Scheme 2 device tabs, stops auto-binding, and styles phone mirror status cleanly', async () => {
+  const js = await fs.readFile(path.join(distDir, 'app.js'), 'utf8');
+  const decodedJs = js.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const css = await fs.readFile(path.join(distDir, 'app.css'), 'utf8');
+
+  for (const label of ['我的设备', '最近连接', '常用设备', '附近设备']) {
+    assert.ok(decodedJs.includes(label), `app.js is missing Scheme 2 category: ${label}`);
+  }
+  assert.equal(js.includes('onBindAccount'), false, 'app.js must not auto-bind connected devices via onBindAccount');
+  assert.equal(js.includes('bindAccountDevice'), false, 'app.js must not reference bindAccountDevice');
+
+  for (const cls of ['.rd-phone-hint-badge', '.rd-phone-status-pill']) {
+    assert.ok(css.includes(cls), `app.css is missing: ${cls}`);
+  }
+});

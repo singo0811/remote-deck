@@ -29,7 +29,6 @@ export function SessionWorkspace({
   onCloseSelf,
   onStateChange,
   onThumbnailSaved,
-  onBindAccount,
 }) {
   const [connState, setConnState] = useState('connecting');
   const [sessionInfo, setSessionInfo] = useState(null);
@@ -324,7 +323,6 @@ export function SessionWorkspace({
           platform: authInfo.platform,
           tunnelUrl: authInfo.tunnelUrl,
         });
-        if (authInfo.deviceId) onBindAccount?.(authInfo.deviceId);
 
         const preset = QUALITY_PRESETS[qualityPresetRef.current] || QUALITY_PRESETS.auto;
         const fitWidth = viewModeRef.current === 'original' ? 0 : (viewportPhysicalRef.current.width || 0);

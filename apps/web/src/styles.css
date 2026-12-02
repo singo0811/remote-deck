@@ -2483,6 +2483,36 @@ button {
   gap: 10px;
 }
 
+.rd-phone-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rd-phone-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.rd-phone-status-pill.is-live {
+  color: var(--text);
+  border-color: rgba(34, 197, 94, 0.35);
+}
+
+.rd-phone-status-pill.is-waiting {
+  color: var(--text-muted);
+}
+
 .rd-phone-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2540,6 +2570,7 @@ button {
 }
 
 .rd-phone-stage {
+  position: relative;
   background: var(--session-bg);
   border-radius: 10px;
   min-height: 460px;
@@ -2552,9 +2583,49 @@ button {
 
 .rd-phone-canvas-wrap {
   position: relative;
+  width: 100%;
+  min-height: 460px;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.rd-phone-hint-badge {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  pointer-events: none;
+  color: rgba(244, 246, 250, 0.92);
+}
+
+.rd-phone-hint-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: rgba(244, 246, 250, 0.94);
+}
+
+.rd-phone-hint-sub {
+  font-size: 12.5px;
+  color: rgba(203, 213, 225, 0.72);
+  max-width: 360px;
+  line-height: 1.5;
+}
+
+.rd-phone-action-note {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 .rd-phone-screen-img {

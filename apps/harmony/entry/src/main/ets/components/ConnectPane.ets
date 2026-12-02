@@ -88,6 +88,10 @@ export struct ConnectPane {
     return this.recentDevices;
   }
 
+  private nearbyDevices(): RemoteDeviceInfo[] {
+    return this.onlineDevices.filter((d) => !this.acctDevices.some((a) => a.deviceId === d.deviceId));
+  }
+
   private async toggleFav(deviceId: string): Promise<void> {
     const next = await RecentStore.getInstance().toggleFavorite(deviceId);
     this.onRecentUpdated(next);
@@ -809,13 +813,13 @@ export struct ConnectPane {
     if (this.recentDevices.length > 0) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
-          Text('地址簿与历史')
+          Text('最近与常用')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.t().text)
             .layoutWeight(1)
 
-          Button('全部')
+          Button('最近连接')
             .height(26)
             .fontSize(11)
             .backgroundColor(this.listFilterTab === 'recent' ? this.t().accentSoft : this.t().bgSubtle)
@@ -823,7 +827,7 @@ export struct ConnectPane {
             .borderRadius(6)
             .onClick(() => { this.listFilterTab = 'recent'; })
 
-          Button('收藏')
+          Button('常用设备')
             .height(26)
             .fontSize(11)
             .backgroundColor(this.listFilterTab === 'fav' ? this.t().accentSoft : this.t().bgSubtle)
@@ -833,84 +837,92 @@ export struct ConnectPane {
         }
         .width('100%')
 
-        Column({ space: 8 }) {
-          ForEach(this.filteredRecent(), (item: RecentDeviceItem) => {
-            Column({ space: 8 }) {
-              Row({ space: 10 }) {
-                Circle({ width: 8, height: 8 })
-                  .fill(this.isDeviceOnline(item.deviceId) ? this.t().ok : this.t().textDim)
-                Column({ space: 2 }) {
-                  Text(item.alias || item.deviceName || item.deviceId)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.t().text)
-                  Text(item.deviceId + (item.note ? `  ${item.note}` : ''))
-                    .fontSize(11)
-                    .fontColor(this.t().textMuted)
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Text(item.favorite ? '★' : '☆')
-                  .fontSize(16)
-                  .fontColor(item.favorite ? '#F59E0B' : this.t().textDim)
-                  .padding({ left: 6, right: 6 })
-                  .onClick(() => { void this.toggleFav(item.deviceId); })
-
-                Button('编辑')
-                  .height(28)
-                  .fontSize(11)
-                  .backgroundColor(this.t().bgSubtle)
-                  .fontColor(this.t().textMuted)
-                  .borderRadius(6)
-                  .onClick(() => {
-                    this.editTarget = item;
-                    this.editAlias = item.alias || '';
-                    this.editNote = item.note || '';
-                    this.editTags = (item.tags || []).join(', ');
-                    this.editMac = item.mac || '';
-                  })
-              }
-              .width('100%')
-
-              Row({ space: 6 }) {
-                Button('桌面')
-                  .layoutWeight(1)
-                  .height(28)
-                  .fontSize(11)
-                  .backgroundColor(this.t().accent)
-                  .fontColor('#FFFFFF')
-                  .borderRadius(6)
-                  .onClick(() => { this.quickRemoteRecent(item, 'screen'); })
-
-                Button('文件')
-                  .height(28)
-                  .fontSize(11)
-                  .backgroundColor(this.t().bgSubtle)
-                  .fontColor(this.t().text)
-                  .borderRadius(6)
-                  .border({ width: 1, color: this.t().border })
-                  .onClick(() => { this.quickRemoteRecent(item, 'files'); })
-
-                Button('终端')
-                  .height(28)
-                  .fontSize(11)
-                  .backgroundColor(this.t().bgSubtle)
-                  .fontColor(this.t().text)
-                  .borderRadius(6)
-                  .border({ width: 1, color: this.t().border })
-                  .onClick(() => { this.quickRemoteRecent(item, 'terminal'); })
-              }
-              .width('100%')
-            }
+        if (this.filteredRecent().length === 0) {
+          Text('点击设备右侧星标可固定为常用设备')
+            .fontSize(12)
+            .fontColor(this.t().textDim)
             .width('100%')
-            .padding(11)
-            .backgroundColor(this.t().bgInset)
-            .borderRadius(8)
-            .border({ width: 1, color: this.t().border })
-          }, (item: RecentDeviceItem) => `${item.mode}-${item.deviceId}-${item.serverUrl}`)
+            .padding({ top: 6, bottom: 6 })
+        } else {
+          Column({ space: 8 }) {
+            ForEach(this.filteredRecent(), (item: RecentDeviceItem) => {
+              Column({ space: 8 }) {
+                Row({ space: 10 }) {
+                  Circle({ width: 8, height: 8 })
+                    .fill(this.isDeviceOnline(item.deviceId) ? this.t().ok : this.t().textDim)
+                  Column({ space: 2 }) {
+                    Text(item.alias || item.deviceName || item.deviceId)
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.t().text)
+                    Text(item.deviceId + (item.note ? `  ${item.note}` : ''))
+                      .fontSize(11)
+                      .fontColor(this.t().textMuted)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  Text(item.favorite ? '★' : '☆')
+                    .fontSize(16)
+                    .fontColor(item.favorite ? '#F59E0B' : this.t().textDim)
+                    .padding({ left: 6, right: 6 })
+                    .onClick(() => { void this.toggleFav(item.deviceId); })
+
+                  Button('编辑')
+                    .height(28)
+                    .fontSize(11)
+                    .backgroundColor(this.t().bgSubtle)
+                    .fontColor(this.t().textMuted)
+                    .borderRadius(6)
+                    .onClick(() => {
+                      this.editTarget = item;
+                      this.editAlias = item.alias || '';
+                      this.editNote = item.note || '';
+                      this.editTags = (item.tags || []).join(', ');
+                      this.editMac = item.mac || '';
+                    })
+                }
+                .width('100%')
+
+                Row({ space: 6 }) {
+                  Button('桌面')
+                    .layoutWeight(1)
+                    .height(28)
+                    .fontSize(11)
+                    .backgroundColor(this.t().accent)
+                    .fontColor('#FFFFFF')
+                    .borderRadius(6)
+                    .onClick(() => { this.quickRemoteRecent(item, 'screen'); })
+
+                  Button('文件')
+                    .height(28)
+                    .fontSize(11)
+                    .backgroundColor(this.t().bgSubtle)
+                    .fontColor(this.t().text)
+                    .borderRadius(6)
+                    .border({ width: 1, color: this.t().border })
+                    .onClick(() => { this.quickRemoteRecent(item, 'files'); })
+
+                  Button('终端')
+                    .height(28)
+                    .fontSize(11)
+                    .backgroundColor(this.t().bgSubtle)
+                    .fontColor(this.t().text)
+                    .borderRadius(6)
+                    .border({ width: 1, color: this.t().border })
+                    .onClick(() => { this.quickRemoteRecent(item, 'terminal'); })
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .padding(11)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+            }, (item: RecentDeviceItem) => `${item.mode}-${item.deviceId}-${item.serverUrl}`)
+          }
+          .width('100%')
         }
-        .width('100%')
       }
       .width('100%')
       .padding(16)
@@ -925,7 +937,7 @@ export struct ConnectPane {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Column({ space: 2 }) {
-          Text('设备')
+          Text('在线设备')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.t().text)
@@ -934,7 +946,7 @@ export struct ConnectPane {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Button(this.scanningLan ? '扫描中...' : '刷新')
+        Button(this.scanningLan ? '刷新中...' : '刷新')
           .height(32)
           .fontSize(12)
           .backgroundColor(this.t().bgSubtle)
@@ -944,13 +956,70 @@ export struct ConnectPane {
           .enabled(!this.scanningLan)
           .onClick(() => {
             this.onScanLan();
+            void this.loadAccountDevices();
           })
       }
       .width('100%')
 
-      if (this.onlineDevices.length === 0) {
+      if (this.acctDevices.length > 0) {
+        Column({ space: 8 }) {
+          Row({ space: 6 }) {
+            Text('我的设备')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.t().textMuted)
+            Text('同账号登录')
+              .fontSize(11)
+              .fontColor(this.t().textDim)
+          }
+          .width('100%')
+
+          ForEach(this.acctDevices, (dev: AcctDevice) => {
+            Row({ space: 10 }) {
+              Circle({ width: 8, height: 8 })
+                .fill(dev.online === true ? this.t().ok : this.t().textDim)
+              Column({ space: 3 }) {
+                Text(dev.name ?? dev.deviceId ?? '')
+                  .fontSize(14)
+                  .fontColor(this.t().text)
+                Text(`${dev.deviceId ?? ''} ${dev.online === true ? '在线' : '离线'}`)
+                  .fontSize(11)
+                  .fontColor(this.t().textMuted)
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              if (dev.deviceId === this.myCode) {
+                Text('本机')
+                  .fontSize(12)
+                  .fontColor(this.t().textMuted)
+                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                  .backgroundColor(this.t().bgSubtle)
+                  .borderRadius(6)
+              } else {
+                Button('连接')
+                  .height(32)
+                  .fontSize(12)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor(dev.online === true ? this.t().accent : this.t().bgSubtle)
+                  .borderRadius(6)
+                  .enabled(dev.online === true)
+                  .onClick(() => { this.connectAccountDevice(dev.deviceId ?? ''); })
+              }
+            }
+            .width('100%')
+            .padding(12)
+            .backgroundColor(this.t().bgInset)
+            .borderRadius(8)
+            .border({ width: 1, color: this.t().border })
+          }, (dev: AcctDevice) => dev.deviceId ?? '')
+        }
+        .width('100%')
+      }
+
+      if (this.acctDevices.length === 0 && this.nearbyDevices().length === 0) {
         Column({ space: 6 }) {
-          Text(this.scanningLan ? '扫描中...' : '没有设备')
+          Text(this.scanningLan ? '扫描中...' : '暂无可用设备')
             .fontSize(13)
             .fontColor(this.t().textMuted)
         }
@@ -961,107 +1030,75 @@ export struct ConnectPane {
         .border({ width: 1, color: this.t().border })
       } else {
         Column({ space: 8 }) {
-          if (this.acctDevices.length > 0) {
-            Text('我的设备')
+          Text('附近设备')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.t().textMuted)
+            .width('100%')
+
+          if (this.nearbyDevices().length === 0) {
+            Text(this.scanningLan ? '正在扫描附近设备...' : '附近暂无其他设备')
               .fontSize(12)
-              .fontColor(this.t().textMuted)
+              .fontColor(this.t().textDim)
               .width('100%')
-            ForEach(this.acctDevices, (dev: AcctDevice) => {
+          } else {
+            ForEach(this.nearbyDevices(), (dev: RemoteDeviceInfo) => {
               Row({ space: 10 }) {
-                Circle({ width: 8, height: 8 })
-                  .fill(dev.online === true ? this.t().ok : this.t().textDim)
-                Column({ space: 3 }) {
-                  Text(dev.name ?? dev.deviceId ?? '')
-                    .fontSize(14)
-                    .fontColor(this.t().text)
-                  Text(`${dev.deviceId ?? ''} ${dev.online === true ? '在线' : '离线'}`)
-                    .fontSize(11)
+                Column({ space: 4 }) {
+                  Row({ space: 6 }) {
+                    Circle({ width: 8, height: 8 })
+                      .fill(dev.online ? this.t().ok : this.t().textDim)
+                    Text(dev.deviceName || dev.deviceId)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.t().text)
+                  }
+                  Text(dev.deviceId)
+                    .fontSize(12)
                     .fontColor(this.t().textMuted)
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
 
-                if (dev.deviceId === this.myCode) {
-                  Text('本机')
-                    .fontSize(12)
-                    .fontColor(this.t().textMuted)
-                    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                    .backgroundColor(this.t().bgSubtle)
-                    .borderRadius(6)
-                } else {
-                  Button('连接')
-                    .height(32)
-                    .fontSize(12)
-                    .fontColor('#FFFFFF')
-                    .backgroundColor(dev.online === true ? this.t().accent : this.t().bgSubtle)
-                    .borderRadius(6)
-                    .enabled(dev.online === true)
-                    .onClick(() => { this.connectAccountDevice(dev.deviceId ?? ''); })
-                }
+                Button('文件')
+                  .height(32)
+                  .fontSize(11)
+                  .backgroundColor(this.t().bgSubtle)
+                  .fontColor(this.t().text)
+                  .borderRadius(6)
+                  .border({ width: 1, color: this.t().border })
+                  .onClick(() => { this.quickRemoteDevice(dev, 'files'); })
+
+                Button('终端')
+                  .height(32)
+                  .fontSize(11)
+                  .backgroundColor(this.t().bgSubtle)
+                  .fontColor(this.t().text)
+                  .borderRadius(6)
+                  .border({ width: 1, color: this.t().border })
+                  .onClick(() => { this.quickRemoteDevice(dev, 'terminal'); })
+
+                Button('连接')
+                  .height(32)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .backgroundColor(this.t().accent)
+                  .fontColor('#FFFFFF')
+                  .borderRadius(6)
+                  .onClick(() => {
+                    this.quickRemoteDevice(dev, 'screen');
+                  })
               }
               .width('100%')
-              .padding(12)
+              .padding(13)
               .backgroundColor(this.t().bgInset)
               .borderRadius(8)
-              .border({ width: 1, color: this.t().border })
-            }, (dev: AcctDevice) => dev.deviceId ?? '')
+              .border({
+                width: 1,
+                color: this.deviceId === dev.deviceId ? this.t().accent : this.t().border,
+              })
+            }, (dev: RemoteDeviceInfo) => dev.deviceId)
           }
-          ForEach(this.onlineDevices.filter((d) => !this.acctDevices.some((a) => a.deviceId === d.deviceId)), (dev: RemoteDeviceInfo) => {
-            Row({ space: 10 }) {
-              Column({ space: 4 }) {
-                Row({ space: 6 }) {
-                  Circle({ width: 8, height: 8 })
-                    .fill(dev.online ? this.t().ok : this.t().textDim)
-                  Text(dev.deviceName || dev.deviceId)
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.t().text)
-                }
-                Text(dev.deviceId)
-                  .fontSize(12)
-                  .fontColor(this.t().textMuted)
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Button('文件')
-                .height(32)
-                .fontSize(11)
-                .backgroundColor(this.t().bgSubtle)
-                .fontColor(this.t().text)
-                .borderRadius(6)
-                .border({ width: 1, color: this.t().border })
-                .onClick(() => { this.quickRemoteDevice(dev, 'files'); })
-
-              Button('终端')
-                .height(32)
-                .fontSize(11)
-                .backgroundColor(this.t().bgSubtle)
-                .fontColor(this.t().text)
-                .borderRadius(6)
-                .border({ width: 1, color: this.t().border })
-                .onClick(() => { this.quickRemoteDevice(dev, 'terminal'); })
-
-              Button('连接')
-                .height(32)
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .backgroundColor(this.t().accent)
-                .fontColor('#FFFFFF')
-                .borderRadius(6)
-                .onClick(() => {
-                  this.quickRemoteDevice(dev, 'screen');
-                })
-            }
-            .width('100%')
-            .padding(13)
-            .backgroundColor(this.t().bgInset)
-            .borderRadius(8)
-            .border({
-              width: 1,
-              color: this.deviceId === dev.deviceId ? this.t().accent : this.t().border,
-            })
-          }, (dev: RemoteDeviceInfo) => dev.deviceId)
         }
         .width('100%')
       }
@@ -1108,6 +1145,10 @@ export struct ConnectPane {
                 AccountPane({
                   isDark: this.isDark,
                   onConnectDevice: (id: string) => { this.connectAccountDevice(id); },
+                  onAccountChanged: () => {
+                    void this.loadIdentity();
+                    void this.loadAccountDevices();
+                  },
                   onToast: (msg: string) => { this.onToast(msg); },
                 })
               }
@@ -1133,6 +1174,8 @@ export struct ConnectPane {
               .borderRadius(8)
               .onClick(() => {
                 this.phoneSubTab = 'connect';
+                void this.loadIdentity();
+                void this.loadAccountDevices();
               })
 
             Button('设备')
@@ -1145,6 +1188,7 @@ export struct ConnectPane {
               .borderRadius(8)
               .onClick(() => {
                 this.phoneSubTab = 'devices';
+                void this.loadAccountDevices();
               })
 
             Button('我的')

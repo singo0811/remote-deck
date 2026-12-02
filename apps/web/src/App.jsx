@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useDeviceEnvironment } from './lib/device.js';
 import { applyTheme, getThemeMode, subscribeSystemTheme } from './lib/theme.js';
-import { bindDevice as bindAccountDevice, consumeTokenFromUrl as consumeAccountTokenFromUrl, getToken as getAccountToken } from './lib/account.js';
+import { consumeTokenFromUrl as consumeAccountTokenFromUrl } from './lib/account.js';
 import { WindowTabBar } from './components/WindowTabBar.jsx';
 import { ConnectView } from './components/ConnectView.jsx';
 import { SessionWorkspace } from './components/SessionWorkspace.jsx';
@@ -186,10 +186,6 @@ export function App() {
             onCloseSelf={() => closeSessionTab(tab.id)}
             onStateChange={updateTabState}
             onThumbnailSaved={() => setThumbTick((n) => n + 1)}
-            onBindAccount={(boundId) => {
-              const token = getAccountToken();
-              if (token && boundId) bindAccountDevice(boundId, token).catch(() => {});
-            }}
           />
         ))}
       </div>

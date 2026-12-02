@@ -313,50 +313,133 @@ async function resolvePhoneShareTarget(serial, explicitHost, defaultPort = 9603)
   return null;
 }
 
+export function classifyPhoneStreamError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || err || '');
+  if (code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(msg)) {
+    return { waiting: true, code: 'waiting_share', message: '请在手机端点击「开始共享」' };
+  }
+  if (['ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code) || /ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|超时/i.test(msg)) {
+    return {
+      waiting: true,
+      code: 'phone_unreachable',
+      message: '暂时无法连接手机共享画面，请确认手机与电脑在同一网络并已点击「开始共享」',
+    };
+  }
+  if (['ECONNRESET', 'EPIPE'].includes(code) || /ECONNRESET|EPIPE/i.test(msg)) {
+    return { waiting: true, code: 'share_stopped', message: '手机端共享已停止，等待重新开启' };
+  }
+  const cleaned = msg
+    .replace(/\bconnect\s+E[A-Z0-9_]+\s*/gi, '')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '')
+    .replace(/(?:\[[0-9a-f:]+\]|(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}):\d+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned || /^(read|write)\s+E[A-Z0-9_]+$/i.test(cleaned)) {
+    return { waiting: true, code: 'waiting_share', message: '请在手机端点击「开始共享」' };
+  }
+  return { waiting: false, code: 'stream_error', message: cleaned };
+}
+
 export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, onPacket, onError, onClose }) {
   const target = await resolvePhoneShareTarget(serial, host, port);
   if (!target) {
-    throw new Error('无法解析手机共享 TCP 地址（请先在手机端开启投屏共享，或填入手机 IP）');
+    const err = new Error('请在手机端开启投屏共享，或在高级选项中填写手机地址');
+    err.phoneStatus = {
+      waiting: true,
+      code: 'no_target',
+      message: '请在手机端开启投屏共享，或在高级选项中填写手机地址',
+    };
+    throw err;
   }
-  const state = { buf: Buffer.alloc(0) };
-  let closed = false;
-  const sock = net.createConnection({ host: target.host, port: target.port, noDelay: true });
-  sock.setTimeout(15000, () => {
-    if (!closed) {
-      onError?.(new Error(`连接手机投屏端口 ${target.host}:${target.port} 超时`));
-      sock.destroy();
-    }
-  });
-  sock.on('connect', () => {
-    sock.setTimeout(0);
-  });
-  sock.on('data', (chunk) => {
-    try {
-      const pkts = decodePhoneStreamPackets(state, chunk);
-      for (const pkt of pkts) {
-        onPacket?.(pkt);
-      }
-    } catch (err) {
-      onError?.(err);
-      sock.destroy();
-    }
-  });
-  sock.on('error', (err) => {
-    if (!closed) onError?.(err);
-  });
-  sock.on('close', () => {
-    if (!closed) {
-      closed = true;
-      onClose?.();
-    }
-  });
-  return {
-    target,
-    close: () => {
+
+  return new Promise((resolve, reject) => {
+    const state = { buf: Buffer.alloc(0) };
+    let connected = false;
+    let settled = false;
+    let closed = false;
+    const sock = net.createConnection({ host: target.host, port: target.port, noDelay: true });
+
+    const closeHandle = () => {
       if (!closed) {
         closed = true;
         sock.destroy();
       }
-    },
-  };
+    };
+
+    sock.setTimeout(5000, () => {
+      if (!connected && !settled) {
+        settled = true;
+        closed = true;
+        const info = {
+          waiting: true,
+          code: 'phone_unreachable',
+          message: '暂时无法连接手机共享画面，请确认手机与电脑在同一网络并已点击「开始共享」',
+        };
+        const err = new Error(info.message);
+        err.phoneStatus = info;
+        sock.destroy();
+        reject(err);
+      }
+    });
+
+    sock.on('connect', () => {
+      connected = true;
+      sock.setTimeout(0);
+      if (!settled) {
+        settled = true;
+        resolve({ target, close: closeHandle });
+      }
+    });
+
+    sock.on('data', (chunk) => {
+      try {
+        const pkts = decodePhoneStreamPackets(state, chunk);
+        for (const pkt of pkts) {
+          onPacket?.(pkt);
+        }
+      } catch (err) {
+        const info = classifyPhoneStreamError(err);
+        const cleanErr = new Error(info.message);
+        cleanErr.phoneStatus = info;
+        if (!closed) onError?.(cleanErr);
+        sock.destroy();
+      }
+    });
+
+    sock.on('error', (rawErr) => {
+      const info = classifyPhoneStreamError(rawErr);
+      const cleanErr = new Error(info.message);
+      cleanErr.phoneStatus = info;
+      cleanErr.cause = rawErr;
+      if (!connected) {
+        if (!settled) {
+          settled = true;
+          closed = true;
+          sock.destroy();
+          reject(cleanErr);
+        }
+        return;
+      }
+      if (!closed) onError?.(cleanErr);
+    });
+
+    sock.on('close', () => {
+      if (!connected) {
+        if (!settled) {
+          settled = true;
+          closed = true;
+          const info = { waiting: true, code: 'waiting_share', message: '请在手机端点击「开始共享」' };
+          const err = new Error(info.message);
+          err.phoneStatus = info;
+          reject(err);
+        }
+        return;
+      }
+      if (!closed) {
+        closed = true;
+        onClose?.();
+      }
+    });
+  });
 }

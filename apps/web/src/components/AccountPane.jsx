@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import * as account from '../lib/account.js';
 
-export default function AccountPane({ onConnectDevice, selfDevice }) {
+export default function AccountPane({ onConnectDevice, selfDevice, onAccountChanged }) {
   const [token, setTokenState] = useState(() => account.getToken());
   const [user, setUser] = useState(() => (account.getToken() ? account.loadProfile() : null));
   const [devices, setDevices] = useState([]);
@@ -99,6 +99,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
       setUser(res.user || null);
       account.saveProfile(res.user);
       setPassword('');
+      onAccountChanged?.();
     } finally {
       setBusy(false);
     }
@@ -190,7 +191,13 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
         <button
           type="button"
           className="btn-ghost btn-xs"
-          onClick={() => { account.setToken(''); setTokenState(''); setUser(null); setDevices([]); }}
+          onClick={() => {
+            account.setToken('');
+            setTokenState('');
+            setUser(null);
+            setDevices([]);
+            onAccountChanged?.();
+          }}
         >
           退出
         </button>
@@ -199,6 +206,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
       <section className="rd-card rd-feature-card">
         <div className="rd-card-head">
           <h3>我的设备</h3>
+          <span className="muted" style={{ fontSize: '12px' }}>仅显示登录同一账号的设备</span>
         </div>
         {devices.length ? (
           <div className="device-list">
@@ -234,6 +242,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
                       const res = await account.unbindDevice(dev.deviceId, token);
                       if (res.ok) { setUser(res.user); account.saveProfile(res.user); }
                       setDevices((cur) => cur.filter((d) => d.deviceId !== dev.deviceId));
+                      onAccountChanged?.();
                     }}
                   >
                     移除
@@ -243,7 +252,7 @@ export default function AccountPane({ onConnectDevice, selfDevice }) {
             ))}
           </div>
         ) : (
-          <p className="rd-muted-note">这台机器登录后会出现在这里</p>
+          <p className="rd-muted-note">登录同一账号的电脑和手机会自动出现在这里</p>
         )}
       </section>
     </div>

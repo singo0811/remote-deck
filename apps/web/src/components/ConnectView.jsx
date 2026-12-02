@@ -3,7 +3,15 @@ import { toHttpBase, toWsUrl } from '../lib/transport.js';
 import { HostHeroPanel, HostSettingsPanel, useHostDesk } from './HostDeskCard.jsx';
 import { PhoneMirrorPane } from './PhoneMirrorPane.jsx';
 import AccountPane from './AccountPane.jsx';
-import { DEFAULT_RELAY_URL, accountApiBase, setAccountApiBase } from '../lib/account.js';
+import {
+  DEFAULT_RELAY_URL,
+  accountApiBase,
+  getToken as getAccountToken,
+  listDevices as listAccountDevices,
+  registerDevice as registerAccountDevice,
+  setAccountApiBase,
+  unbindDevice as unbindAccountDevice,
+} from '../lib/account.js';
 import {
   getAllTags,
   getDeviceThumbnail,
@@ -93,10 +101,12 @@ export function ConnectView({
   const [showPinInput, setShowPinInput] = useState(false);
   const [defaultLaunchTab, setDefaultLaunchTab] = useState('screen');
 
-  const [deviceSubTab, setDeviceSubTab] = useState('recent'); // 'recent' | 'favorites' | 'book' | 'lan' | 'account'
+  const [deviceSubTab, setDeviceSubTab] = useState('recent'); // 'account' | 'recent' | 'book' | 'lan'
+  const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [book, setBook] = useState(() => loadAddressBook());
   const [lanDevices, setLanDevices] = useState([]);
   const [accountDevices, setAccountDevices] = useState([]);
+  const [accountLoggedIn, setAccountLoggedIn] = useState(() => Boolean(getAccountToken()));
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTag, setSelectedTag] = useState('');
@@ -138,6 +148,21 @@ export function ConnectView({
     setTimeout(() => setStatusNotice((cur) => (cur === msg ? '' : cur)), 2800);
   };
 
+  const fetchAccountDevices = async () => {
+    const token = getAccountToken();
+    setAccountLoggedIn(Boolean(token));
+    if (!token) {
+      setAccountDevices([]);
+      return;
+    }
+    try {
+      const data = await listAccountDevices(token);
+      if (data?.ok) {
+        setAccountDevices(Array.isArray(data.devices) ? data.devices : []);
+      }
+    } catch {}
+  };
+
   const fetchLanDevices = async () => {
     setLoadingDevices(true);
     try {
@@ -165,17 +190,39 @@ export function ConnectView({
   };
 
   useEffect(() => {
-    fetchLanDevices();
-    const token = typeof window !== 'undefined' ? localStorage.getItem('rd_account_token') : '';
-    if (!token) return;
-    fetch(`${accountApiBase()}/api/auth/devices`, {
-      headers: { authorization: `Bearer ${token}` },
-    })
-      .then((r) => r.json())
-      .then((data) => { if (data?.ok) setAccountDevices(data.devices || []); })
-      .catch(() => {});
+    void fetchLanDevices();
+    void fetchAccountDevices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (railTab === 'home' || deviceSubTab === 'account') {
+      void fetchAccountDevices();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [railTab, deviceSubTab, hostState.hostStatus?.relayUrl]);
+
+  useEffect(() => {
+    const token = getAccountToken();
+    setAccountLoggedIn(Boolean(token));
+    if (!token || !hostState.hostStatus?.deviceId) return undefined;
+    let alive = true;
+    const syncSelf = async () => {
+      const curToken = getAccountToken();
+      if (!alive || !curToken || !hostState.hostStatus?.deviceId) return;
+      try {
+        await registerAccountDevice(hostState.hostStatus, curToken);
+        if (alive) await fetchAccountDevices();
+      } catch {}
+    };
+    void syncSelf();
+    const timer = setInterval(() => { void syncSelf(); }, 60000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostState.hostStatus?.deviceId, hostState.hostStatus?.deviceName, hostState.hostStatus?.relayUrl, railTab]);
 
   const looksLikeAddress = (val) => {
     const s = String(val || '').trim().toLowerCase();
@@ -356,6 +403,12 @@ export function ConnectView({
   };
 
   const allTags = useMemo(() => getAllTags(book), [book]);
+  const otherAccountDevices = useMemo(
+    () => accountDevices.filter((d) => d.deviceId !== hostState.hostStatus?.deviceId),
+    [accountDevices, hostState.hostStatus?.deviceId],
+  );
+  const recentCount = useMemo(() => book.filter((x) => x.lastAt > 0).length, [book]);
+  const favoriteCount = useMemo(() => book.filter((x) => x.favorite).length, [book]);
 
   const unifiedCards = useMemo(() => {
     const onlineSet = new Map(lanDevices.map((d) => [d.deviceId, d]));
@@ -383,26 +436,28 @@ export function ConnectView({
         };
       });
     } else if (deviceSubTab === 'account') {
-      source = accountDevices
-        .filter((d) => d.deviceId !== hostState.hostStatus?.deviceId)
-        .map((d) => {
-          const saved = book.find((b) => b.deviceId === d.deviceId) || {};
-          return {
-            key: saved.key || `relay::${d.deviceId}`,
-            mode: 'relay',
-            deviceId: d.deviceId,
-            name: d.name || d.deviceId,
-            alias: saved.alias || '',
-            note: saved.note || '',
-            tags: saved.tags || [],
-            favorite: Boolean(saved.favorite),
-            savedPin: saved.savedPin || '',
-            mac: saved.mac || '',
-            platform: d.platform || 'win32',
-            online: Boolean(d.online),
-            serverUrl: resolveRelayUrl(),
-          };
-        });
+      source = otherAccountDevices.map((d) => {
+        const saved = book.find((b) => b.deviceId === d.deviceId) || {};
+        const lanMatch = onlineSet.get(d.deviceId);
+        return {
+          key: saved.key || `relay::${d.deviceId}`,
+          mode: lanMatch ? 'lan' : 'relay',
+          deviceId: d.deviceId,
+          name: d.name || lanMatch?.deviceName || d.deviceId,
+          alias: saved.alias || '',
+          note: saved.note || '',
+          tags: saved.tags || [],
+          favorite: Boolean(saved.favorite),
+          savedPin: saved.savedPin || '',
+          mac: saved.mac || lanMatch?.mac || '',
+          platform: d.platform || lanMatch?.platform || 'win32',
+          online: Boolean(d.online || lanMatch),
+          lanEndpoints: lanMatch?.lanEndpoints || [],
+          tunnelUrl: lanMatch?.tunnelUrl || '',
+          serverUrl: resolveRelayUrl(),
+          isAccountDevice: true,
+        };
+      });
     } else {
       source = book.map((b) => {
         const lanMatch = onlineSet.get(b.deviceId);
@@ -414,10 +469,10 @@ export function ConnectView({
           mac: b.mac || lanMatch?.mac || '',
         };
       });
-      if (deviceSubTab === 'favorites') {
-        source = source.filter((item) => item.favorite);
-      } else if (deviceSubTab === 'recent') {
+      if (deviceSubTab === 'recent') {
         source = source.filter((item) => item.lastAt > 0).sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+      } else if (deviceSubTab === 'book' && favoriteOnly) {
+        source = source.filter((item) => item.favorite);
       }
     }
 
@@ -434,7 +489,7 @@ export function ConnectView({
     }
 
     return source;
-  }, [deviceSubTab, book, lanDevices, accountDevices, searchQuery, selectedTag, hostState.hostStatus?.deviceId]);
+  }, [deviceSubTab, favoriteOnly, book, lanDevices, otherAccountDevices, searchQuery, selectedTag]);
 
   const hasHostColumn = Boolean(desktopApi && hostState.hostStatus);
 
@@ -580,17 +635,19 @@ export function ConnectView({
               <div className="devices-toolbar">
                 <div className="tab-pills" role="tablist">
                   {[
-                    ['recent', `最近 (${book.filter((x) => x.lastAt > 0).length})`],
-                    ['favorites', `收藏 (${book.filter((x) => x.favorite).length})`],
-                    ['book', `地址簿 (${book.length})`],
-                    ['lan', `附近 (${lanDevices.length})`],
-                    ['account', `我的设备 (${accountDevices.length})`],
+                    ['account', `我的设备 (${otherAccountDevices.length})`],
+                    ['recent', `最近连接 (${recentCount})`],
+                    ['book', `常用设备 (${book.length})`],
+                    ['lan', `附近设备 (${lanDevices.length})`],
                   ].map(([k, label]) => (
                     <button
                       key={k}
                       type="button"
                       className={`tab-pill ${deviceSubTab === k ? 'active' : ''}`}
-                      onClick={() => setDeviceSubTab(k)}
+                      onClick={() => {
+                        setDeviceSubTab(k);
+                        if (k !== 'book') setFavoriteOnly(false);
+                      }}
                     >
                       {label}
                     </button>
@@ -627,38 +684,91 @@ export function ConnectView({
                   >
                     + 添加设备
                   </button>
-                  <button type="button" className="btn-secondary btn-sm" onClick={fetchLanDevices}>
-                    {loadingDevices ? '扫描中...' : '扫描'}
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() => {
+                      void fetchLanDevices();
+                      void fetchAccountDevices();
+                    }}
+                  >
+                    {loadingDevices ? '刷新中...' : '刷新'}
                   </button>
                 </div>
               </div>
 
-              {allTags.length > 0 && deviceSubTab !== 'lan' && deviceSubTab !== 'account' && (
+              {((deviceSubTab === 'book' && favoriteCount > 0) || (allTags.length > 0 && deviceSubTab !== 'lan' && deviceSubTab !== 'account')) && (
                 <div className="tag-filter-row">
-                  <button
-                    type="button"
-                    className={`tag-chip ${selectedTag === '' ? 'active' : ''}`}
-                    onClick={() => setSelectedTag('')}
-                  >
-                    全部标签
-                  </button>
-                  {allTags.map((tag) => (
+                  {deviceSubTab === 'book' && favoriteCount > 0 && (
                     <button
-                      key={tag}
                       type="button"
-                      className={`tag-chip ${selectedTag === tag ? 'active' : ''}`}
-                      onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
+                      className={`tag-chip ${favoriteOnly ? 'active' : ''}`}
+                      onClick={() => setFavoriteOnly((v) => !v)}
                     >
-                      {tag}
+                      仅看星标 ({favoriteCount})
                     </button>
-                  ))}
+                  )}
+                  {allTags.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className={`tag-chip ${selectedTag === '' ? 'active' : ''}`}
+                        onClick={() => setSelectedTag('')}
+                      >
+                        全部标签
+                      </button>
+                      {allTags.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          className={`tag-chip ${selectedTag === tag ? 'active' : ''}`}
+                          onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                    </>
+                  )}
                 </div>
               )}
 
               {unifiedCards.length === 0 ? (
                 <div className="card-box rd-empty-panel">
-                  <p>当前列表暂无设备</p>
-                  <small className="muted">可直接输入识别码连接，或点击「+ 添加设备」保存到地址簿</small>
+                  {deviceSubTab === 'account' ? (
+                    accountLoggedIn ? (
+                      <>
+                        <p>当前账号暂未登录其他设备</p>
+                        <small className="muted">在其他电脑或手机登录同一账号后，设备会自动出现在这里</small>
+                      </>
+                    ) : (
+                      <>
+                        <p>登录后可查看同账号下的其他设备</p>
+                        <button
+                          type="button"
+                          className="btn-primary btn-sm"
+                          style={{ marginTop: '8px' }}
+                          onClick={() => setRailTab('account')}
+                        >
+                          去登录
+                        </button>
+                      </>
+                    )
+                  ) : deviceSubTab === 'recent' ? (
+                    <>
+                      <p>暂无最近连接记录</p>
+                      <small className="muted">输入对方识别码连接后，连接过的设备会自动记录在这里</small>
+                    </>
+                  ) : deviceSubTab === 'book' ? (
+                    <>
+                      <p>{favoriteOnly ? '暂无星标常用设备' : '暂无常用设备'}</p>
+                      <small className="muted">点击「+ 添加设备」或为设备标星，方便随时快速连接</small>
+                    </>
+                  ) : (
+                    <>
+                      <p>附近暂无可用设备</p>
+                      <small className="muted">请确认目标设备在同一局域网内并点击「刷新」</small>
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="device-grid">
@@ -687,10 +797,26 @@ export function ConnectView({
                             <button
                               type="button"
                               className={`star-btn ${item.favorite ? 'fav' : ''}`}
-                              title={item.favorite ? '取消收藏' : '加入收藏'}
+                              title={item.favorite ? '取消星标' : '设为常用设备'}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setBook(toggleDeviceFavorite(item.key));
+                                const existing = book.find((b) => b.key === item.key || (item.deviceId && b.deviceId === item.deviceId));
+                                if (existing) {
+                                  setBook(toggleDeviceFavorite(existing.key));
+                                } else {
+                                  setBook(upsertDeviceRecord({
+                                    mode: item.mode === 'relay' ? 'relay' : 'lan',
+                                    deviceId: item.deviceId || '',
+                                    directUrl: item.directUrl || '',
+                                    serverUrl: item.serverUrl || '',
+                                    name: item.name || '',
+                                    mac: item.mac || '',
+                                    platform: item.platform || 'win32',
+                                    favorite: true,
+                                    lastAt: 0,
+                                  }));
+                                  flashNotice('已加入常用设备');
+                                }
                               }}
                             >
                               {item.favorite ? '★' : '☆'}
@@ -753,6 +879,23 @@ export function ConnectView({
                             >
                               编辑
                             </button>
+                            {deviceSubTab === 'account' && item.deviceId && (
+                              <button
+                                type="button"
+                                className="device-act-btn"
+                                onClick={async () => {
+                                  const token = getAccountToken();
+                                  if (!token) return;
+                                  const res = await unbindAccountDevice(item.deviceId, token).catch(() => null);
+                                  if (res?.ok !== false) {
+                                    setAccountDevices((cur) => cur.filter((d) => d.deviceId !== item.deviceId));
+                                    flashNotice('已从我的设备移除');
+                                  }
+                                }}
+                              >
+                                移除
+                              </button>
+                            )}
                           </div>
                         </div>
                       </article>
@@ -782,6 +925,9 @@ export function ConnectView({
         {railTab === 'account' && (
           <AccountPane
             selfDevice={hostState.hostStatus}
+            onAccountChanged={() => {
+              void fetchAccountDevices();
+            }}
             onConnectDevice={(targetId) => {
               setDeviceId(normalizeDeviceIdInput(targetId));
               setRailTab('home');
@@ -869,7 +1015,7 @@ export function ConnectView({
             }}
           >
             <div className="modal-header">
-              <span>{editModal.isNew ? '添加设备到地址簿' : '编辑设备信息'}</span>
+              <span>{editModal.isNew ? '添加到常用设备' : '编辑设备信息'}</span>
               <button type="button" className="btn-ghost" onClick={() => setEditModal(null)}>关闭</button>
             </div>
             <div className="form-grid">

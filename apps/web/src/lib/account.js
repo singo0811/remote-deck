@@ -84,7 +84,16 @@ export const requestEmailCode = (email) => call('/api/auth/email/code', { method
 export const verifyEmailCode = (email, code) => call('/api/auth/email/verify', { method: 'POST', body: { email, code } });
 export const me = (token) => call('/api/auth/me', { token });
 export const listDevices = (token) => call('/api/auth/devices', { token });
-export const registerDevice = (device, token) => call('/api/auth/device', { method: 'POST', body: device, token });
+export const registerDevice = (device, token) => call('/api/auth/device', {
+  method: 'POST',
+  body: {
+    deviceId: String(device?.deviceId || '').trim(),
+    name: String(device?.name || device?.deviceName || '').trim(),
+    platform: String(device?.platform || '').trim(),
+    kind: String(device?.kind || 'pc').trim(),
+  },
+  token,
+});
 export const unbindDevice = (deviceId, token) => call('/api/auth/unbind', { method: 'POST', body: { deviceId }, token });
 
 /**

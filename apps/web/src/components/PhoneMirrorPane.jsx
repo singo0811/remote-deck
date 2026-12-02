@@ -3,6 +3,40 @@ import { FRAME_KIND, MSG, decodeBinaryEnvelope } from '../lib/protocol.js';
 import { H264Player } from '../lib/video.js';
 import { RemoteAudioPlayer } from '../lib/audio.js';
 
+function sanitizePhoneError(raw) {
+  const msg = String(raw || '').trim();
+  if (!msg) return '';
+  if (/ECONNREFUSED/i.test(msg)) {
+    return '请在手机端点击「开始共享」';
+  }
+  if (/ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|超时/i.test(msg)) {
+    return '暂时无法连接手机共享画面，请确认手机与电脑在同一网络并已点击「开始共享」';
+  }
+  if (/ECONNRESET|EPIPE/i.test(msg)) {
+    return '手机端共享已停止，等待重新开启';
+  }
+  const cleaned = msg
+    .replace(/\bconnect\s+E[A-Z0-9_]+\s*/gi, '')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '')
+    .replace(/(?:\[[0-9a-f:]+\]|(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}):\d+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned || /^(read|write)\s+E[A-Z0-9_]+$/i.test(cleaned)) {
+    return '请在手机端点击「开始共享」';
+  }
+  return cleaned;
+}
+
+function classifyClientPhoneMessage(raw, explicitWaiting = false) {
+  const str = String(raw || '').trim();
+  const waiting = Boolean(explicitWaiting)
+    || /ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE|开始共享|等待/i.test(str);
+  return {
+    waiting,
+    text: sanitizePhoneError(str) || '请在手机端点击「开始共享」',
+  };
+}
+
 export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const [phones, setPhones] = useState([]);
   const [selectedSerial, setSelectedSerial] = useState('');
@@ -16,7 +50,9 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const [h264Supported, setH264Supported] = useState(true);
   const [loadingList, setLoadingList] = useState(false);
   const [connectingWireless, setConnectingWireless] = useState(false);
-  const [statusText, setStatusText] = useState('');
+  const [streamHint, setStreamHint] = useState('请在手机端点击「开始共享」');
+  const [actionNotice, setActionNotice] = useState('');
+  const [wirelessNotice, setWirelessNotice] = useState('');
   const [phoneDims, setPhoneDims] = useState({ width: 1320, height: 2120 });
   const [videoDims, setVideoDims] = useState({ width: 0, height: 0 });
   const [frameUrl, setFrameUrl] = useState('');
@@ -32,8 +68,44 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const dragStartRef = useRef(null);
   const lastUrlRef = useRef('');
   const timerRef = useRef(0);
+  const retryCountRef = useRef(0);
+  const remoteRetryTimerRef = useRef(0);
+  const actionTimerRef = useRef(0);
+  const streamingRef = useRef(streaming);
   const destroyedRef = useRef(false);
   const pendingReqsRef = useRef(new Map());
+
+  streamingRef.current = streaming;
+
+  const clearRemoteRetry = useCallback(() => {
+    if (remoteRetryTimerRef.current) {
+      clearTimeout(remoteRetryTimerRef.current);
+      remoteRetryTimerRef.current = 0;
+    }
+  }, []);
+
+  const showActionNotice = useCallback((msg) => {
+    const clean = sanitizePhoneError(msg) || String(msg || '').trim();
+    clearTimeout(actionTimerRef.current);
+    setActionNotice(clean);
+    if (clean) {
+      actionTimerRef.current = window.setTimeout(() => {
+        setActionNotice((cur) => (cur === clean ? '' : cur));
+      }, 4000);
+    }
+  }, []);
+
+  const scheduleRemoteRetry = useCallback(() => {
+    if (!streamingRef.current || destroyedRef.current || remoteRetryTimerRef.current) return;
+    const delay = Math.min(3000, 2000 + retryCountRef.current * 500);
+    retryCountRef.current += 1;
+    remoteRetryTimerRef.current = window.setTimeout(() => {
+      remoteRetryTimerRef.current = 0;
+      if (!destroyedRef.current && streamingRef.current) {
+        setReconnectTick((n) => n + 1);
+      }
+    }, delay);
+  }, []);
 
   const sendRemoteReq = useCallback((payload, timeoutMs = 6000) => {
     if (!transport) return Promise.reject(new Error('no active transport'));
@@ -61,14 +133,17 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
           entry.resolve(msg);
           return;
         }
-        if (msg.op === 'stream_error') {
+        if (msg.op === 'stream_waiting' || msg.op === 'stream_error') {
           setH264Connected(false);
-          setStatusText(msg.error || 'H.264 投屏连接失败');
+          const info = classifyClientPhoneMessage(
+            msg.error || msg.message,
+            msg.waiting || msg.op === 'stream_waiting',
+          );
+          setStreamHint((prev) => (prev === info.text ? prev : info.text));
+          scheduleRemoteRetry();
         } else if (msg.op === 'stream_closed') {
           setH264Connected(false);
-          if (!destroyedRef.current) {
-            window.setTimeout(() => setReconnectTick((n) => n + 1), 1200);
-          }
+          scheduleRemoteRetry();
         }
       },
       onVideo: (meta, payload) => {
@@ -79,9 +154,10 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         if (meta?.width > 0 && meta?.height > 0) {
           setVideoDims((prev) => (prev.width === meta.width && prev.height === meta.height ? prev : { width: meta.width, height: meta.height }));
         }
+        retryCountRef.current = 0;
+        clearRemoteRetry();
         playerRef.current.push(meta, payload);
         setH264Connected(true);
-        setStatusText('');
       },
       onAudio: (meta, payload) => {
         if (phoneAudioEnabledRef.current && audioRef.current) {
@@ -91,12 +167,13 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     };
     return () => {
       if (phoneHubRef) phoneHubRef.current = null;
+      clearRemoteRetry();
       for (const entry of pendingReqsRef.current.values()) {
         clearTimeout(entry.timer);
       }
       pendingReqsRef.current.clear();
     };
-  }, [phoneHubRef]);
+  }, [phoneHubRef, clearRemoteRetry, scheduleRemoteRetry]);
 
   useEffect(() => {
     void H264Player.supported().then((ok) => {
@@ -105,8 +182,14 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     });
   }, []);
 
+  useEffect(() => {
+    retryCountRef.current = 0;
+    setStreamHint('请在手机端点击「开始共享」');
+  }, [selectedSerial, directHost]);
+
   const refreshDevices = useCallback(async () => {
     setLoadingList(true);
+    retryCountRef.current = 0;
     try {
       const data = transport
         ? await sendRemoteReq({ type: MSG.PHONE_LIST })
@@ -122,16 +205,14 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         if (first.screenWidth > 0 && first.screenHeight > 0) {
           setPhoneDims({ width: first.screenWidth, height: first.screenHeight });
         }
-        setStatusText('');
-      } else if (!directHost.trim()) {
-        setStatusText('未检测到手机');
+        setActionNotice('');
       }
     } catch (err) {
-      setStatusText(`查询手机列表失败: ${err?.message || err}`);
+      showActionNotice(`查询手机列表失败: ${sanitizePhoneError(err?.message || err) || '请稍后重试'}`);
     } finally {
       setLoadingList(false);
     }
-  }, [directHost, transport, sendRemoteReq]);
+  }, [transport, sendRemoteReq, showActionNotice]);
 
   useEffect(() => {
     const dev = phones.find((d) => d.serial === selectedSerial);
@@ -146,14 +227,14 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       if (transport) {
         const res = await sendRemoteReq({ type: MSG.PHONE_FRAME, serial });
         if (!res?.ok || !res?.jpegBase64) {
-          setStatusText(res?.error || '远端拉取手机画面失败');
+          showActionNotice(res?.error || '远端拉取手机画面失败');
           return;
         }
         if (res.width > 0 && res.height > 0) {
           setPhoneDims({ width: res.width, height: res.height });
         }
         setFrameUrl(`data:image/jpeg;base64,${res.jpegBase64}`);
-        setStatusText('');
+        setActionNotice('');
         return;
       }
 
@@ -162,7 +243,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
-        setStatusText(err?.error || `画面拉取失败 (${resp.status})`);
+        showActionNotice(err?.error || `画面拉取失败 (${resp.status})`);
         return;
       }
       const w = Number(resp.headers.get('x-phone-width')) || 0;
@@ -177,11 +258,11 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       }
       lastUrlRef.current = nextUrl;
       setFrameUrl(nextUrl);
-      setStatusText('');
+      setActionNotice('');
     } catch (err) {
-      setStatusText(`投屏中断: ${err?.message || err}`);
+      showActionNotice(err?.message || '画面拉取中断');
     }
-  }, [transport, sendRemoteReq]);
+  }, [transport, sendRemoteReq, showActionNotice]);
 
   useEffect(() => {
     destroyedRef.current = false;
@@ -189,6 +270,8 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     return () => {
       destroyedRef.current = true;
       clearTimeout(timerRef.current);
+      clearTimeout(actionTimerRef.current);
+      clearRemoteRetry();
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -208,12 +291,13 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         lastUrlRef.current = '';
       }
     };
-  }, [refreshDevices]);
+  }, [refreshDevices, clearRemoteRetry]);
 
   // 30-60fps H.264 + audio stream (either over remote transport or local /ws/phone-stream)
   useEffect(() => {
     if (streamMode !== 'h264' || !streaming || (!selectedSerial && !directHost.trim())) {
       setH264Connected(false);
+      clearRemoteRetry();
       if (transport) {
         transport.sendJson({ type: MSG.PHONE_STREAM_STOP });
       }
@@ -237,23 +321,37 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     }
 
     if (transport) {
-      setStatusText('正在连接...');
+      let disposed = false;
+      clearRemoteRetry();
       void sendRemoteReq({
         type: MSG.PHONE_STREAM_START,
         serial: selectedSerial,
         host: directHost.trim(),
         port: 9603,
       }).then((res) => {
+        if (disposed || destroyedRef.current) return;
         if (res?.ok) {
+          retryCountRef.current = 0;
           setH264Connected(true);
-          setStatusText('');
         } else {
-          setStatusText(res?.error || '连接手机投屏失败');
+          setH264Connected(false);
+          const info = classifyClientPhoneMessage(
+            res?.error || res?.message,
+            res?.waiting || res?.op === 'stream_waiting',
+          );
+          setStreamHint((prev) => (prev === info.text ? prev : info.text));
+          scheduleRemoteRetry();
         }
       }).catch((err) => {
-        setStatusText(err?.message || '连接手机投屏失败');
+        if (disposed || destroyedRef.current) return;
+        setH264Connected(false);
+        const info = classifyClientPhoneMessage(err?.message || err);
+        setStreamHint((prev) => (prev === info.text ? prev : info.text));
+        scheduleRemoteRetry();
       });
       return () => {
+        disposed = true;
+        clearRemoteRetry();
         transport.sendJson({ type: MSG.PHONE_STREAM_STOP });
       };
     }
@@ -267,18 +365,18 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
-    setStatusText('请在手机端点「开始共享」');
 
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'connected') {
+            retryCountRef.current = 0;
             setH264Connected(true);
-            setStatusText('');
-          } else if (msg.type === 'error') {
+          } else if (msg.type === 'waiting' || msg.type === 'error') {
             setH264Connected(false);
-            setStatusText(msg.error || 'H.264 投屏连接失败');
+            const info = classifyClientPhoneMessage(msg.message || msg.error, msg.type === 'waiting');
+            setStreamHint((prev) => (prev === info.text ? prev : info.text));
           } else if (msg.type === 'closed') {
             setH264Connected(false);
           }
@@ -301,9 +399,9 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
           if (meta.width > 0 && meta.height > 0) {
             setVideoDims((prev) => (prev.width === meta.width && prev.height === meta.height ? prev : { width: meta.width, height: meta.height }));
           }
+          retryCountRef.current = 0;
           playerRef.current.push(meta, env.payload);
           setH264Connected(true);
-          setStatusText('');
         }
       } catch {}
     };
@@ -320,10 +418,12 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         wsRef.current = null;
       }
       setH264Connected(false);
-      if (!disposed && !destroyedRef.current) {
+      if (!disposed && !destroyedRef.current && streamingRef.current) {
+        const delay = Math.min(3000, 2000 + retryCountRef.current * 500);
+        retryCountRef.current += 1;
         retryTimer = window.setTimeout(() => {
           setReconnectTick((n) => n + 1);
-        }, 1200);
+        }, delay);
       }
     };
 
@@ -337,7 +437,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         ws.close();
       } catch {}
     };
-  }, [streamMode, streaming, selectedSerial, directHost, reconnectTick, transport, sendRemoteReq]);
+  }, [streamMode, streaming, selectedSerial, directHost, reconnectTick, transport, sendRemoteReq, clearRemoteRetry, scheduleRemoteRetry]);
 
   // Legacy HDC snapshot fallback loop
   useEffect(() => {
@@ -363,7 +463,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     if (!phoneAudioEnabled) {
       const ok = await audioRef.current.start();
       if (!ok) {
-        setStatusText('当前浏览器不支持音频播放');
+        showActionNotice('当前浏览器不支持音频播放');
         return;
       }
       phoneAudioEnabledRef.current = true;
@@ -380,7 +480,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     const target = wirelessTarget.trim();
     if (!target) return;
     setConnectingWireless(true);
-    setStatusText(`正在无线连接 ${target}...`);
+    setWirelessNotice('正在建立无线连接...');
     try {
       const data = transport
         ? await sendRemoteReq({ type: MSG.PHONE_CONNECT, target }, 8000)
@@ -390,16 +490,16 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
             body: JSON.stringify({ target }),
           })).json().catch(() => ({}));
       if (data?.ok === false) {
-        setStatusText(data?.error || '无线调试连接失败');
+        setWirelessNotice(sanitizePhoneError(data?.error) || '无线调试连接失败');
         return;
       }
       const list = Array.isArray(data.devices) ? data.devices : [];
       setPhones(list);
       const matched = list.find((d) => d.serial === target) || list[0];
       if (matched) setSelectedSerial(matched.serial);
-      setStatusText('');
+      setWirelessNotice('无线调试已连接');
     } catch (err) {
-      setStatusText(`无线连接失败: ${err?.message || err}`);
+      setWirelessNotice(sanitizePhoneError(err?.message || err) || '无线调试连接失败');
     } finally {
       setConnectingWireless(false);
     }
@@ -412,7 +512,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       if (transport) {
         const res = await sendRemoteReq({ type: MSG.PHONE_INPUT, serial: selectedSerial, ...payload });
         if (res?.ok === false) {
-          setStatusText(res?.error || '操作发送失败');
+          showActionNotice(res?.error || '操作发送失败');
         } else if (streamMode === 'snapshot') {
           setTimeout(() => {
             void fetchOneFrame(selectedSerial);
@@ -427,14 +527,14 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       });
       const res = await resp.json().catch(() => ({}));
       if (!resp.ok || res?.ok === false) {
-        setStatusText(res?.error || '操作发送失败');
+        showActionNotice(res?.error || '操作发送失败');
       } else if (streamMode === 'snapshot') {
         setTimeout(() => {
           void fetchOneFrame(selectedSerial);
         }, 180);
       }
     } catch (err) {
-      setStatusText(`发送失败: ${err?.message || err}`);
+      showActionNotice(err?.message || '操作发送失败');
     } finally {
       setSending(false);
     }
@@ -481,12 +581,23 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   };
 
   const hasTarget = Boolean(selectedSerial || directHost.trim());
+  const statusBadge = !hasTarget
+    ? { tone: 'idle', dotClass: '', label: '未检测到手机' }
+    : !streaming
+      ? { tone: 'idle', dotClass: '', label: '已暂停' }
+      : (streamMode === 'h264' ? h264Connected : Boolean(frameUrl))
+        ? { tone: 'live', dotClass: 'ok', label: '投屏中' }
+        : { tone: 'waiting', dotClass: 'warn', label: '等待共享' };
 
   return (
     <div className="rd-section-stack">
       <div className="rd-toolbar-row">
-        <div>
+        <div className="rd-phone-title-row">
           <h2>手机投屏</h2>
+          <span className={`rd-phone-status-pill is-${statusBadge.tone}`}>
+            <span className={`status-dot ${statusBadge.dotClass}`} />
+            <span>{statusBadge.label}</span>
+          </span>
         </div>
         <div className="rd-phone-actions">
           {phones.length > 0 && (
@@ -525,7 +636,10 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
           <button
             type="button"
             className="btn-secondary btn-sm"
-            onClick={() => setStreaming((v) => !v)}
+            onClick={() => {
+              retryCountRef.current = 0;
+              setStreaming((v) => !v);
+            }}
             disabled={!hasTarget}
           >
             {streaming ? '暂停' : '恢复'}
@@ -560,9 +674,8 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
             </div>
           </form>
         </div>
+        {wirelessNotice ? <div className="rd-phone-action-note">{wirelessNotice}</div> : null}
       </details>
-
-      {statusText && <div className="alert-info">{statusText}</div>}
 
       <div className="rd-phone-workspace">
         <div className="rd-phone-stage">
@@ -576,7 +689,16 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
                   onPointerUp={handlePointerUp}
                 />
                 {!h264Connected && (
-                  <div className="rd-phone-hint-badge">等待手机端「开始共享」推流...</div>
+                  <div className="rd-phone-hint-badge">
+                    <div className="rd-phone-hint-title">
+                      {streaming ? (streamHint || '请在手机端点击「开始共享」') : '投屏已暂停'}
+                    </div>
+                    <div className="rd-phone-hint-sub">
+                      {streaming
+                        ? '在手机端打开 RemoteDeck 并点击「开始共享」，画面将自动出现'
+                        : '点击右上角「恢复」继续接收画面'}
+                    </div>
+                  </div>
                 )}
               </div>
             ) : (
@@ -674,7 +796,8 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
             </button>
           </form>
 
-          {sending ? <p className="muted" style={{ fontSize: '12px', marginTop: '8px' }}>执行中...</p> : null}
+          {sending ? <p className="muted" style={{ fontSize: '12px', marginTop: '4px' }}>执行中...</p> : null}
+          {actionNotice ? <div className="rd-phone-action-note">{actionNotice}</div> : null}
         </aside>
       </div>
     </div>

@@ -13,6 +13,7 @@ import {
   normalizeMacAddress,
 } from '../packages/shared/src/index.mjs';
 import { HostAgent } from '../packages/host-agent/src/agent.mjs';
+import { classifyPhoneStreamError, connectPhoneH264Stream } from '../packages/host-agent/src/phone-bridge.mjs';
 import { createRelayServer } from '../packages/relay-server/src/server.mjs';
 import { RemoteTransport } from '../apps/web/src/lib/transport.js';
 
@@ -416,5 +417,55 @@ test('HostAgent locks out brute-force auth failures and disconnectAllSessions cl
   } finally {
     await agent.stop();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('classifyPhoneStreamError sanitizes raw IP:port TCP errors and connectPhoneH264Stream awaits TCP connect', { timeout: 15_000 }, async () => {
+  const refused = classifyPhoneStreamError({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 192.168.3.52:9603' });
+  assert.equal(refused.waiting, true);
+  assert.equal(refused.code, 'waiting_share');
+  assert.doesNotMatch(refused.message, /192\.168\.3\.52|9603|ECONNREFUSED/i);
+
+  const timedOut = classifyPhoneStreamError({ code: 'ETIMEDOUT', message: 'connect ETIMEDOUT 10.0.0.5:9603' });
+  assert.equal(timedOut.waiting, true);
+  assert.equal(timedOut.code, 'phone_unreachable');
+  assert.doesNotMatch(timedOut.message, /10\.0\.0\.5|9603|ETIMEDOUT/i);
+
+  const reset = classifyPhoneStreamError({ code: 'ECONNRESET', message: 'read ECONNRESET' });
+  assert.equal(reset.waiting, true);
+  assert.equal(reset.code, 'share_stopped');
+
+  const closedPort = await getClosedPort();
+  let gotErr = null;
+  try {
+    await connectPhoneH264Stream({ host: '127.0.0.1', port: closedPort });
+  } catch (err) {
+    gotErr = err;
+  }
+  assert.ok(gotErr, 'expected connection to closed port to reject before returning handle');
+  assert.equal(gotErr.phoneStatus?.waiting, true);
+  assert.doesNotMatch(gotErr.message, /127\.0\.0\.1|ECONNREFUSED/i);
+  assert.equal(gotErr.message.includes(String(closedPort)), false);
+
+  const srv = net.createServer((sock) => {
+    sock.resume();
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port: livePort } = srv.address();
+  let handle = null;
+  let closed = false;
+  try {
+    handle = await connectPhoneH264Stream({
+      host: '127.0.0.1',
+      port: livePort,
+      onClose: () => {
+        closed = true;
+      },
+    });
+    assert.deepEqual(handle.target, { host: '127.0.0.1', port: livePort });
+  } finally {
+    handle?.close();
+    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((resolve) => srv.close(resolve));
   }
 });

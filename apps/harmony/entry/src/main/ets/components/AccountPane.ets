@@ -40,6 +40,10 @@ interface DeviceBody {
   kind: string;
 }
 
+interface UnbindBody {
+  deviceId: string;
+}
+
 interface AccountUser {
   username?: string;
   email?: string;
@@ -99,6 +103,7 @@ const getJson = (url: string, token: string) =>
 export struct AccountPane {
   @Prop isDark: boolean = false;
   onConnectDevice: (id: string) => void = () => {};
+  onAccountChanged: () => void = () => {};
   onToast: (msg: string) => void = () => {};
   private t(): ThemeColors { return getTheme(this.isDark); }
 
@@ -328,8 +333,22 @@ export struct AccountPane {
       this.applyUser(token, res);
       this.passwordInput = '';
       this.startTimers();
+      this.onAccountChanged();
     } finally {
       this.busy = false;
+    }
+  }
+
+  private async removeDevice(deviceId: string): Promise<void> {
+    if (this.token.length === 0 || deviceId.length === 0) return;
+    const body: UnbindBody = { deviceId };
+    const res = await postJson(`${this.server}/api/auth/unbind`, body, this.token);
+    if (res.ok === true) {
+      this.devices = this.devices.filter((d) => (d.deviceId ?? '') !== deviceId);
+      this.onAccountChanged();
+      this.onToast('已移除');
+    } else {
+      this.onToast(res.error ?? '移除失败');
     }
   }
 
@@ -343,6 +362,7 @@ export struct AccountPane {
     this.username = '';
     this.email = '';
     this.devices = [];
+    this.onAccountChanged();
   }
 
   @Builder
@@ -496,14 +516,25 @@ export struct AccountPane {
           .backgroundColor(this.t().bgSubtle)
           .borderRadius(6)
       } else {
-        Button('连接')
-          .height(32)
-          .fontSize(12)
-          .fontColor('#FFFFFF')
-          .backgroundColor(dev.online === true ? this.t().accent : this.t().bgSubtle)
-          .borderRadius(6)
-          .enabled(dev.online === true)
-          .onClick(() => { this.onConnectDevice(dev.deviceId ?? ''); })
+        Row({ space: 6 }) {
+          Button('连接')
+            .height(32)
+            .fontSize(12)
+            .fontColor('#FFFFFF')
+            .backgroundColor(dev.online === true ? this.t().accent : this.t().bgSubtle)
+            .borderRadius(6)
+            .enabled(dev.online === true)
+            .onClick(() => { this.onConnectDevice(dev.deviceId ?? ''); })
+
+          Button('移除')
+            .height(32)
+            .fontSize(12)
+            .fontColor(this.t().danger)
+            .backgroundColor(this.t().bgSubtle)
+            .borderRadius(6)
+            .border({ width: 1, color: this.t().border })
+            .onClick(() => { void this.removeDevice(dev.deviceId ?? ''); })
+        }
       }
     }
     .width('100%')
@@ -552,13 +583,19 @@ export struct AccountPane {
       }
       .width('100%')
 
-      Text('我的设备')
-        .fontSize(12)
-        .fontColor(this.t().textMuted)
-        .width('100%')
+      Row({ space: 6 }) {
+        Text('我的设备')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.t().textMuted)
+        Text('仅显示登录同一账号的设备')
+          .fontSize(11)
+          .fontColor(this.t().textDim)
+      }
+      .width('100%')
 
       if (this.devices.length === 0) {
-        Text('登录过的电脑和手机会出现在这里')
+        Text('登录同一账号的电脑和手机会自动出现在这里')
           .fontSize(12)
           .fontColor(this.t().textDim)
           .width('100%')

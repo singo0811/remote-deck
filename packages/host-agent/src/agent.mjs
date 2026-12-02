@@ -35,6 +35,7 @@ import {
 } from '@remote-deck/shared';
 import {
   capturePhoneFrame,
+  classifyPhoneStreamError,
   connectPhoneH264Stream,
   connectWirelessPhone,
   listConnectedPhones,
@@ -3395,7 +3396,15 @@ export class HostAgent {
                 ));
               },
               onError: (err) => {
-                session.sendJson({ type: MSG.PHONE_RESULT, op: 'stream_error', ok: false, error: err?.message || 'phone stream error' });
+                const info = err?.phoneStatus || classifyPhoneStreamError(err);
+                session.sendJson({
+                  type: MSG.PHONE_RESULT,
+                  op: info.waiting ? 'stream_waiting' : 'stream_error',
+                  ok: false,
+                  waiting: Boolean(info.waiting),
+                  code: info.code,
+                  error: info.message,
+                });
               },
               onClose: () => {
                 if (session.phoneStream === handle) session.phoneStream = null;
@@ -3405,7 +3414,16 @@ export class HostAgent {
             session.phoneStream = handle;
             session.sendJson({ type: MSG.PHONE_RESULT, reqId: msg.reqId, op: 'stream_started', ok: true, target: handle.target });
           } catch (err) {
-            session.sendJson({ type: MSG.PHONE_RESULT, reqId: msg.reqId, op: 'stream_error', ok: false, error: err?.message || '连接手机投屏失败' });
+            const info = err?.phoneStatus || classifyPhoneStreamError(err);
+            session.sendJson({
+              type: MSG.PHONE_RESULT,
+              reqId: msg.reqId,
+              op: info.waiting ? 'stream_waiting' : 'stream_error',
+              ok: false,
+              waiting: Boolean(info.waiting),
+              code: info.code,
+              error: info.message,
+            });
           }
           return;
         }
@@ -3518,7 +3536,13 @@ export class HostAgent {
           ws.send(env, { binary: true });
         },
         onError: (err) => {
-          sendJsonSafe({ type: 'error', error: err?.message || 'phone stream error' });
+          const info = err?.phoneStatus || classifyPhoneStreamError(err);
+          sendJsonSafe({
+            type: info.waiting ? 'waiting' : 'error',
+            code: info.code,
+            message: info.message,
+            error: info.message,
+          });
         },
         onClose: () => {
           sendJsonSafe({ type: 'closed' });
@@ -3535,7 +3559,13 @@ export class HostAgent {
       }
       sendJsonSafe({ type: 'connected', target: streamHandle.target });
     } catch (err) {
-      sendJsonSafe({ type: 'error', error: err?.message || '连接手机投屏失败' });
+      const info = err?.phoneStatus || classifyPhoneStreamError(err);
+      sendJsonSafe({
+        type: info.waiting ? 'waiting' : 'error',
+        code: info.code,
+        message: info.message,
+        error: info.message,
+      });
       try {
         ws.close();
       } catch {}
