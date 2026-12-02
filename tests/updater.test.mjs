@@ -716,3 +716,241 @@ test('desktop updater succeeds without GitHub connectivity and falls back across
   assert.equal(fbDl.status, 'ready');
   assert.equal(Buffer.from(await fs.readFile(fbDl.downloadedZipPath)).toString('utf8'), 'MIRROR-3-VALID-EXE');
 });
+
+test('desktop updater resumes interrupted downloads via HTTP Range across multiple TCP drops', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-range-resume-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {}));
+
+  const payload = Buffer.alloc(24 * 1024);
+  for (let i = 0; i < payload.length; i += 1) {
+    payload[i] = (i * 31 + 7) & 0xff;
+  }
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  const cut1 = 8192;
+  const cut2 = 16384;
+  const rangeHeaders = [];
+  let hits = 0;
+  let baseUrl = '';
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/api/updates/latest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: '1.2.5',
+          windows: {
+            name: 'RemoteDeck-1.2.5-Setup-win-x64.exe',
+            url: `${baseUrl}/dl.exe`,
+            size: payload.length,
+            sha256: sha,
+          },
+          hotManifest: { version: '1.2.5', minNativeVersion: '1.2.5' },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/dl.exe') {
+      hits += 1;
+      const rh = String(req.headers.range || '');
+      if (rh) rangeHeaders.push(rh);
+
+      if (hits === 1) {
+        res.writeHead(200, { 'content-length': payload.length, 'accept-ranges': 'bytes' });
+        res.write(payload.subarray(0, cut1), () => {
+          setTimeout(() => res.destroy(), 15);
+        });
+        return;
+      }
+      if (hits === 2) {
+        assert.equal(rh, `bytes=${cut1}-`);
+        res.writeHead(206, {
+          'content-range': `bytes ${cut1}-${payload.length - 1}/${payload.length}`,
+          'content-length': payload.length - cut1,
+        });
+        res.write(payload.subarray(cut1, cut2), () => {
+          setTimeout(() => res.destroy(), 15);
+        });
+        return;
+      }
+      assert.equal(rh, `bytes=${cut2}-`);
+      res.writeHead(206, {
+        'content-range': `bytes ${cut2}-${payload.length - 1}/${payload.length}`,
+        'content-length': payload.length - cut2,
+      });
+      res.end(payload.subarray(cut2));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const updater = createDesktopUpdater({
+    currentVersion: '1.2.4',
+    tempDir: tmpRoot,
+    getRelayBaseUrl: () => baseUrl,
+    downloadRetryDelayMs: 10,
+  });
+  await updater.check();
+  const ready = await updater.download();
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.progress, 100);
+  assert.equal(ready.sha256, sha);
+  assert.deepEqual(rangeHeaders, [`bytes=${cut1}-`, `bytes=${cut2}-`]);
+  assert.deepEqual(await fs.readFile(ready.downloadedZipPath), payload);
+});
+
+test('desktop updater aborts hung streams on idle timeout and resumes cleanly', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-stall-resume-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {}));
+
+  const payload = Buffer.alloc(16 * 1024, 0x5a);
+  for (let i = 0; i < payload.length; i += 1) {
+    payload[i] = (i * 17 + 3) & 0xff;
+  }
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  const half = 8192;
+  const hungSockets = new Set();
+  let hits = 0;
+  let baseUrl = '';
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/api/updates/latest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: '1.2.5',
+          windows: {
+            name: 'RemoteDeck-1.2.5-Setup-win-x64.exe',
+            url: `${baseUrl}/stall.exe`,
+            size: payload.length,
+            sha256: sha,
+          },
+          hotManifest: { version: '1.2.5', minNativeVersion: '1.2.5' },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/stall.exe') {
+      hits += 1;
+      if (hits === 1) {
+        hungSockets.add(res.socket);
+        res.on('close', () => hungSockets.delete(res.socket));
+        res.writeHead(200, { 'content-length': payload.length, 'accept-ranges': 'bytes' });
+        res.write(payload.subarray(0, half));
+        return; // intentionally stall without ending
+      }
+      assert.equal(req.headers.range, `bytes=${half}-`);
+      res.writeHead(206, {
+        'content-range': `bytes ${half}-${payload.length - 1}/${payload.length}`,
+        'content-length': payload.length - half,
+      });
+      res.end(payload.subarray(half));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const s of hungSockets) s.destroy();
+    srv.close();
+  });
+  baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const updater = createDesktopUpdater({
+    currentVersion: '1.2.4',
+    tempDir: tmpRoot,
+    getRelayBaseUrl: () => baseUrl,
+    downloadIdleTimeoutMs: 250,
+    downloadRetryDelayMs: 10,
+  });
+  await updater.check();
+  const ready = await updater.download();
+  assert.equal(ready.status, 'ready');
+  assert.equal(hits, 2);
+  assert.deepEqual(await fs.readFile(ready.downloadedZipPath), payload);
+});
+
+test('relay returns local updates metadata non-blocking and serves ETag / Last-Modified / If-Range with requestTimeout=0', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-relay-fast-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {}));
+
+  const exePayload = Buffer.from('REMOTE-DECK-RANGE-IFRANGE-TEST', 'utf8');
+  const exeSha = crypto.createHash('sha256').update(exePayload).digest('hex');
+  const relDir = path.join(tmpRoot, 'releases');
+  await fs.mkdir(path.join(relDir, 'v1.2.5'), { recursive: true });
+  await fs.writeFile(path.join(relDir, 'v1.2.5', 'RemoteDeck-1.2.5-Setup-win-x64.exe'), exePayload);
+  await fs.writeFile(
+    path.join(relDir, 'hot-manifest.json'),
+    JSON.stringify({
+      version: '1.2.5',
+      minNativeVersion: '1.2.5',
+      windowsExeAsset: 'RemoteDeck-1.2.5-Setup-win-x64.exe',
+      windowsExeSize: exePayload.length,
+      windowsExeSha256: exeSha,
+      notes: '- 本地镜像更新说明',
+    }),
+    'utf8',
+  );
+
+  const relay = createRelayServer({
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tmpRoot,
+    updatesFetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('upstream timed out')), 10000);
+        timer.unref?.();
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          },
+          { once: true },
+        );
+      }),
+  });
+  const addr = await relay.start();
+  t.after(() => relay.stop());
+  const relayBase = `http://127.0.0.1:${addr.port}`;
+
+  assert.equal(relay.httpServer.requestTimeout, 0);
+
+  const t0 = Date.now();
+  const latestRes = await fetch(`${relayBase}/api/updates/latest`);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(latestRes.status, 200);
+  assert.ok(elapsedMs < 500, `expected <500ms, got ${elapsedMs}ms`);
+  const latest = await latestRes.json();
+  assert.equal(latest.version, '1.2.5');
+  assert.equal(latest.notes, '- 本地镜像更新说明');
+
+  const assetUrl = `${relayBase}/api/updates/download/v1.2.5/RemoteDeck-1.2.5-Setup-win-x64.exe`;
+  const headRes = await fetch(assetUrl, { method: 'HEAD' });
+  assert.equal(headRes.status, 200);
+  const etag = headRes.headers.get('etag');
+  const lastMod = headRes.headers.get('last-modified');
+  assert.ok(etag && etag.length > 0);
+  assert.ok(lastMod && lastMod.length > 0);
+  assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+
+  const matchRes = await fetch(assetUrl, {
+    headers: { Range: 'bytes=7-11', 'If-Range': etag },
+  });
+  assert.equal(matchRes.status, 206);
+  assert.equal(await matchRes.text(), 'DECK-');
+
+  const staleRes = await fetch(assetUrl, {
+    headers: { Range: 'bytes=7-11', 'If-Range': '"stale-etag"' },
+  });
+  assert.equal(staleRes.status, 200);
+  assert.equal(await staleRes.text(), 'REMOTE-DECK-RANGE-IFRANGE-TEST');
+});

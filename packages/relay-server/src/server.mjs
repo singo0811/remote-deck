@@ -64,6 +64,8 @@ export function createRelayServer(options = {}) {
         : '';
   let updatesCache = null;
   let updatesCacheAt = 0;
+  let upstreamRefreshPromise = null;
+  const serverAbort = new AbortController();
 
   function resolveRequestOrigin(req) {
     const rawProto = String(req.headers['x-forwarded-proto'] || '')
@@ -170,13 +172,27 @@ export function createRelayServer(options = {}) {
     }
   }
 
+  function fetchWithAbort(url, init, timeoutMs) {
+    const ac = new AbortController();
+    const onServerAbort = () => ac.abort(serverAbort.signal.reason || new Error('server stopped'));
+    if (serverAbort.signal.aborted) {
+      onServerAbort();
+    } else {
+      serverAbort.signal.addEventListener('abort', onServerAbort, { once: true });
+    }
+    const timer = setTimeout(() => ac.abort(new Error('upstream timeout')), timeoutMs);
+    timer.unref?.();
+    return updatesFetchImpl(url, { ...init, signal: ac.signal }).finally(() => {
+      clearTimeout(timer);
+      serverAbort.signal.removeEventListener('abort', onServerAbort);
+    });
+  }
+
   async function loadViaReleaseCdn() {
-    const res = await updatesFetchImpl(
+    const res = await fetchWithAbort(
       `${githubReleaseBase}/${githubRepo}/releases/latest/download/hot-manifest.json`,
-      {
-        headers: { 'user-agent': 'RemoteDeck-Relay' },
-        signal: AbortSignal.timeout(12000),
-      },
+      { headers: { 'user-agent': 'RemoteDeck-Relay' } },
+      8000,
     );
     if (!res.ok) {
       throw new Error(`GitHub Release CDN HTTP ${res.status}`);
@@ -189,13 +205,16 @@ export function createRelayServer(options = {}) {
   }
 
   async function loadViaGitHubApi() {
-    const res = await updatesFetchImpl(`${githubApiBase}/repos/${githubRepo}/releases/latest`, {
-      headers: {
-        'user-agent': 'RemoteDeck-Relay',
-        accept: 'application/vnd.github+json',
+    const res = await fetchWithAbort(
+      `${githubApiBase}/repos/${githubRepo}/releases/latest`,
+      {
+        headers: {
+          'user-agent': 'RemoteDeck-Relay',
+          accept: 'application/vnd.github+json',
+        },
       },
-      signal: AbortSignal.timeout(12000),
-    });
+      8000,
+    );
     if (!res.ok) {
       throw new Error(`GitHub HTTP ${res.status}`);
     }
@@ -206,12 +225,9 @@ export function createRelayServer(options = {}) {
     return picked;
   }
 
-  async function fetchLatestReleaseMeta() {
-    const localPayload = await loadLocalReleaseMeta();
-    const now = Date.now();
-    let upstreamPayload = updatesCache && now - updatesCacheAt < updatesCacheTtlMs ? updatesCache : null;
-
-    if (!upstreamPayload) {
+  async function refreshUpstreamMeta() {
+    if (upstreamRefreshPromise) return await upstreamRefreshPromise;
+    upstreamRefreshPromise = (async () => {
       try {
         const strategies = !customGithubApiBase
           ? [loadViaReleaseCdn, loadViaGitHubApi]
@@ -222,6 +238,9 @@ export function createRelayServer(options = {}) {
         let picked = null;
         let lastErr = null;
         for (const loadMeta of strategies) {
+          if (serverAbort.signal.aborted) {
+            throw new Error('server stopped');
+          }
           try {
             picked = await loadMeta();
             break;
@@ -239,12 +258,13 @@ export function createRelayServer(options = {}) {
               (picked.webHot && !picked.webHot.sha256) ||
               (picked.harmony && !picked.harmony.sha256)),
         );
-        if (needChecksums) {
+        if (needChecksums && !serverAbort.signal.aborted) {
           try {
-            const sumRes = await updatesFetchImpl(picked.checksumsUrl, {
-              headers: { 'user-agent': 'RemoteDeck-Relay' },
-              signal: AbortSignal.timeout(8000),
-            });
+            const sumRes = await fetchWithAbort(
+              picked.checksumsUrl,
+              { headers: { 'user-agent': 'RemoteDeck-Relay' } },
+              8000,
+            );
             if (sumRes.ok) {
               const sums = parseSha256Sums(await sumRes.text());
               if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
@@ -259,18 +279,19 @@ export function createRelayServer(options = {}) {
             }
           } catch {}
         }
-        if (picked.hotManifestUrl && !picked.hotManifest) {
+        if (picked.hotManifestUrl && !picked.hotManifest && !serverAbort.signal.aborted) {
           try {
-            const hmRes = await updatesFetchImpl(picked.hotManifestUrl, {
-              headers: { 'user-agent': 'RemoteDeck-Relay' },
-              signal: AbortSignal.timeout(8000),
-            });
+            const hmRes = await fetchWithAbort(
+              picked.hotManifestUrl,
+              { headers: { 'user-agent': 'RemoteDeck-Relay' } },
+              8000,
+            );
             if (hmRes.ok) {
               picked.hotManifest = await hmRes.json();
             }
           } catch {}
         }
-        upstreamPayload = {
+        const payload = {
           ok: true,
           repo: picked.repo,
           tag: picked.tag,
@@ -283,33 +304,58 @@ export function createRelayServer(options = {}) {
           harmony: picked.harmony,
           hotManifest: picked.hotManifest || null,
         };
-        updatesCache = upstreamPayload;
+        updatesCache = payload;
         updatesCacheAt = Date.now();
+        return { ok: true, payload };
       } catch (err) {
-        if (updatesCache) {
-          upstreamPayload = updatesCache;
-        } else if (!localPayload) {
-          return {
-            ok: false,
-            repo: githubRepo,
-            error: err?.message || '无法获取最新版本信息',
-          };
-        }
+        return { ok: false, error: err };
+      } finally {
+        upstreamRefreshPromise = null;
       }
-    }
+    })();
+    return await upstreamRefreshPromise;
+  }
 
-    if (localPayload && (!upstreamPayload || compareSemver(localPayload.version, upstreamPayload.version) >= 0)) {
+  async function fetchLatestReleaseMeta() {
+    const localPayload = await loadLocalReleaseMeta();
+    const now = Date.now();
+    const cacheFresh = Boolean(updatesCache && now - updatesCacheAt < updatesCacheTtlMs);
+
+    if (localPayload) {
+      // Never block client update checks on slow upstream when local synced release exists.
+      if (!cacheFresh) {
+        void refreshUpstreamMeta().catch(() => {});
+      }
+      if (updatesCache && compareSemver(updatesCache.version, localPayload.version) > 0) {
+        return updatesCache;
+      }
       if (
-        upstreamPayload &&
-        compareSemver(localPayload.version, upstreamPayload.version) === 0 &&
+        updatesCache &&
+        compareSemver(localPayload.version, updatesCache.version) === 0 &&
         !localPayload.notes &&
-        upstreamPayload.notes
+        updatesCache.notes
       ) {
-        return { ...localPayload, notes: upstreamPayload.notes };
+        return { ...localPayload, notes: updatesCache.notes };
       }
       return localPayload;
     }
-    return upstreamPayload || localPayload;
+
+    if (cacheFresh) {
+      return updatesCache;
+    }
+
+    const refreshed = await refreshUpstreamMeta();
+    if (refreshed.ok) {
+      return refreshed.payload;
+    }
+    if (updatesCache) {
+      return updatesCache;
+    }
+    return {
+      ok: false,
+      repo: githubRepo,
+      error: refreshed.error?.message || '无法获取最新版本信息',
+    };
   }
 
   function escapeHtml(str) {
@@ -334,6 +380,9 @@ export function createRelayServer(options = {}) {
   }
 
   async function handleUpdateDownload(req, res, url) {
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
+
     const rest = url.pathname.slice('/api/updates/download/'.length);
     const parts = rest.split('/');
     let tag = '';
@@ -359,6 +408,7 @@ export function createRelayServer(options = {}) {
       'content-type': contentType,
       'cache-control': 'public, max-age=86400',
       'accept-ranges': 'bytes',
+      'x-accel-buffering': 'no',
       ...(isBinaryAsset ? { 'content-disposition': `attachment; filename="${asset}"` } : {}),
     };
     const localPath = releasesDir ? path.join(releasesDir, tag, asset) : '';
@@ -368,12 +418,26 @@ export function createRelayServer(options = {}) {
         const st = await fs.stat(localPath);
         if (st.isFile()) {
           const total = st.size;
+          const etag = `"${total}-${Math.trunc(st.mtimeMs)}"`;
+          const lastModified = st.mtime.toUTCString();
+          const fileHeaders = {
+            ...baseHeaders,
+            etag,
+            'last-modified': lastModified,
+          };
           if (req.method === 'HEAD') {
-            res.writeHead(200, { ...baseHeaders, 'content-length': total });
+            res.writeHead(200, { ...fileHeaders, 'content-length': total });
             res.end();
             return;
           }
-          const rangeHeader = String(req.headers.range || '').trim();
+          let rangeHeader = String(req.headers.range || '').trim();
+          const ifRange = String(req.headers['if-range'] || '').trim();
+          if (rangeHeader && ifRange) {
+            const normIfRange = ifRange.replace(/^W\//i, '').trim();
+            if (normIfRange !== etag && ifRange !== lastModified) {
+              rangeHeader = '';
+            }
+          }
           if (rangeHeader) {
             const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
             if (!m || (!m[1] && !m[2])) {
@@ -390,12 +454,14 @@ export function createRelayServer(options = {}) {
             }
             end = Math.min(end, total - 1);
             res.writeHead(206, {
-              ...baseHeaders,
+              ...fileHeaders,
               'content-range': `bytes ${start}-${end}/${total}`,
               'content-length': end - start + 1,
             });
-            const stream = fsSync.createReadStream(localPath, { start, end });
-            req.on('close', () => stream.destroy());
+            const stream = fsSync.createReadStream(localPath, { start, end, highWaterMark: 256 * 1024 });
+            const stopStream = () => stream.destroy();
+            req.on('close', stopStream);
+            res.on('close', stopStream);
             stream.on('error', () => {
               if (!res.writableEnded) res.destroy();
             });
@@ -403,9 +469,11 @@ export function createRelayServer(options = {}) {
             return;
           }
 
-          res.writeHead(200, { ...baseHeaders, 'content-length': total });
-          const stream = fsSync.createReadStream(localPath);
-          req.on('close', () => stream.destroy());
+          res.writeHead(200, { ...fileHeaders, 'content-length': total });
+          const stream = fsSync.createReadStream(localPath, { highWaterMark: 256 * 1024 });
+          const stopStream = () => stream.destroy();
+          req.on('close', stopStream);
+          res.on('close', stopStream);
           stream.on('error', () => {
             if (!res.writableEnded) res.destroy();
           });
@@ -418,12 +486,15 @@ export function createRelayServer(options = {}) {
     const upstreamUrl = `${githubReleaseBase}/${githubRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
     let upRes;
     try {
-      upRes = await updatesFetchImpl(upstreamUrl, {
-        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-        headers: { 'user-agent': 'RemoteDeck-Relay' },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(300000),
-      });
+      upRes = await fetchWithAbort(
+        upstreamUrl,
+        {
+          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+          headers: { 'user-agent': 'RemoteDeck-Relay' },
+          redirect: 'follow',
+        },
+        1800000,
+      );
     } catch (err) {
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: `上游下载失败: ${err?.message || 'network error'}` }));
@@ -447,6 +518,7 @@ export function createRelayServer(options = {}) {
     const outHeaders = {
       'content-type': contentType,
       'cache-control': 'public, max-age=86400',
+      'x-accel-buffering': 'no',
       ...(isBinaryAsset ? { 'content-disposition': `attachment; filename="${asset}"` } : {}),
       ...(Number.isFinite(upLen) && upLen > 0 ? { 'content-length': upLen } : {}),
     };
@@ -866,6 +938,10 @@ export function createRelayServer(options = {}) {
     await serveStatic(req, res);
   });
 
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 60000;
+  httpServer.keepAliveTimeout = 65000;
+
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
   httpServer.on('upgrade', (req, socket, head) => {
@@ -1145,6 +1221,7 @@ export function createRelayServer(options = {}) {
       };
     },
     async stop() {
+      serverAbort.abort(new Error('server stopped'));
       for (const client of wss.clients) {
         client.close(1001, 'server shutting down');
       }

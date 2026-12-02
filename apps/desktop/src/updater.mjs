@@ -188,6 +188,9 @@ export function createDesktopUpdater(options = {}) {
   const apiBaseUrl = String(options.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
   const releaseBaseUrl = String(options.releaseBaseUrl || 'https://github.com').replace(/\/+$/, '');
   const getRelayBaseUrl = options.getRelayBaseUrl;
+  const downloadIdleTimeoutMs = Math.max(100, Number(options.downloadIdleTimeoutMs || 45000));
+  const downloadMaxRetries = Math.max(1, Number(options.downloadMaxRetries || 8));
+  const downloadRetryDelayMs = Math.max(0, Number(options.downloadRetryDelayMs ?? 1500));
   const onStateChange = options.onStateChange;
   const onHotWebApplied = options.onHotWebApplied;
   const onReloadForHotUpdate = options.onReloadForHotUpdate;
@@ -284,7 +287,7 @@ export function createDesktopUpdater(options = {}) {
     }
     const res = await fetchImpl(`${relayBase}/api/updates/latest`, {
       headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(12000),
     });
     if (!res.ok) {
       throw new Error(`中继更新接口 HTTP ${res.status}`);
@@ -554,83 +557,264 @@ export function createDesktopUpdater(options = {}) {
       await fs.mkdir(updateDir, { recursive: true });
       const zipPath = path.join(updateDir, state.assetName);
       const partPath = `${zipPath}.part`;
-      await fs.rm(partPath, { force: true }).catch(() => {});
-
+      const metaPath = `${partPath}.meta.json`;
       const expectedSize = Number(state.assetSize || 0);
+
+      async function removePartFiles() {
+        await fs.rm(partPath, { force: true }).catch(() => {});
+        await fs.rm(metaPath, { force: true }).catch(() => {});
+      }
+
+      async function readValidPartInfo() {
+        try {
+          const [st, rawMeta] = await Promise.all([fs.stat(partPath), fs.readFile(metaPath, 'utf8')]);
+          const meta = JSON.parse(rawMeta);
+          if (
+            !st.isFile() ||
+            meta?.assetName !== state.assetName ||
+            meta?.version !== state.latestVersion ||
+            String(meta?.sha256 || '').toLowerCase() !== String(state.sha256 || '').toLowerCase() ||
+            st.size <= 0 ||
+            (expectedSize > 0 && st.size > expectedSize)
+          ) {
+            return null;
+          }
+          return {
+            offset: st.size,
+            totalBytes: Number(meta.totalBytes || expectedSize || 0),
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      async function writePartMeta(resolvedTotal) {
+        try {
+          await fs.writeFile(
+            metaPath,
+            JSON.stringify({
+              assetName: state.assetName,
+              version: state.latestVersion,
+              sha256: String(state.sha256 || '').toLowerCase(),
+              totalBytes: Number(resolvedTotal || expectedSize || 0),
+            }),
+            'utf8',
+          );
+        } catch {}
+      }
+
+      const existingPart = await readValidPartInfo();
+      let downloadedBytes = existingPart ? existingPart.offset : 0;
+      let totalBytes = existingPart && existingPart.totalBytes > 0 ? existingPart.totalBytes : expectedSize;
+      if (!existingPart) {
+        await removePartFiles();
+      }
+
+      let actualHash = '';
+      let downloadSucceeded = false;
+
+      if (existingPart && expectedSize > 0 && existingPart.offset === expectedSize) {
+        try {
+          const candidateHash = await computeFileSha256(partPath);
+          if (!state.sha256 || candidateHash === state.sha256.toLowerCase()) {
+            actualHash = candidateHash;
+            await fs.rm(metaPath, { force: true }).catch(() => {});
+            downloadSucceeded = true;
+          } else {
+            await removePartFiles();
+            downloadedBytes = 0;
+          }
+        } catch {
+          await removePartFiles();
+          downloadedBytes = 0;
+        }
+      }
+
+      const initialPct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
       setState({
         status: 'downloading',
-        downloadedBytes: 0,
-        totalBytes: expectedSize,
-        progress: 0,
+        downloadedBytes,
+        totalBytes,
+        progress: initialPct,
         downloadedZipPath: '',
         error: '',
       });
 
-      try {
-        let downloadedBytes = 0;
-        let totalBytes = expectedSize;
-        let actualHash = '';
-        let lastErr = null;
-        let downloadSucceeded = false;
+      async function downloadAttempt(url, offset) {
+        const ac = new AbortController();
+        let idleTimer = null;
+        const resetIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            ac.abort(new Error('下载连接超时'));
+          }, downloadIdleTimeoutMs);
+        };
+        resetIdleTimer();
 
-        for (let idx = 0; idx < candidates.length; idx += 1) {
-          const url = candidates[idx];
-          await fs.rm(partPath, { force: true }).catch(() => {});
+        try {
+          const reqHeaders = { 'user-agent': `RemoteDeck/${currentVersion}` };
+          if (offset > 0) {
+            reqHeaders.range = `bytes=${offset}-`;
+          }
+          const res = await fetchImpl(url, {
+            headers: reqHeaders,
+            redirect: 'follow',
+            signal: ac.signal,
+          });
+          resetIdleTimer();
+
+          if (res.status === 416) {
+            const cr = String(res.headers?.get?.('content-range') || '');
+            const m = cr.match(/bytes\s+\*\/(\d+)/i);
+            const rangeTotal = m ? Number(m[1]) : 0;
+            if (
+              offset > 0 &&
+              ((rangeTotal > 0 && offset === rangeTotal) || (expectedSize > 0 && offset === expectedSize))
+            ) {
+              downloadedBytes = offset;
+              totalBytes = rangeTotal || expectedSize;
+              return;
+            }
+            await removePartFiles();
+            const rangeErr = new Error('断点信息已失效，正在重新下载');
+            rangeErr.resetOffset = true;
+            throw rangeErr;
+          }
+
+          if (res.status === 403 || res.status === 404 || res.status === 410) {
+            const fatalErr = new Error(`下载失败 (HTTP ${res.status})`);
+            fatalErr.fatalForCandidate = true;
+            throw fatalErr;
+          }
+          if (!res.ok || !res.body) {
+            const httpErr = new Error(`下载失败 (HTTP ${res.status})`);
+            httpErr.httpStatus = res.status;
+            throw httpErr;
+          }
+          const ct = String(res.headers?.get?.('content-type') || '');
+          if (/^text\/html/i.test(ct)) {
+            const htmlErr = new Error('下载源返回了非安装包响应');
+            htmlErr.fatalForCandidate = true;
+            throw htmlErr;
+          }
+
+          const headerLen = Number(res.headers?.get?.('content-length') || 0);
+          let writePos = 0;
+          let resolvedTotal = totalBytes;
+          let openFlags = 'w';
+
+          if (offset > 0 && res.status === 206) {
+            const cr = String(res.headers?.get?.('content-range') || '');
+            const m = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+            const rangeStart = m ? Number(m[1]) : -1;
+            const rangeTotal = m && m[3] !== '*' ? Number(m[3]) : 0;
+            if (!m || rangeStart !== offset) {
+              await removePartFiles();
+              const mismatchErr = new Error('服务端断点范围不匹配，正在重新下载');
+              mismatchErr.resetOffset = true;
+              throw mismatchErr;
+            }
+            resolvedTotal = rangeTotal > 0 ? rangeTotal : headerLen > 0 ? offset + headerLen : expectedSize;
+            writePos = offset;
+            openFlags = 'r+';
+          } else {
+            resolvedTotal = headerLen > 0 ? headerLen : expectedSize;
+            writePos = 0;
+            openFlags = 'w';
+            if (offset > 0) {
+              await removePartFiles();
+            }
+          }
+
+          await writePartMeta(resolvedTotal);
+          downloadedBytes = writePos;
+          totalBytes = resolvedTotal;
+          let lastEmitAt = Date.now();
+
+          const fh = await fs.open(partPath, openFlags);
           try {
-            const res = await fetchImpl(url, {
-              headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-              redirect: 'follow',
-              signal: AbortSignal.timeout(300000),
-            });
-            if (!res.ok || !res.body) {
-              throw new Error(`下载失败 (HTTP ${res.status})`);
-            }
-            const ct = String(res.headers?.get?.('content-type') || '');
-            if (/^text\/html/i.test(ct)) {
-              throw new Error('下载源返回了非安装包响应');
-            }
-
-            const headerLen = Number(res.headers?.get?.('content-length') || 0);
-            totalBytes = headerLen > 0 ? headerLen : expectedSize;
-            const hash = crypto.createHash('sha256');
-            downloadedBytes = 0;
-            let lastEmitAt = Date.now();
-
-            const fh = await fs.open(partPath, 'w');
-            try {
-              for await (const rawChunk of res.body) {
-                const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-                await fh.write(buf);
-                hash.update(buf);
+            for await (const rawChunk of res.body) {
+              resetIdleTimer();
+              const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+              if (buf.length > 0) {
+                await fh.write(buf, 0, buf.length, downloadedBytes);
                 downloadedBytes += buf.length;
-                const now = Date.now();
-                if (now - lastEmitAt >= 150) {
-                  lastEmitAt = now;
-                  const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
-                  setState({
-                    status: 'downloading',
-                    downloadedBytes,
-                    totalBytes,
-                    progress: pct,
-                  });
+              }
+              const now = Date.now();
+              if (now - lastEmitAt >= 150) {
+                lastEmitAt = now;
+                const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+                setState({
+                  status: 'downloading',
+                  downloadedBytes,
+                  totalBytes,
+                  progress: pct,
+                });
+              }
+            }
+          } finally {
+            await fh.close();
+          }
+
+          if (totalBytes > 0 && downloadedBytes < totalBytes) {
+            throw new Error(`下载连接中断 (${downloadedBytes}/${totalBytes})`);
+          }
+        } finally {
+          if (idleTimer) clearTimeout(idleTimer);
+        }
+      }
+
+      try {
+        let lastErr = null;
+
+        for (let idx = 0; !downloadSucceeded && idx < candidates.length; idx += 1) {
+          const url = candidates[idx];
+          for (let attempt = 0; attempt < downloadMaxRetries; attempt += 1) {
+            const saved = await readValidPartInfo();
+            const currentOffset = saved ? saved.offset : 0;
+            downloadedBytes = currentOffset;
+            if (saved?.totalBytes > 0) {
+              totalBytes = saved.totalBytes;
+            }
+
+            try {
+              await downloadAttempt(url, currentOffset);
+              actualHash = await computeFileSha256(partPath);
+              if (state.sha256 && actualHash !== state.sha256.toLowerCase()) {
+                await removePartFiles();
+                const shaErr = new Error('安装包 SHA-256 校验失败，请重试');
+                shaErr.fatalForCandidate = true;
+                shaErr.shaMismatch = true;
+                throw shaErr;
+              }
+
+              await fs.rm(metaPath, { force: true }).catch(() => {});
+              downloadSucceeded = true;
+              break;
+            } catch (attemptErr) {
+              lastErr = attemptErr;
+              if (attemptErr?.shaMismatch) {
+                downloadedBytes = 0;
+              } else {
+                const post = await readValidPartInfo();
+                downloadedBytes = post ? post.offset : 0;
+                if (post?.totalBytes > 0) totalBytes = post.totalBytes;
+              }
+              const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+              setState({ status: 'downloading', downloadedBytes, totalBytes, progress: pct });
+
+              if (
+                attemptErr?.fatalForCandidate ||
+                (attemptErr?.httpStatus >= 500 && currentOffset === 0 && idx + 1 < candidates.length)
+              ) {
+                break;
+              }
+              if (attempt + 1 < downloadMaxRetries) {
+                const delay = Math.min(5000, downloadRetryDelayMs * (attempt + 1));
+                if (delay > 0) {
+                  await new Promise((resolve) => setTimeout(resolve, delay));
                 }
               }
-            } finally {
-              await fh.close();
-            }
-
-            actualHash = hash.digest('hex').toLowerCase();
-            if (state.sha256 && actualHash !== state.sha256.toLowerCase()) {
-              throw new Error('安装包 SHA-256 校验失败，请重试');
-            }
-
-            downloadSucceeded = true;
-            break;
-          } catch (candidateErr) {
-            lastErr = candidateErr;
-            await fs.rm(partPath, { force: true }).catch(() => {});
-            if (idx + 1 < candidates.length) {
-              setState({ status: 'downloading', downloadedBytes: 0, progress: 0 });
             }
           }
         }
@@ -702,12 +886,20 @@ export function createDesktopUpdater(options = {}) {
         });
         return getState();
       } catch (err) {
-        await fs.rm(partPath, { force: true }).catch(() => {});
+        if (err?.shaMismatch) {
+          await removePartFiles();
+          downloadedBytes = 0;
+        }
+        const saved = err?.shaMismatch ? null : await readValidPartInfo();
+        const savedBytes = saved ? saved.offset : 0;
+        const savedTotal = saved?.totalBytes > 0 ? saved.totalBytes : totalBytes;
+        const savedPct = savedTotal > 0 ? Math.min(99, Math.round((savedBytes / savedTotal) * 100)) : 0;
         setState({
           status: 'error',
           error: err?.message || '下载更新失败',
-          downloadedBytes: 0,
-          progress: 0,
+          downloadedBytes: savedBytes,
+          totalBytes: savedTotal,
+          progress: savedPct,
           downloadedZipPath: '',
         });
         return getState();

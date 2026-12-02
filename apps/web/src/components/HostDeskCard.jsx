@@ -646,7 +646,7 @@ export function HostSettingsPanel({
                     {updateState?.status === 'checking'
                       ? '正在检查更新...'
                       : updateState?.status === 'downloading'
-                        ? `正在下载${updateState.updateMode === 'hot' ? '前端热更新' : ''} v${updateState.latestVersion} (${updateState.progress || 0}%)`
+                        ? `正在下载${updateState.updateMode === 'hot' ? '前端热更新' : ''} v${updateState.latestVersion} (${updateState.progress || 0}%${updateState.totalBytes > 0 ? `, ${(updateState.downloadedBytes / (1024 * 1024)).toFixed(1)}/${(updateState.totalBytes / (1024 * 1024)).toFixed(1)} MB` : ''})`
                         : updateState?.status === 'hot-ready'
                           ? `前端热更新 v${updateState.latestVersion} 已就绪，点击立即热刷新（不断开连接）`
                           : updateState?.status === 'ready'
@@ -658,7 +658,9 @@ export function HostSettingsPanel({
                                 : updateState?.status === 'installing'
                                   ? '正在应用更新并准备重启...'
                                   : updateState?.status === 'error'
-                                    ? `更新检查失败: ${updateState.error || '网络异常'}`
+                                    ? (updateState.downloadedBytes > 0
+                                      ? `更新下载中断 (${updateState.progress || 0}%): ${updateState.error || '网络异常'}`
+                                      : `更新检查失败: ${updateState.error || '网络异常'}`)
                                     : '自动检测并获取最新版本'}
                   </div>
                 </div>
@@ -671,13 +673,15 @@ export function HostSettingsPanel({
                   >
                     {updateState?.status === 'checking' ? '检查中...' : '检查更新'}
                   </button>
-                  {updateState?.status === 'available' && (
+                  {(updateState?.status === 'available' || (updateState?.status === 'error' && updateState?.downloadUrl)) && (
                     <button
                       type="button"
                       className="btn-primary btn-sm"
                       onClick={() => desktopApi.downloadUpdate?.()}
                     >
-                      {updateState.updateMode === 'hot' ? '立即热更新' : '下载更新'}
+                      {updateState.status === 'error'
+                        ? (updateState.downloadedBytes > 0 ? '继续下载' : '重试下载')
+                        : (updateState.updateMode === 'hot' ? '立即热更新' : '下载更新')}
                     </button>
                   )}
                   {(updateState?.status === 'ready' || updateState?.status === 'hot-ready') && (

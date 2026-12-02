@@ -146,7 +146,7 @@ async function sha256File(filePath) {
   return hash.digest('hex').toLowerCase();
 }
 
-async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '' } = {}) {
+async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '', notes = '', notesFile = '' } = {}) {
   const installersDir = path.join(repoRoot, 'dist/installers');
   await fs.mkdir(installersDir, { recursive: true });
 
@@ -244,6 +244,11 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
   const harmonyStat = await fs.stat(hapOut);
   const harmonySha256 = await sha256File(hapOut);
 
+  let resolvedNotes = String(notes || '').trim();
+  if (!resolvedNotes && notesFile) {
+    resolvedNotes = (await fs.readFile(path.resolve(repoRoot, notesFile), 'utf8')).trim();
+  }
+
   const hotManifestPath = path.join(installersDir, 'hot-manifest.json');
   const hotManifest = {
     version,
@@ -260,6 +265,7 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
     defaultServer: 'https://miaosizhineng.online',
     preferHevc: true,
     defaultQuality: 'auto',
+    notes: resolvedNotes,
     notice: '',
     harmonyNotice: '',
     publishedAt: new Date().toISOString(),
@@ -346,6 +352,8 @@ async function main() {
     await buildArtifacts(version, {
       allowUnsignedHap: opts.allowUnsignedHap,
       minNative: opts.minNative,
+      notes: opts.notes,
+      notesFile: opts.notesFile,
     });
   }
   if (opts.publish) {
