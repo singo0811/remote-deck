@@ -3,7 +3,7 @@ import { toHttpBase, toWsUrl } from '../lib/transport.js';
 import { HostHeroPanel, HostSettingsPanel, useHostDesk } from './HostDeskCard.jsx';
 import { PhoneMirrorPane } from './PhoneMirrorPane.jsx';
 import AccountPane from './AccountPane.jsx';
-import { accountApiBase, setAccountApiBase } from '../lib/account.js';
+import { DEFAULT_RELAY_URL, accountApiBase, setAccountApiBase } from '../lib/account.js';
 import {
   getAllTags,
   getDeviceThumbnail,
@@ -199,7 +199,7 @@ export function ConnectView({
     const isLoopback = (u) => /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(String(u || ''));
     if (acctBase && (!desktopApi || !isLoopback(acctBase))) return toHttpBase(acctBase);
     if (!desktopApi && origin && !isLoopback(origin)) return toHttpBase(origin);
-    return '';
+    return DEFAULT_RELAY_URL;
   };
 
   const buildAutoRoute = (targetDeviceId, bookItem = null, lanItem = null) => {

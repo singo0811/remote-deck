@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 export const DEFAULT_GITHUB_REPO = 'singo0811/remote-deck';
+export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
 
 function normalizeVersionParts(ver) {
   const clean = String(ver || '').trim().replace(/^v/i, '');

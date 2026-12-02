@@ -26,12 +26,8 @@ if (!existsSync(path.join(webDist, 'index.html'))) {
 }
 
 console.log(`Packaging RemoteDeck -> ${outDir}`);
-if (customOutput) {
-  await fs.mkdir(outDir);
-} else {
-  await fs.rm(outDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
-  await fs.mkdir(outDir, { recursive: true });
-}
+await fs.rm(outDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+await fs.mkdir(outDir, { recursive: true });
 
 // 1. Copy Electron runtime and rename electron.exe -> RemoteDeck.exe
 await fs.cp(electronDist, outDir, { recursive: true });

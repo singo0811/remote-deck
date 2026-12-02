@@ -46,8 +46,6 @@ export function useHostDesk(desktopApi) {
   const [adminAuto, setAdminAuto] = useState(false);
   const [tunnelToken, setTunnelToken] = useState('');
   const [tunnelHostname, setTunnelHostname] = useState('');
-  const [relayUrl, setRelayUrl] = useState('');
-  const [relaySecret, setRelaySecret] = useState('');
   const [tsnetAuthKey, setTsnetAuthKey] = useState('');
   const [tsAuthQrUrl, setTsAuthQrUrl] = useState('');
   const [svcStatus, setSvcStatus] = useState(null);
@@ -74,11 +72,6 @@ export function useHostDesk(desktopApi) {
       if (!mounted || !cfg) return;
       setTunnelToken(cfg.token || '');
       setTunnelHostname(cfg.hostname || '');
-    });
-    desktopApi.getRelayConfig?.().then((cfg) => {
-      if (!mounted || !cfg) return;
-      setRelayUrl(cfg.relayUrl || '');
-      setRelaySecret(cfg.relaySecret || '');
     });
     desktopApi.getServiceStatus?.().then((st) => { if (mounted) setSvcStatus(st); });
 
@@ -209,10 +202,6 @@ export function useHostDesk(desktopApi) {
     setTunnelToken,
     tunnelHostname,
     setTunnelHostname,
-    relayUrl,
-    setRelayUrl,
-    relaySecret,
-    setRelaySecret,
     tsnetAuthKey,
     setTsnetAuthKey,
     tsAuthQrUrl,
@@ -540,10 +529,6 @@ export function HostSettingsPanel({
     setTunnelToken,
     tunnelHostname,
     setTunnelHostname,
-    relayUrl,
-    setRelayUrl,
-    relaySecret,
-    setRelaySecret,
     tsnetAuthKey,
     setTsnetAuthKey,
     svcStatus,
@@ -651,7 +636,7 @@ export function HostSettingsPanel({
               <div className="settings-row">
                 <div>
                   <div className="settings-row-title">
-                    软件更新 (程序 v{updateState?.currentVersion || '1.2.0'}
+                    软件更新 (程序 v{updateState?.currentVersion || '1.2.1'}
                     {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
                       ? ` / 界面 v${updateState.activeWebVersion}`
                       : ''}
@@ -849,7 +834,7 @@ export function HostSettingsPanel({
               <div className="settings-row">
                 <div>
                   <div className="settings-row-title">高级网络设置</div>
-                  <div className="settings-row-desc">自建中继服务器、外网隧道与虚拟组网（普通用户无需配置）</div>
+                  <div className="settings-row-desc">外网隧道与虚拟组网（已默认内置公网中继，无需手动配置）</div>
                 </div>
                 <button
                   type="button"
@@ -865,29 +850,12 @@ export function HostSettingsPanel({
               <div className="settings-group">
                 <div className="settings-row">
                   <div>
-                    <div className="settings-row-title">公网中继服务器</div>
-                    <div className="settings-row-desc">状态: {hostStatus.relayConnected ? '已连接中继' : '未连接'}</div>
+                    <div className="settings-row-title">公网中继服务</div>
+                    <div className="settings-row-desc">已默认内置，自动在线注册，无需手动维护</div>
                   </div>
-                  <div style={{ display: 'flex', gap: '6px' }}>
-                    <input
-                      type="text"
-                      className="input-control"
-                      style={{ width: '210px', height: '30px' }}
-                      value={relayUrl}
-                      onChange={(e) => setRelayUrl(e.target.value)}
-                      placeholder="wss://relay.example.com/ws"
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={async () => {
-                        await desktopApi.setRelayConfig?.({ relayUrl, relaySecret });
-                        flashMsg?.('中继配置已保存');
-                      }}
-                    >
-                      应用
-                    </button>
-                  </div>
+                  <span className={`status-pill ${hostStatus.relayConnected ? 'ok' : ''}`}>
+                    {hostStatus.relayConnected ? '已连接' : '连接中...'}
+                  </span>
                 </div>
 
                 <SwitchRow

@@ -2,6 +2,10 @@ const TOKEN_KEY = 'rd_account_token';
 const PROFILE_KEY = 'rd_account_profile';
 const BASE_KEY = 'rd_account_base';
 
+export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
+
+const isLoopbackUrl = (u) => /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(String(u || ''));
+
 /** Relay address configured at runtime (desktop relays its setting to the page). */
 export function setAccountApiBase(url) {
   try {
@@ -11,18 +15,19 @@ export function setAccountApiBase(url) {
 }
 
 /**
- * Account calls must reach the relay, which owns /api/auth. The page origin is
- * the relay when the UI is served by it; on the desktop the UI is served from
- * the host itself, so the configured relay address is used instead. No server
- * address is baked into the source.
+ * Account calls must reach the relay, which owns /api/auth. When opened on a
+ * relay origin, reuse that origin; when running inside the desktop local UI or
+ * loopback, fall back to the built-in default relay server.
  */
 export function accountApiBase() {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return DEFAULT_RELAY_URL;
   try {
-    const configured = localStorage.getItem(BASE_KEY) || '';
-    if (configured) return configured;
+    const configured = String(localStorage.getItem(BASE_KEY) || '').trim().replace(/\/+$/, '');
+    if (configured && !isLoopbackUrl(configured)) return configured;
   } catch {}
-  return window.location.origin;
+  const origin = String(window.location.origin || '').trim().replace(/\/+$/, '');
+  if (origin && /^https?:\/\//i.test(origin) && !isLoopbackUrl(origin)) return origin;
+  return DEFAULT_RELAY_URL;
 }
 
 export function getToken() {

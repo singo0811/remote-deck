@@ -17,7 +17,7 @@ import { buildInstallerTarZst } from './make-tar-zst.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..', '..', '..');
-const srcDir = path.join(repoRoot, 'dist', 'RemoteDeck-win32-x64');
+const srcDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(repoRoot, 'dist', 'RemoteDeck-win32-x64');
 const version = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8')).version || '1.0.0';
 const outRoot = path.join(repoRoot, 'dist', 'installers');
 const payloadDir = path.join(outRoot, 'RemoteDeck-Setup', 'payload');

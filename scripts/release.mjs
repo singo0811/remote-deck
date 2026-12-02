@@ -149,32 +149,54 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
 
   runCmd('npm', ['run', 'build:native']);
   runCmd('npm', ['run', 'build']);
-  runCmd('node', ['apps/desktop/scripts/package-win.mjs']);
-  runCmd('node', ['apps/desktop/scripts/make-installer.mjs']);
+
+  const defaultWinDir = path.join(repoRoot, 'dist/RemoteDeck-win32-x64');
+  let portableDir = defaultWinDir;
+  let cleanupStageDir = false;
+  if (existsSync(defaultWinDir)) {
+    const probeDir = path.join(repoRoot, `dist/.RemoteDeck-probe-${process.pid}`);
+    try {
+      await fs.rename(defaultWinDir, probeDir);
+      await fs.rename(probeDir, defaultWinDir);
+    } catch {
+      portableDir = path.join(repoRoot, `dist/RemoteDeck-win32-x64-stage-${process.pid}`);
+      cleanupStageDir = true;
+      console.warn(`WARNING: ${defaultWinDir} is in use; building cleanly via staging dir ${portableDir}`);
+    }
+  }
 
   const setupZip = path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.zip`);
   const setupExe = path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.exe`);
-  if (!existsSync(setupZip)) {
-    throw new Error(`Expected setup archive missing at ${setupZip}`);
-  }
-  if (!existsSync(setupExe)) {
-    throw new Error(`Expected setup installer missing at ${setupExe}`);
-  }
-
-  const portableDir = path.join(repoRoot, 'dist/RemoteDeck-win32-x64');
   const portableZip = path.join(installersDir, `RemoteDeck-${version}-win-x64.zip`);
-  await fs.rm(portableZip, { force: true });
-  execFileSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-Command',
-      `$ErrorActionPreference = 'Stop'; Compress-Archive -Path '${portableDir}\\*' -DestinationPath '${portableZip}' -CompressionLevel Optimal`,
-    ],
-    { stdio: 'inherit' },
-  );
-  if (!existsSync(portableZip)) {
-    throw new Error(`Expected portable archive missing at ${portableZip}`);
+
+  try {
+    runCmd('node', ['apps/desktop/scripts/package-win.mjs', ...(cleanupStageDir ? [portableDir] : [])]);
+    runCmd('node', ['apps/desktop/scripts/make-installer.mjs', ...(cleanupStageDir ? [portableDir] : [])]);
+
+    if (!existsSync(setupZip)) {
+      throw new Error(`Expected setup archive missing at ${setupZip}`);
+    }
+    if (!existsSync(setupExe)) {
+      throw new Error(`Expected setup installer missing at ${setupExe}`);
+    }
+
+    await fs.rm(portableZip, { force: true });
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `$ErrorActionPreference = 'Stop'; Compress-Archive -Path '${portableDir}\\*' -DestinationPath '${portableZip}' -CompressionLevel Optimal`,
+      ],
+      { stdio: 'inherit' },
+    );
+    if (!existsSync(portableZip)) {
+      throw new Error(`Expected portable archive missing at ${portableZip}`);
+    }
+  } finally {
+    if (cleanupStageDir) {
+      await fs.rm(portableDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   const webDistDir = path.join(repoRoot, 'apps/web/dist');

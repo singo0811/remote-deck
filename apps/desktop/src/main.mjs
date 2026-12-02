@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HostAgent, FileService } from '@remote-deck/host-agent';
-import { sendWakeOnLan, compareSemver } from '@remote-deck/shared';
+import { sendWakeOnLan, compareSemver, DEFAULT_RELAY_URL } from '@remote-deck/shared';
 import { buildAppIconPng } from './tray-icon.mjs';
 import { DEFAULT_GITHUB_REPO, createDesktopUpdater } from './updater.mjs';
 
@@ -116,7 +116,7 @@ let updater = null;
 let notifiedReadyVersion = '';
 let settingsPath = '';
 let desktopSettings = {
-  relayUrl: '',
+  relayUrl: DEFAULT_RELAY_URL,
   relaySecret: '',
   quickTunnel: false,
   tsnetEnabled: false,
@@ -435,19 +435,31 @@ async function loadSettings() {
   const shared = path.join(sharedDir, 'settings.json');
 
   settingsPath = shared;
+  let loaded = false;
   try {
     const raw = await fs.readFile(shared, 'utf8');
     desktopSettings = { ...desktopSettings, ...JSON.parse(raw) };
-    return;
+    loaded = true;
   } catch {}
 
-  // Migrate the per-user file once so existing installs keep their relay.
-  try {
-    const raw = await fs.readFile(perUser, 'utf8');
-    desktopSettings = { ...desktopSettings, ...JSON.parse(raw) };
-    await fs.mkdir(sharedDir, { recursive: true });
-    await fs.writeFile(shared, JSON.stringify(desktopSettings, null, 2), 'utf8');
-  } catch {}
+  // Migrate the per-user file once so existing installs keep their settings.
+  if (!loaded) {
+    try {
+      const raw = await fs.readFile(perUser, 'utf8');
+      desktopSettings = { ...desktopSettings, ...JSON.parse(raw) };
+    } catch {}
+  }
+
+  let needsPersist = !loaded;
+  if (!String(desktopSettings.relayUrl || '').trim()) {
+    desktopSettings.relayUrl = DEFAULT_RELAY_URL;
+    needsPersist = true;
+  }
+  if (needsPersist) {
+    try {
+      await saveSettings();
+    } catch {}
+  }
 }
 
 async function saveSettings() {
@@ -668,7 +680,7 @@ async function startHostAgent() {
       lanPort: port,
       lanHost: '0.0.0.0',
       discoveryPort: isSmokeTest ? 0 : 9602,
-      relayUrl: desktopSettings.relayUrl || '',
+      relayUrl: desktopSettings.relayUrl || DEFAULT_RELAY_URL,
       relaySecret: desktopSettings.relaySecret || '',
       quickTunnel: desktopSettings.quickTunnel,
       tsnetEnabled: desktopSettings.tsnetEnabled,
@@ -814,7 +826,7 @@ function registerIpc() {
     return currentStatus();
   });
   ipcMain.handle('rd:set-relay-config', async (_ev, cfg) => {
-    desktopSettings.relayUrl = String(cfg?.relayUrl || '').trim();
+    desktopSettings.relayUrl = String(cfg?.relayUrl || '').trim() || DEFAULT_RELAY_URL;
     desktopSettings.relaySecret = String(cfg?.relaySecret || '').trim();
     if (!agent && reusedHostStatus) {
       await callReusedHost('relay', {
@@ -831,7 +843,7 @@ function registerIpc() {
     return currentStatus();
   });
   ipcMain.handle('rd:get-relay-config', () => ({
-    relayUrl: desktopSettings.relayUrl || '',
+    relayUrl: desktopSettings.relayUrl || DEFAULT_RELAY_URL,
     relaySecret: desktopSettings.relaySecret || '',
   }));
   ipcMain.handle('rd:set-tsnet-config', async (_ev, cfg) => {
@@ -1217,7 +1229,7 @@ app.whenReady().then(async () => {
     autoUpdate: desktopSettings.autoUpdate !== false,
     getRelayBaseUrl: () => {
       const r = String(desktopSettings.relayUrl || '').trim();
-      if (!r) return 'https://miaosizhineng.online';
+      if (!r) return DEFAULT_RELAY_URL;
       return r.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws$/i, '');
     },
     onStateChange: (st) => broadcastUpdateState(st),
