@@ -4,7 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER } from './Protocol';
 
-export const CURRENT_VERSION: string = '1.2.3';
+export const CURRENT_VERSION: string = '1.2.4';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
 
 const HOT_CONFIG_PREFS = 'remotedeck_hot_config';
@@ -76,6 +76,7 @@ interface RelayUpdatesPayload {
   version?: string;
   tag?: string;
   releaseUrl?: string;
+  downloadPageUrl?: string;
   notes?: string;
   harmony?: RelayAssetPayload;
   hotManifest?: HotManifestPayload;
@@ -180,7 +181,7 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-async function fetchJsonText(url: string, accept: string): Promise<string> {
+async function fetchJsonText(url: string, accept: string, timeoutMs: number = 8000): Promise<string> {
   const req = http.createHttp();
   try {
     const header: UpdateHeader = {
@@ -191,13 +192,17 @@ async function fetchJsonText(url: string, accept: string): Promise<string> {
     const res = await req.request(url, {
       method: http.RequestMethod.GET,
       header: header,
-      connectTimeout: 10000,
-      readTimeout: 10000,
+      connectTimeout: timeoutMs,
+      readTimeout: timeoutMs,
     });
     if (res.responseCode < 200 || res.responseCode >= 300) {
       throw new Error(`HTTP ${res.responseCode}`);
     }
-    return typeof res.result === 'string' ? res.result : '';
+    const text = typeof res.result === 'string' ? res.result.trim() : '';
+    if (text.length === 0 || text.startsWith('<')) {
+      throw new Error('返回了非 JSON 响应');
+    }
+    return text;
   } finally {
     req.destroy();
   }
@@ -228,11 +233,45 @@ export async function checkHarmonyUpdate(
   const fallbackReleaseUrl = `https://github.com/${GITHUB_REPO}/releases`;
   let primaryErr = '';
 
-  // Prefer GitHub Release CDN hot-manifest.json so clients never hit api.github.com 60 req/hr IP rate limits.
+  // Prefer domestic relay update mirror first so users without VPN check and
+  // download updates quickly, falling back to GitHub CDN / API only if needed.
+  const base = relayServer.trim().replace(/\/+$/, '') || DEFAULT_SERVER;
+  try {
+    const raw = await fetchJsonText(`${base}/api/updates/latest`, 'application/json', 6000);
+    const parsed = JSON.parse(raw) as RelayUpdatesPayload;
+    const latest = (parsed.version ?? parsed.tag ?? '').trim().replace(/^v/i, '');
+    if (parsed.ok === true && latest.length > 0) {
+      const hotCfg = toHotConfig(parsed.hotManifest, latest);
+      if (hotCfg && ctx) {
+        await saveHotConfig(ctx, hotCfg);
+      }
+      const pageUrl = parsed.downloadPageUrl ?? '';
+      const releaseUrl = pageUrl.length > 0 ? pageUrl : (parsed.releaseUrl ?? fallbackReleaseUrl);
+      return {
+        ok: true,
+        currentVersion: current,
+        latestVersion: latest,
+        hasUpdate: compareSemver(latest, current) > 0,
+        releaseUrl,
+        downloadUrl: parsed.harmony?.url ?? releaseUrl,
+        assetName: parsed.harmony?.name ?? '',
+        assetSize: parsed.harmony?.size ?? 0,
+        notes: parsed.notes ?? '',
+        error: '',
+        hotConfig: hotCfg,
+      };
+    }
+    primaryErr = parsed.error ?? '中继更新清单缺少版本号';
+  } catch (err) {
+    primaryErr = (err as Error)?.message ?? '无法连接中继更新服务';
+  }
+
+  // Fallback to GitHub Release CDN hot-manifest.json (rate-limit free).
   try {
     const raw = await fetchJsonText(
       `https://github.com/${GITHUB_REPO}/releases/latest/download/hot-manifest.json`,
       'application/json',
+      8000,
     );
     const manifest = JSON.parse(raw) as HotManifestPayload;
     const latest = (manifest.version ?? '').trim().replace(/^v/i, '');
@@ -264,13 +303,16 @@ export async function checkHarmonyUpdate(
     }
     primaryErr = 'GitHub 发布清单缺少版本号';
   } catch (err) {
-    primaryErr = (err as Error)?.message ?? '无法连接 GitHub CDN';
+    if (primaryErr.length === 0) {
+      primaryErr = (err as Error)?.message ?? '无法连接 GitHub CDN';
+    }
   }
 
   try {
     const raw = await fetchJsonText(
       `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`,
       'application/vnd.github+json',
+      8000,
     );
     const parsed = JSON.parse(raw) as GhReleasePayload;
     const latest = (parsed.tag_name ?? '').trim().replace(/^v/i, '');
@@ -289,7 +331,7 @@ export async function checkHarmonyUpdate(
       let hotCfg: HotConfig | null = null;
       if (hotAsset?.browser_download_url) {
         try {
-          const hmRaw = await fetchJsonText(hotAsset.browser_download_url, 'application/json');
+          const hmRaw = await fetchJsonText(hotAsset.browser_download_url, 'application/json', 8000);
           hotCfg = toHotConfig(JSON.parse(hmRaw) as HotManifestPayload, latest);
           if (hotCfg && ctx) {
             await saveHotConfig(ctx, hotCfg);
@@ -315,37 +357,9 @@ export async function checkHarmonyUpdate(
     }
     primaryErr = 'GitHub 发布信息缺少版本号';
   } catch (err) {
-    primaryErr = (err as Error)?.message ?? '无法连接 GitHub';
-  }
-
-  const base = relayServer.trim().replace(/\/+$/, '') || DEFAULT_SERVER;
-  try {
-    const raw = await fetchJsonText(`${base}/api/updates/latest`, 'application/json');
-    const parsed = JSON.parse(raw) as RelayUpdatesPayload;
-    const latest = (parsed.version ?? parsed.tag ?? '').trim().replace(/^v/i, '');
-    if (parsed.ok === true && latest.length > 0) {
-      const hotCfg = toHotConfig(parsed.hotManifest, latest);
-      if (hotCfg && ctx) {
-        await saveHotConfig(ctx, hotCfg);
-      }
-      const releaseUrl = parsed.releaseUrl ?? fallbackReleaseUrl;
-      return {
-        ok: true,
-        currentVersion: current,
-        latestVersion: latest,
-        hasUpdate: compareSemver(latest, current) > 0,
-        releaseUrl,
-        downloadUrl: parsed.harmony?.url ?? releaseUrl,
-        assetName: parsed.harmony?.name ?? '',
-        assetSize: parsed.harmony?.size ?? 0,
-        notes: parsed.notes ?? '',
-        error: '',
-        hotConfig: hotCfg,
-      };
+    if (primaryErr.length === 0) {
+      primaryErr = (err as Error)?.message ?? '无法连接 GitHub';
     }
-    primaryErr = parsed.error ?? primaryErr;
-  } catch {
-    // Keep primaryErr
   }
 
   return {

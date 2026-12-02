@@ -3,6 +3,16 @@ import path from 'node:path';
 export const DEFAULT_GITHUB_REPO = 'singo0811/remote-deck';
 export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
 
+export function isSafeReleaseTag(tag) {
+  return /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(tag || '').trim());
+}
+
+export function isSafeReleaseAsset(name) {
+  return /^(?:RemoteDeck-[0-9A-Za-z._-]+\.(?:exe|zip|hap)|hot-manifest\.json|SHA256SUMS\.txt)$/.test(
+    String(name || '').trim(),
+  );
+}
+
 function normalizeVersionParts(ver) {
   const clean = String(ver || '').trim().replace(/^v/i, '');
   if (!clean) return null;
@@ -64,6 +74,7 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
       version,
       notes: String(releaseJson.notes || ''),
       releaseUrl: String(releaseJson.releaseUrl || `https://github.com/${repo}/releases`),
+      downloadPageUrl: String(releaseJson.downloadPageUrl || ''),
       publishedAt: String(releaseJson.publishedAt || ''),
       checksumsUrl: '',
       hotManifestUrl: '',
@@ -102,6 +113,7 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
     version,
     notes: String(releaseJson.body || ''),
     releaseUrl: String(releaseJson.html_url || `https://github.com/${repo}/releases`),
+    downloadPageUrl: '',
     publishedAt: String(releaseJson.published_at || ''),
     checksumsUrl: checksumsAsset ? String(checksumsAsset.browser_download_url || '') : '',
     hotManifestUrl: hotManifestAsset ? String(hotManifestAsset.browser_download_url || '') : '',
@@ -148,6 +160,7 @@ export function pickReleaseFromHotManifest(
     version,
     notes: String(hotManifest.notes || hotManifest.notice || ''),
     releaseUrl: `${base}/${repo}/releases/tag/${tag}`,
+    downloadPageUrl: '',
     publishedAt: String(hotManifest.publishedAt || ''),
     checksumsUrl: `${dlBase}/SHA256SUMS.txt`,
     hotManifestUrl: `${dlBase}/hot-manifest.json`,

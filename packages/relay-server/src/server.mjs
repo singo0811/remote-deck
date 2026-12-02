@@ -1,12 +1,17 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import { once } from 'node:events';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   DEFAULT_GITHUB_REPO,
   MSG,
   buildIceServers,
+  compareSemver,
+  isSafeReleaseAsset,
+  isSafeReleaseTag,
   parseSha256Sums,
   pickReleaseAssets,
   pickReleaseFromHotManifest,
@@ -49,8 +54,121 @@ export function createRelayServer(options = {}) {
   const githubReleaseBase = String(options.githubReleaseBase ?? 'https://github.com').replace(/\/+$/, '');
   const updatesFetchImpl = options.updatesFetchImpl ?? fetch;
   const updatesCacheTtlMs = Number(options.updatesCacheTtlMs ?? 300000);
+  const resolvedDataDir = String(options.dataDir ?? process.env.RELAY_DATA_DIR ?? '').trim();
+  const releasesDir = options.releasesDir
+    ? path.resolve(options.releasesDir)
+    : process.env.RELEASES_DIR
+      ? path.resolve(process.env.RELEASES_DIR)
+      : resolvedDataDir
+        ? path.resolve(resolvedDataDir, 'releases')
+        : '';
   let updatesCache = null;
   let updatesCacheAt = 0;
+
+  function resolveRequestOrigin(req) {
+    const rawProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https'
+      ? rawProto
+      : (req.socket?.encrypted ? 'https' : 'http');
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    if (!rawHost || !/^[A-Za-z0-9.:_-]+$/.test(rawHost)) return '';
+    return `${proto}://${rawHost}`;
+  }
+
+  function localizeAsset(asset, tag, origin) {
+    if (!asset || typeof asset !== 'object') return null;
+    const origUrl = String(asset.fallbackUrl || asset.url || '');
+    const validMirror = Boolean(origin && isSafeReleaseTag(tag) && isSafeReleaseAsset(asset.name));
+    const mirrorUrl = validMirror
+      ? `${origin}/api/updates/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset.name)}`
+      : origUrl;
+    const mirrors = [];
+    for (const candidate of [mirrorUrl, origUrl, ...(Array.isArray(asset.mirrors) ? asset.mirrors : [])]) {
+      if (candidate && /^https?:\/\//i.test(candidate) && !mirrors.includes(candidate)) {
+        mirrors.push(candidate);
+      }
+    }
+    return {
+      ...asset,
+      url: mirrorUrl || origUrl,
+      fallbackUrl: origUrl,
+      mirrors,
+    };
+  }
+
+  function localizeReleasePayload(payload, origin) {
+    if (!payload || !payload.ok) return payload;
+    const tag = String(payload.tag || (payload.version ? `v${payload.version}` : '')).trim();
+    return {
+      ...payload,
+      downloadPageUrl: origin ? `${origin}/download` : (payload.downloadPageUrl || ''),
+      windows: localizeAsset(payload.windows, tag, origin),
+      webHot: localizeAsset(payload.webHot, tag, origin),
+      harmony: localizeAsset(payload.harmony, tag, origin),
+    };
+  }
+
+  async function pruneOldReleaseTags(dir, keepCount = 3) {
+    if (!dir) return;
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const tags = entries
+        .filter((e) => e.isDirectory() && isSafeReleaseTag(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => compareSemver(b, a));
+      for (const oldTag of tags.slice(keepCount)) {
+        await fs.rm(path.join(dir, oldTag), { recursive: true, force: true }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  async function loadLocalReleaseMeta() {
+    if (!releasesDir) return null;
+    try {
+      const raw = await fs.readFile(path.join(releasesDir, 'hot-manifest.json'), 'utf8');
+      const manifest = JSON.parse(raw);
+      const roughTag = String(manifest?.tag || (manifest?.version ? `v${String(manifest.version).replace(/^v/i, '')}` : '')).trim();
+      let sums = {};
+      if (isSafeReleaseTag(roughTag)) {
+        try {
+          sums = parseSha256Sums(await fs.readFile(path.join(releasesDir, roughTag, 'SHA256SUMS.txt'), 'utf8'));
+        } catch {}
+      }
+      const picked = pickReleaseFromHotManifest(manifest, sums, githubRepo, githubReleaseBase);
+      if (!picked || !picked.version) return null;
+      if (isSafeReleaseTag(picked.tag)) {
+        for (const key of ['windows', 'webHot', 'harmony']) {
+          const item = picked[key];
+          if (item?.name && isSafeReleaseAsset(item.name)) {
+            try {
+              const st = await fs.stat(path.join(releasesDir, picked.tag, item.name));
+              if (st.isFile() && st.size > 0 && !item.size) item.size = st.size;
+            } catch {}
+          }
+        }
+      }
+      return {
+        ok: true,
+        repo: picked.repo,
+        tag: picked.tag,
+        version: picked.version,
+        publishedAt: picked.publishedAt,
+        releaseUrl: picked.releaseUrl,
+        notes: picked.notes,
+        windows: picked.windows,
+        webHot: picked.webHot,
+        harmony: picked.harmony,
+        hotManifest: picked.hotManifest || manifest,
+      };
+    } catch {
+      return null;
+    }
+  }
 
   async function loadViaReleaseCdn() {
     const res = await updatesFetchImpl(
@@ -89,92 +207,364 @@ export function createRelayServer(options = {}) {
   }
 
   async function fetchLatestReleaseMeta() {
+    const localPayload = await loadLocalReleaseMeta();
     const now = Date.now();
-    if (updatesCache && now - updatesCacheAt < updatesCacheTtlMs) {
-      return updatesCache;
-    }
-    try {
-      const strategies = !customGithubApiBase
-        ? [loadViaReleaseCdn, loadViaGitHubApi]
-        : customGithubReleaseBase
-          ? [loadViaGitHubApi, loadViaReleaseCdn]
-          : [loadViaGitHubApi];
+    let upstreamPayload = updatesCache && now - updatesCacheAt < updatesCacheTtlMs ? updatesCache : null;
 
-      let picked = null;
-      let lastErr = null;
-      for (const loadMeta of strategies) {
-        try {
-          picked = await loadMeta();
-          break;
-        } catch (err) {
-          lastErr = err;
+    if (!upstreamPayload) {
+      try {
+        const strategies = !customGithubApiBase
+          ? [loadViaReleaseCdn, loadViaGitHubApi]
+          : customGithubReleaseBase
+            ? [loadViaGitHubApi, loadViaReleaseCdn]
+            : [loadViaGitHubApi];
+
+        let picked = null;
+        let lastErr = null;
+        for (const loadMeta of strategies) {
+          try {
+            picked = await loadMeta();
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (!picked) {
+          throw lastErr || new Error('无法获取最新版本信息');
+        }
+
+        const needChecksums = Boolean(
+          picked.checksumsUrl &&
+            ((picked.windows && !picked.windows.sha256) ||
+              (picked.webHot && !picked.webHot.sha256) ||
+              (picked.harmony && !picked.harmony.sha256)),
+        );
+        if (needChecksums) {
+          try {
+            const sumRes = await updatesFetchImpl(picked.checksumsUrl, {
+              headers: { 'user-agent': 'RemoteDeck-Relay' },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (sumRes.ok) {
+              const sums = parseSha256Sums(await sumRes.text());
+              if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
+                picked.windows.sha256 = sums[picked.windows.name];
+              }
+              if (picked.webHot?.name && !picked.webHot.sha256 && sums[picked.webHot.name]) {
+                picked.webHot.sha256 = sums[picked.webHot.name];
+              }
+              if (picked.harmony?.name && !picked.harmony.sha256 && sums[picked.harmony.name]) {
+                picked.harmony.sha256 = sums[picked.harmony.name];
+              }
+            }
+          } catch {}
+        }
+        if (picked.hotManifestUrl && !picked.hotManifest) {
+          try {
+            const hmRes = await updatesFetchImpl(picked.hotManifestUrl, {
+              headers: { 'user-agent': 'RemoteDeck-Relay' },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (hmRes.ok) {
+              picked.hotManifest = await hmRes.json();
+            }
+          } catch {}
+        }
+        upstreamPayload = {
+          ok: true,
+          repo: picked.repo,
+          tag: picked.tag,
+          version: picked.version,
+          publishedAt: picked.publishedAt,
+          releaseUrl: picked.releaseUrl,
+          notes: picked.notes,
+          windows: picked.windows,
+          webHot: picked.webHot,
+          harmony: picked.harmony,
+          hotManifest: picked.hotManifest || null,
+        };
+        updatesCache = upstreamPayload;
+        updatesCacheAt = Date.now();
+      } catch (err) {
+        if (updatesCache) {
+          upstreamPayload = updatesCache;
+        } else if (!localPayload) {
+          return {
+            ok: false,
+            repo: githubRepo,
+            error: err?.message || '无法获取最新版本信息',
+          };
         }
       }
-      if (!picked) {
-        throw lastErr || new Error('无法获取最新版本信息');
-      }
-
-      const needChecksums = Boolean(
-        picked.checksumsUrl &&
-          ((picked.windows && !picked.windows.sha256) ||
-            (picked.webHot && !picked.webHot.sha256) ||
-            (picked.harmony && !picked.harmony.sha256)),
-      );
-      if (needChecksums) {
-        try {
-          const sumRes = await updatesFetchImpl(picked.checksumsUrl, {
-            headers: { 'user-agent': 'RemoteDeck-Relay' },
-            signal: AbortSignal.timeout(8000),
-          });
-          if (sumRes.ok) {
-            const sums = parseSha256Sums(await sumRes.text());
-            if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
-              picked.windows.sha256 = sums[picked.windows.name];
-            }
-            if (picked.webHot?.name && !picked.webHot.sha256 && sums[picked.webHot.name]) {
-              picked.webHot.sha256 = sums[picked.webHot.name];
-            }
-            if (picked.harmony?.name && !picked.harmony.sha256 && sums[picked.harmony.name]) {
-              picked.harmony.sha256 = sums[picked.harmony.name];
-            }
-          }
-        } catch {}
-      }
-      if (picked.hotManifestUrl && !picked.hotManifest) {
-        try {
-          const hmRes = await updatesFetchImpl(picked.hotManifestUrl, {
-            headers: { 'user-agent': 'RemoteDeck-Relay' },
-            signal: AbortSignal.timeout(8000),
-          });
-          if (hmRes.ok) {
-            picked.hotManifest = await hmRes.json();
-          }
-        } catch {}
-      }
-      const payload = {
-        ok: true,
-        repo: picked.repo,
-        tag: picked.tag,
-        version: picked.version,
-        publishedAt: picked.publishedAt,
-        releaseUrl: picked.releaseUrl,
-        notes: picked.notes,
-        windows: picked.windows,
-        webHot: picked.webHot,
-        harmony: picked.harmony,
-        hotManifest: picked.hotManifest || null,
-      };
-      updatesCache = payload;
-      updatesCacheAt = Date.now();
-      return payload;
-    } catch (err) {
-      if (updatesCache) return updatesCache;
-      return {
-        ok: false,
-        repo: githubRepo,
-        error: err?.message || '无法获取最新版本信息',
-      };
     }
+
+    if (localPayload && (!upstreamPayload || compareSemver(localPayload.version, upstreamPayload.version) >= 0)) {
+      if (
+        upstreamPayload &&
+        compareSemver(localPayload.version, upstreamPayload.version) === 0 &&
+        !localPayload.notes &&
+        upstreamPayload.notes
+      ) {
+        return { ...localPayload, notes: upstreamPayload.notes };
+      }
+      return localPayload;
+    }
+    return upstreamPayload || localPayload;
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatBytesLabel(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.round(n / 1024)} KB`;
+  }
+
+  function assetContentType(asset) {
+    if (asset.endsWith('.json')) return 'application/json; charset=utf-8';
+    if (asset.endsWith('.txt')) return 'text/plain; charset=utf-8';
+    return 'application/octet-stream';
+  }
+
+  async function handleUpdateDownload(req, res, url) {
+    const rest = url.pathname.slice('/api/updates/download/'.length);
+    const parts = rest.split('/');
+    let tag = '';
+    let asset = '';
+    let valid = parts.length === 2;
+    if (valid) {
+      try {
+        tag = decodeURIComponent(parts[0]);
+        asset = decodeURIComponent(parts[1]);
+      } catch {
+        valid = false;
+      }
+    }
+    if (!valid || !isSafeReleaseTag(tag) || !isSafeReleaseAsset(asset)) {
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '无效的版本或文件名' }));
+      return;
+    }
+
+    const contentType = assetContentType(asset);
+    const isBinaryAsset = asset.endsWith('.exe') || asset.endsWith('.zip') || asset.endsWith('.hap');
+    const baseHeaders = {
+      'content-type': contentType,
+      'cache-control': 'public, max-age=86400',
+      'accept-ranges': 'bytes',
+      ...(isBinaryAsset ? { 'content-disposition': `attachment; filename="${asset}"` } : {}),
+    };
+    const localPath = releasesDir ? path.join(releasesDir, tag, asset) : '';
+
+    if (localPath) {
+      try {
+        const st = await fs.stat(localPath);
+        if (st.isFile()) {
+          const total = st.size;
+          if (req.method === 'HEAD') {
+            res.writeHead(200, { ...baseHeaders, 'content-length': total });
+            res.end();
+            return;
+          }
+          const rangeHeader = String(req.headers.range || '').trim();
+          if (rangeHeader) {
+            const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
+            if (!m || (!m[1] && !m[2])) {
+              res.writeHead(416, { 'content-range': `bytes */${total}` });
+              res.end();
+              return;
+            }
+            let start = m[1] ? Number.parseInt(m[1], 10) : Math.max(0, total - Number.parseInt(m[2], 10));
+            let end = m[1] && m[2] ? Number.parseInt(m[2], 10) : total - 1;
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+              res.writeHead(416, { 'content-range': `bytes */${total}` });
+              res.end();
+              return;
+            }
+            end = Math.min(end, total - 1);
+            res.writeHead(206, {
+              ...baseHeaders,
+              'content-range': `bytes ${start}-${end}/${total}`,
+              'content-length': end - start + 1,
+            });
+            const stream = fsSync.createReadStream(localPath, { start, end });
+            req.on('close', () => stream.destroy());
+            stream.on('error', () => {
+              if (!res.writableEnded) res.destroy();
+            });
+            stream.pipe(res);
+            return;
+          }
+
+          res.writeHead(200, { ...baseHeaders, 'content-length': total });
+          const stream = fsSync.createReadStream(localPath);
+          req.on('close', () => stream.destroy());
+          stream.on('error', () => {
+            if (!res.writableEnded) res.destroy();
+          });
+          stream.pipe(res);
+          return;
+        }
+      } catch {}
+    }
+
+    const upstreamUrl = `${githubReleaseBase}/${githubRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+    let upRes;
+    try {
+      upRes = await updatesFetchImpl(upstreamUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers: { 'user-agent': 'RemoteDeck-Relay' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(300000),
+      });
+    } catch (err) {
+      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: `上游下载失败: ${err?.message || 'network error'}` }));
+      return;
+    }
+
+    if (!upRes.ok) {
+      const code = upRes.status === 404 ? 404 : 502;
+      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: `上游返回 HTTP ${upRes.status}` }));
+      return;
+    }
+    const upCt = String(upRes.headers?.get?.('content-type') || '');
+    if (/^text\/html/i.test(upCt)) {
+      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '上游返回了非预期 HTML 响应' }));
+      return;
+    }
+
+    const upLen = Number(upRes.headers?.get?.('content-length') || 0);
+    const outHeaders = {
+      'content-type': contentType,
+      'cache-control': 'public, max-age=86400',
+      ...(isBinaryAsset ? { 'content-disposition': `attachment; filename="${asset}"` } : {}),
+      ...(Number.isFinite(upLen) && upLen > 0 ? { 'content-length': upLen } : {}),
+    };
+    res.writeHead(200, outHeaders);
+    if (req.method === 'HEAD' || !upRes.body) {
+      res.end();
+      return;
+    }
+
+    let clientAborted = false;
+    req.on('close', () => {
+      if (!res.writableEnded) clientAborted = true;
+    });
+
+    let fh = null;
+    let tmpPath = '';
+    if (localPath) {
+      try {
+        await fs.mkdir(path.dirname(localPath), { recursive: true });
+        tmpPath = `${localPath}.part-${crypto.randomBytes(4).toString('hex')}`;
+        fh = await fs.open(tmpPath, 'w');
+      } catch {
+        fh = null;
+        tmpPath = '';
+      }
+    }
+
+    let written = 0;
+    try {
+      for await (const rawChunk of upRes.body) {
+        if (clientAborted || res.destroyed) break;
+        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        written += buf.length;
+        if (fh) {
+          await fh.write(buf);
+        }
+        if (!res.write(buf)) {
+          await once(res, 'drain');
+        }
+      }
+      if (fh) {
+        await fh.close();
+        fh = null;
+        if (!clientAborted && (!upLen || written === upLen)) {
+          await fs.rename(tmpPath, localPath);
+          void pruneOldReleaseTags(releasesDir, 3);
+          tmpPath = '';
+        }
+      }
+      if (!res.writableEnded) res.end();
+    } catch {
+      if (!res.writableEnded) res.destroy();
+    } finally {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
+      if (tmpPath) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+      }
+    }
+  }
+
+  function renderDownloadPageHtml(payload) {
+    const ok = Boolean(payload && payload.ok && payload.version);
+    const version = ok ? escapeHtml(payload.version) : '';
+    const winUrl = ok && payload.windows?.url ? escapeHtml(payload.windows.url) : '';
+    const winSize = ok ? formatBytesLabel(payload.windows?.size) : '';
+    const winSha = ok && payload.windows?.sha256 ? escapeHtml(payload.windows.sha256) : '';
+    const hapUrl = ok && payload.harmony?.url ? escapeHtml(payload.harmony.url) : '';
+    const hapSize = ok ? formatBytesLabel(payload.harmony?.size) : '';
+    const hapSha = ok && payload.harmony?.sha256 ? escapeHtml(payload.harmony.sha256) : '';
+    const notes = ok && payload.notes ? escapeHtml(payload.notes) : '';
+    const githubUrl = escapeHtml(payload?.releaseUrl || `https://github.com/${githubRepo}/releases`);
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RemoteDeck 国内直连下载</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f4f6f9;color:#111827;margin:0;padding:32px 16px;}
+    .card{max-width:680px;margin:0 auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 8px 30px rgba(15,23,42,.08);}
+    h1{margin:0 0 8px;font-size:24px;}
+    .sub{color:#4b5563;font-size:14px;margin:0 0 22px;}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px;}
+    @media(max-width:600px){.row{grid-template-columns:1fr;}}
+    .box{border:1px solid #e5e7eb;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px;}
+    .btn{display:inline-block;text-align:center;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;padding:10px 14px;border-radius:8px;font-size:14px;}
+    .btn:hover{background:#1d4ed8;}
+    .meta{font-size:12px;color:#6b7280;word-break:break-all;}
+    pre{background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;padding:12px;white-space:pre-wrap;font-size:13px;line-height:1.5;overflow:auto;}
+    .foot{margin-top:16px;font-size:13px;color:#6b7280;}
+    .foot a{color:#2563eb;text-decoration:none;}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>RemoteDeck 官方直连下载 ${version ? `(v${version})` : ''}</h1>
+    <p class="sub">免加速国内节点直连下载，被控端与控制端电脑建议保持同版本。</p>
+    ${ok ? `
+    <div class="row">
+      <div class="box">
+        <strong>Windows 电脑端安装包</strong>
+        ${winUrl ? `<a class="btn" href="${winUrl}">下载 Windows (.exe) ${winSize ? `(${winSize})` : ''}</a>` : '<span class="meta">暂无可用安装包</span>'}
+        ${winSha ? `<div class="meta">SHA-256: ${winSha}</div>` : ''}
+      </div>
+      <div class="box">
+        <strong>鸿蒙 HarmonyOS 客户端</strong>
+        ${hapUrl ? `<a class="btn" href="${hapUrl}">下载鸿蒙安装包 (.hap) ${hapSize ? `(${hapSize})` : ''}</a>` : '<span class="meta">暂无可用安装包</span>'}
+        ${hapSha ? `<div class="meta">SHA-256: ${hapSha}</div>` : ''}
+      </div>
+    </div>
+    ${notes ? `<h3>更新说明</h3><pre>${notes}</pre>` : ''}
+    ` : '<p>暂未获取到版本清单，请稍后重试或访问 GitHub Releases。</p>'}
+    <div class="foot">备用地址：<a href="${githubUrl}" target="_blank" rel="noreferrer">${githubUrl}</a></div>
+  </div>
+</body>
+</html>`;
   }
   const accounts = createAccountStore({
     dataDir: options.dataDir ?? process.env.RELAY_DATA_DIR ?? '',
@@ -401,12 +791,43 @@ export function createRelayServer(options = {}) {
     }
 
     if (url.pathname === '/api/updates/latest' && req.method === 'GET') {
-      const payload = await fetchLatestReleaseMeta();
+      const rawPayload = await fetchLatestReleaseMeta();
+      const payload = localizeReleasePayload(rawPayload, resolveRequestOrigin(req));
       res.writeHead(payload.ok ? 200 : 502, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-cache',
       });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (url.pathname === '/api/updates/hot-manifest.json' && req.method === 'GET') {
+      const rawPayload = await fetchLatestReleaseMeta();
+      if (rawPayload?.ok && rawPayload.hotManifest) {
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-cache',
+        });
+        res.end(JSON.stringify(rawPayload.hotManifest));
+      } else {
+        res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'hot-manifest not available' }));
+      }
+      return;
+    }
+
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/api/updates/download/')) {
+      await handleUpdateDownload(req, res, url);
+      return;
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/download' || url.pathname === '/download/')) {
+      const payload = localizeReleasePayload(await fetchLatestReleaseMeta(), resolveRequestOrigin(req));
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache',
+      });
+      res.end(renderDownloadPageHtml(payload));
       return;
     }
 

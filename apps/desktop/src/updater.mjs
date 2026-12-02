@@ -7,6 +7,8 @@ import path from 'node:path';
 import {
   DEFAULT_GITHUB_REPO,
   compareSemver,
+  isSafeReleaseAsset,
+  isSafeReleaseTag,
   parseSha256Sums,
   pickReleaseAssets,
   pickReleaseFromHotManifest,
@@ -200,10 +202,12 @@ export function createDesktopUpdater(options = {}) {
     latestVersion: '',
     releaseNotes: '',
     releaseUrl: `https://github.com/${repo}/releases`,
+    downloadPageUrl: '',
     publishedAt: '',
     assetName: '',
     assetSize: 0,
     downloadUrl: '',
+    downloadUrls: [],
     sha256: '',
     hotManifest: null,
     downloadedBytes: 0,
@@ -247,12 +251,59 @@ export function createDesktopUpdater(options = {}) {
     }
   }
 
+  function resolveRelayBase() {
+    const raw = String(getRelayBaseUrl?.() || '').trim().replace(/\/+$/, '');
+    return /^https?:\/\//i.test(raw) ? raw : '';
+  }
+
+  function resolveAssetUrls(asset, tag) {
+    if (!asset || typeof asset !== 'object') return [];
+    const relayBase = resolveRelayBase();
+    const relayAssetUrl =
+      relayBase && isSafeReleaseTag(tag) && isSafeReleaseAsset(asset.name)
+        ? `${relayBase}/api/updates/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset.name)}`
+        : '';
+    const extraMirrors = Array.isArray(asset.mirrors) ? asset.mirrors : [];
+    const rawList = !customApiBase
+      ? [relayAssetUrl, asset.url, asset.fallbackUrl, ...extraMirrors]
+      : [asset.url, asset.fallbackUrl, ...extraMirrors, relayAssetUrl];
+    const out = [];
+    for (const candidate of rawList) {
+      const clean = String(candidate || '').trim();
+      if (clean && /^https?:\/\//i.test(clean) && !out.includes(clean)) {
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  async function fetchViaRelay() {
+    const relayBase = resolveRelayBase();
+    if (!relayBase) {
+      throw new Error('未配置中继更新服务器');
+    }
+    const res = await fetchImpl(`${relayBase}/api/updates/latest`, {
+      headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      throw new Error(`中继更新接口 HTTP ${res.status}`);
+    }
+    const raw = await readJsonResponse(res, '中继更新接口');
+    const picked = pickReleaseAssets(raw, repo);
+    if (picked && picked.version) {
+      if (!picked.downloadPageUrl) picked.downloadPageUrl = `${relayBase}/download`;
+      return picked;
+    }
+    throw new Error(raw?.error || '中继更新接口缺少版本号');
+  }
+
   async function fetchViaReleaseCdn() {
     const res = await fetchImpl(
       `${releaseBaseUrl}/${repo}/releases/latest/download/hot-manifest.json`,
       {
         headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(8000),
       },
     );
     if (!res.ok) {
@@ -275,7 +326,7 @@ export function createDesktopUpdater(options = {}) {
     };
     const res = await fetchImpl(`${apiBaseUrl}/repos/${repo}/releases/latest`, {
       headers,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
       throw new Error(`GitHub HTTP ${res.status}`);
@@ -287,12 +338,12 @@ export function createDesktopUpdater(options = {}) {
   }
 
   async function fetchReleaseMetadata() {
-    // Prefer unauthenticated GitHub Release CDN (`hot-manifest.json`) to avoid api.github.com IP 403 rate limits.
+    // Production mode checks domestic relay mirror first (zero VPN), then falls
+    // back to GitHub Release CDN and GitHub API. Custom apiBaseUrl keeps
+    // explicit GitHub-first ordering for deterministic unit tests.
     const strategies = !customApiBase
-      ? [fetchViaReleaseCdn, fetchViaGitHubApi]
-      : customReleaseBase
-        ? [fetchViaGitHubApi, fetchViaReleaseCdn]
-        : [fetchViaGitHubApi];
+      ? [fetchViaRelay, fetchViaReleaseCdn, fetchViaGitHubApi]
+      : [fetchViaGitHubApi, ...(customReleaseBase ? [fetchViaReleaseCdn] : []), fetchViaRelay];
 
     let primaryErr = null;
     for (const loadMeta of strategies) {
@@ -301,21 +352,6 @@ export function createDesktopUpdater(options = {}) {
       } catch (err) {
         if (!primaryErr) primaryErr = err;
       }
-    }
-
-    const relayBase = String(getRelayBaseUrl?.() || '').trim().replace(/\/+$/, '');
-    if (/^https?:\/\//i.test(relayBase)) {
-      try {
-        const res = await fetchImpl(`${relayBase}/api/updates/latest`, {
-          headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-          signal: AbortSignal.timeout(10000),
-        });
-        if (res.ok) {
-          const raw = await readJsonResponse(res, '中继更新接口');
-          const picked = pickReleaseAssets(raw, repo);
-          if (picked && picked.version) return picked;
-        }
-      } catch {}
     }
 
     throw primaryErr || new Error('无法连接更新服务器');
@@ -339,7 +375,7 @@ export function createDesktopUpdater(options = {}) {
           try {
             const sumRes = await fetchImpl(picked.checksumsUrl, {
               headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-              signal: AbortSignal.timeout(10000),
+              signal: AbortSignal.timeout(8000),
             });
             if (sumRes.ok) {
               const sums = parseSha256Sums(await sumRes.text());
@@ -357,7 +393,7 @@ export function createDesktopUpdater(options = {}) {
           try {
             const hmRes = await fetchImpl(picked.hotManifestUrl, {
               headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-              signal: AbortSignal.timeout(10000),
+              signal: AbortSignal.timeout(8000),
             });
             if (hmRes.ok) {
               picked.hotManifest = await readJsonResponse(hmRes, 'hot-manifest');
@@ -381,18 +417,22 @@ export function createDesktopUpdater(options = {}) {
         if (hotEligible && selectedAsset && !selectedAsset.sha256 && hotManifest?.webHotSha256) {
           selectedAsset.sha256 = String(hotManifest.webHotSha256).toLowerCase();
         }
+        const resolvedUrls = resolveAssetUrls(selectedAsset, picked.tag || (picked.version ? `v${picked.version}` : ''));
+        const primaryUrl = resolvedUrls[0] || String(selectedAsset?.url || '');
 
-        if (!newer || !selectedAsset?.url) {
+        if (!newer || !primaryUrl) {
           setState({
             status: 'up-to-date',
             updateMode: selectedMode,
             latestVersion: picked.version || effectiveCurrent,
             releaseNotes: picked.notes || '',
             releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
+            downloadPageUrl: picked.downloadPageUrl || '',
             publishedAt: picked.publishedAt || '',
             assetName: selectedAsset?.name || '',
             assetSize: Number(selectedAsset?.size || 0),
-            downloadUrl: selectedAsset?.url || '',
+            downloadUrl: primaryUrl,
+            downloadUrls: resolvedUrls,
             sha256: selectedAsset?.sha256 || '',
             hotManifest,
             downloadedBytes: 0,
@@ -430,10 +470,12 @@ export function createDesktopUpdater(options = {}) {
             latestVersion: picked.version,
             releaseNotes: picked.notes || '',
             releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
+            downloadPageUrl: picked.downloadPageUrl || '',
             publishedAt: picked.publishedAt || '',
             assetName: selectedAsset.name,
             assetSize: Number(selectedAsset.size || existingSize),
-            downloadUrl: selectedAsset.url,
+            downloadUrl: primaryUrl,
+            downloadUrls: resolvedUrls,
             sha256: selectedAsset.sha256 || '',
             hotManifest,
             downloadedBytes: existingSize,
@@ -452,10 +494,12 @@ export function createDesktopUpdater(options = {}) {
           latestVersion: picked.version,
           releaseNotes: picked.notes || '',
           releaseUrl: picked.releaseUrl || `https://github.com/${repo}/releases`,
+          downloadPageUrl: picked.downloadPageUrl || '',
           publishedAt: picked.publishedAt || '',
           assetName: selectedAsset.name,
           assetSize: Number(selectedAsset.size || 0),
-          downloadUrl: selectedAsset.url,
+          downloadUrl: primaryUrl,
+          downloadUrls: resolvedUrls,
           sha256: selectedAsset.sha256 || '',
           hotManifest,
           downloadedBytes: 0,
@@ -488,7 +532,14 @@ export function createDesktopUpdater(options = {}) {
 
   async function download() {
     if (downloadingPromise) return await downloadingPromise;
-    if (!state.downloadUrl || !state.assetName) {
+    const candidates = [];
+    for (const u of [...(Array.isArray(state.downloadUrls) ? state.downloadUrls : []), state.downloadUrl]) {
+      const clean = String(u || '').trim();
+      if (clean && /^https?:\/\//i.test(clean) && !candidates.includes(clean)) {
+        candidates.push(clean);
+      }
+    }
+    if (candidates.length === 0 || !state.assetName) {
       setState({ status: 'error', error: '暂无可下载的新版本' });
       return getState();
     }
@@ -516,48 +567,76 @@ export function createDesktopUpdater(options = {}) {
       });
 
       try {
-        const res = await fetchImpl(state.downloadUrl, {
-          headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
-          redirect: 'follow',
-          signal: AbortSignal.timeout(300000),
-        });
-        if (!res.ok || !res.body) {
-          throw new Error(`下载失败 (HTTP ${res.status})`);
-        }
-
-        const headerLen = Number(res.headers?.get?.('content-length') || 0);
-        const totalBytes = headerLen > 0 ? headerLen : expectedSize;
-        const hash = crypto.createHash('sha256');
         let downloadedBytes = 0;
-        let lastEmitAt = Date.now();
+        let totalBytes = expectedSize;
+        let actualHash = '';
+        let lastErr = null;
+        let downloadSucceeded = false;
 
-        const fh = await fs.open(partPath, 'w');
-        try {
-          for await (const rawChunk of res.body) {
-            const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-            await fh.write(buf);
-            hash.update(buf);
-            downloadedBytes += buf.length;
-            const now = Date.now();
-            if (now - lastEmitAt >= 150) {
-              lastEmitAt = now;
-              const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
-              setState({
-                status: 'downloading',
-                downloadedBytes,
-                totalBytes,
-                progress: pct,
-              });
+        for (let idx = 0; idx < candidates.length; idx += 1) {
+          const url = candidates[idx];
+          await fs.rm(partPath, { force: true }).catch(() => {});
+          try {
+            const res = await fetchImpl(url, {
+              headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
+              redirect: 'follow',
+              signal: AbortSignal.timeout(300000),
+            });
+            if (!res.ok || !res.body) {
+              throw new Error(`下载失败 (HTTP ${res.status})`);
+            }
+            const ct = String(res.headers?.get?.('content-type') || '');
+            if (/^text\/html/i.test(ct)) {
+              throw new Error('下载源返回了非安装包响应');
+            }
+
+            const headerLen = Number(res.headers?.get?.('content-length') || 0);
+            totalBytes = headerLen > 0 ? headerLen : expectedSize;
+            const hash = crypto.createHash('sha256');
+            downloadedBytes = 0;
+            let lastEmitAt = Date.now();
+
+            const fh = await fs.open(partPath, 'w');
+            try {
+              for await (const rawChunk of res.body) {
+                const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+                await fh.write(buf);
+                hash.update(buf);
+                downloadedBytes += buf.length;
+                const now = Date.now();
+                if (now - lastEmitAt >= 150) {
+                  lastEmitAt = now;
+                  const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+                  setState({
+                    status: 'downloading',
+                    downloadedBytes,
+                    totalBytes,
+                    progress: pct,
+                  });
+                }
+              }
+            } finally {
+              await fh.close();
+            }
+
+            actualHash = hash.digest('hex').toLowerCase();
+            if (state.sha256 && actualHash !== state.sha256.toLowerCase()) {
+              throw new Error('安装包 SHA-256 校验失败，请重试');
+            }
+
+            downloadSucceeded = true;
+            break;
+          } catch (candidateErr) {
+            lastErr = candidateErr;
+            await fs.rm(partPath, { force: true }).catch(() => {});
+            if (idx + 1 < candidates.length) {
+              setState({ status: 'downloading', downloadedBytes: 0, progress: 0 });
             }
           }
-        } finally {
-          await fh.close();
         }
 
-        const actualHash = hash.digest('hex').toLowerCase();
-        if (state.sha256 && actualHash !== state.sha256.toLowerCase()) {
-          await fs.rm(partPath, { force: true }).catch(() => {});
-          throw new Error('安装包 SHA-256 校验失败，请重试');
+        if (!downloadSucceeded) {
+          throw lastErr || new Error('下载更新失败');
         }
 
         await fs.rm(zipPath, { force: true }).catch(() => {});

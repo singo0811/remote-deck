@@ -1209,7 +1209,8 @@ function registerIpc() {
   ipcMain.handle('rd:update-download', async () => (updater ? await updater.download() : null));
   ipcMain.handle('rd:update-install', async () => (updater ? await updater.installAndRestart() : { ok: false, error: 'Updater not ready' }));
   ipcMain.handle('rd:update-open-release', () => {
-    const url = updater?.getState()?.releaseUrl || `https://github.com/${DEFAULT_GITHUB_REPO}/releases`;
+    const st = updater?.getState();
+    const url = st?.downloadPageUrl || st?.releaseUrl || `https://github.com/${DEFAULT_GITHUB_REPO}/releases`;
     shell.openExternal(url);
     return true;
   });

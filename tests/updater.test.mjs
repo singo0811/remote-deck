@@ -474,3 +474,242 @@ test('updater guards against HTML relay fallback and relay returns JSON 404 for 
   const body = await api404.json();
   assert.equal(body.ok, false);
 });
+
+test('relay update mirror rewrites URLs, caches pull-through assets, serves HEAD/Range, and renders /download', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-relay-mirror-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {}));
+
+  const exePayload = Buffer.from('ABCDEFGHIJKLMNOPQRST', 'utf8'); // 20 bytes
+  const exeSha = crypto.createHash('sha256').update(exePayload).digest('hex');
+  const hapPayload = Buffer.from('HAP-BYTES-V124', 'utf8');
+  const hapSha = crypto.createHash('sha256').update(hapPayload).digest('hex');
+  let exeUpstreamHits = 0;
+  let upBase = '';
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/singo0811/remote-deck/releases/latest/download/hot-manifest.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: '1.2.4',
+          minNativeVersion: '1.2.4',
+          windowsExeAsset: 'RemoteDeck-1.2.4-Setup-win-x64.exe',
+          windowsExeSize: exePayload.length,
+          windowsExeSha256: exeSha,
+          harmonyAsset: 'RemoteDeck-1.2.4-harmony.hap',
+          harmonySize: hapPayload.length,
+          harmonySha256: hapSha,
+          notes: '免加速国内镜像测试',
+        }),
+      );
+      return;
+    }
+    if (req.url === '/singo0811/remote-deck/releases/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe') {
+      exeUpstreamHits += 1;
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': exePayload.length,
+      });
+      res.end(req.method === 'HEAD' ? undefined : exePayload);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  upBase = `http://127.0.0.1:${upstream.address().port}`;
+
+  const relay = createRelayServer({
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tmpRoot,
+    githubApiBase: upBase,
+    githubReleaseBase: upBase,
+    updatesCacheTtlMs: 60000,
+  });
+  const addr = await relay.start();
+  t.after(() => relay.stop());
+  const relayBase = `http://127.0.0.1:${addr.port}`;
+
+  // 1. /api/updates/latest localizes download URLs and sets fallbackUrl + downloadPageUrl
+  const latestRes = await fetch(`${relayBase}/api/updates/latest`);
+  assert.equal(latestRes.status, 200);
+  const latest = await latestRes.json();
+  assert.equal(latest.ok, true);
+  assert.equal(latest.version, '1.2.4');
+  assert.equal(latest.downloadPageUrl, `${relayBase}/download`);
+  assert.equal(latest.windows.url, `${relayBase}/api/updates/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe`);
+  assert.equal(
+    latest.windows.fallbackUrl,
+    `${upBase}/singo0811/remote-deck/releases/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe`,
+  );
+  assert.equal(latest.harmony.url, `${relayBase}/api/updates/download/v1.2.4/RemoteDeck-1.2.4-harmony.hap`);
+
+  // 2. /api/updates/hot-manifest.json and /download page
+  const hmRes = await fetch(`${relayBase}/api/updates/hot-manifest.json`);
+  assert.equal(hmRes.status, 200);
+  const hmJson = await hmRes.json();
+  assert.equal(hmJson.version, '1.2.4');
+
+  const dlPage = await fetch(`${relayBase}/download`);
+  assert.equal(dlPage.status, 200);
+  const dlHtml = await dlPage.text();
+  assert.ok(dlHtml.includes('v1.2.4'));
+  assert.ok(dlHtml.includes('/api/updates/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe'));
+  assert.equal(dlHtml.includes('·'), false);
+
+  // 3. Invalid traversal / disallowed filenames return HTTP 400
+  const bad1 = await fetch(`${relayBase}/api/updates/download/v1.2.4/..%2Fsecret`);
+  assert.equal(bad1.status, 400);
+  const bad2 = await fetch(`${relayBase}/api/updates/download/badtag/RemoteDeck-1.2.4-Setup-win-x64.exe`);
+  assert.equal(bad2.status, 400);
+
+  // 4. First download pulls through upstream once & persists disk cache; second hit uses disk
+  const dlUrl = `${relayBase}/api/updates/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe`;
+  const r1 = await fetch(dlUrl);
+  assert.equal(r1.status, 200);
+  assert.deepEqual(Buffer.from(await r1.arrayBuffer()), exePayload);
+  assert.equal(exeUpstreamHits, 1);
+  assert.ok(existsSync(path.join(tmpRoot, 'releases', 'v1.2.4', 'RemoteDeck-1.2.4-Setup-win-x64.exe')));
+
+  const r2 = await fetch(dlUrl);
+  assert.equal(r2.status, 200);
+  assert.deepEqual(Buffer.from(await r2.arrayBuffer()), exePayload);
+  assert.equal(exeUpstreamHits, 1);
+
+  // 5. HEAD and Range 206 work against cached asset without hitting upstream
+  const headRes = await fetch(dlUrl, { method: 'HEAD' });
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers.get('content-length')), exePayload.length);
+  assert.equal(exeUpstreamHits, 1);
+
+  const rangeRes = await fetch(dlUrl, { headers: { Range: 'bytes=0-9' } });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get('content-range'), 'bytes 0-9/20');
+  assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), exePayload.subarray(0, 10));
+
+  const badRange = await fetch(dlUrl, { headers: { Range: 'bytes=99-120' } });
+  assert.equal(badRange.status, 416);
+});
+
+test('desktop updater succeeds without GitHub connectivity and falls back across candidate download URLs', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-novpn-upd-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {}));
+
+  // Part A: Production-mode updater with all github.com requests blocked (simulating no VPN)
+  const exePayload = Buffer.from('LOCAL-MIRROR-SETUP-EXE-V124', 'utf8');
+  const exeSha = crypto.createHash('sha256').update(exePayload).digest('hex');
+  const relDir = path.join(tmpRoot, 'relay-data', 'releases');
+  await fs.mkdir(path.join(relDir, 'v1.2.4'), { recursive: true });
+  await fs.writeFile(path.join(relDir, 'v1.2.4', 'RemoteDeck-1.2.4-Setup-win-x64.exe'), exePayload);
+  await fs.writeFile(
+    path.join(relDir, 'hot-manifest.json'),
+    JSON.stringify({
+      version: '1.2.4',
+      minNativeVersion: '1.2.4',
+      windowsExeAsset: 'RemoteDeck-1.2.4-Setup-win-x64.exe',
+      windowsExeSize: exePayload.length,
+      windowsExeSha256: exeSha,
+    }),
+    'utf8',
+  );
+
+  const relay = createRelayServer({
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: path.join(tmpRoot, 'relay-data'),
+    updatesFetchImpl: async () => {
+      throw new Error('GitHub unreachable without VPN');
+    },
+  });
+  const addr = await relay.start();
+  t.after(() => relay.stop());
+  const relayBase = `http://127.0.0.1:${addr.port}`;
+
+  let githubAttempts = 0;
+  const noVpnFetch = async (url, init) => {
+    if (String(url).includes('github.com')) {
+      githubAttempts += 1;
+      throw new Error('ETIMEDOUT github.com');
+    }
+    return await fetch(url, init);
+  };
+
+  const updaterNoVpn = createDesktopUpdater({
+    currentVersion: '1.2.3',
+    tempDir: path.join(tmpRoot, 'client-a'),
+    getRelayBaseUrl: () => relayBase,
+    fetchImpl: noVpnFetch,
+  });
+  const checkRes = await updaterNoVpn.check();
+  assert.equal(checkRes.status, 'available');
+  assert.equal(checkRes.latestVersion, '1.2.4');
+  assert.equal(checkRes.downloadUrl, `${relayBase}/api/updates/download/v1.2.4/RemoteDeck-1.2.4-Setup-win-x64.exe`);
+  assert.equal(checkRes.downloadPageUrl, `${relayBase}/download`);
+
+  const dlRes = await updaterNoVpn.download();
+  assert.equal(dlRes.status, 'ready');
+  assert.equal(dlRes.progress, 100);
+  assert.equal(githubAttempts, 0);
+
+  // Part B: Multi-source download fallback skips 502 and HTML responses and succeeds on mirror #3
+  const fallbackBytes = Buffer.from('MIRROR-3-VALID-EXE', 'utf8');
+  const fallbackSha = crypto.createHash('sha256').update(fallbackBytes).digest('hex');
+  let mockBase = '';
+  const mockSrv = http.createServer((req, res) => {
+    if (req.url === '/api/updates/latest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: '1.2.5',
+          windows: {
+            name: 'RemoteDeck-1.2.5-Setup-win-x64.exe',
+            url: `${mockBase}/bad-502`,
+            fallbackUrl: `${mockBase}/bad-html`,
+            mirrors: [`${mockBase}/good-bin`],
+            size: fallbackBytes.length,
+            sha256: fallbackSha,
+          },
+          hotManifest: { version: '1.2.5', minNativeVersion: '1.2.5' },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/bad-502') {
+      res.writeHead(502);
+      res.end('Bad Gateway');
+      return;
+    }
+    if (req.url === '/bad-html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body>blocked</body></html>');
+      return;
+    }
+    if (req.url === '/good-bin') {
+      res.writeHead(200, { 'content-length': fallbackBytes.length });
+      res.end(fallbackBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => mockSrv.close());
+  mockBase = `http://127.0.0.1:${mockSrv.address().port}`;
+
+  const updaterFallback = createDesktopUpdater({
+    currentVersion: '1.2.3',
+    tempDir: path.join(tmpRoot, 'client-b'),
+    getRelayBaseUrl: () => mockBase,
+    fetchImpl: noVpnFetch,
+  });
+  const fbCheck = await updaterFallback.check();
+  assert.equal(fbCheck.status, 'available');
+  assert.ok(fbCheck.downloadUrls.includes(`${mockBase}/good-bin`));
+  const fbDl = await updaterFallback.download();
+  assert.equal(fbDl.status, 'ready');
+  assert.equal(Buffer.from(await fs.readFile(fbDl.downloadedZipPath)).toString('utf8'), 'MIRROR-3-VALID-EXE');
+});

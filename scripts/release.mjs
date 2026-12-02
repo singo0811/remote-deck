@@ -34,6 +34,7 @@ function parseArgs(argv) {
     minNative: '',
     build: false,
     publish: false,
+    syncRelay: false,
     allowUnsignedHap: false,
     notes: '',
     notesFile: '',
@@ -52,6 +53,8 @@ function parseArgs(argv) {
       opts.build = true;
     } else if (a === '--publish') {
       opts.publish = true;
+    } else if (a === '--sync-relay') {
+      opts.syncRelay = true;
     } else if (a === '--allow-unsigned-hap') {
       opts.allowUnsignedHap = true;
     } else if (a === '--notes' && argv[i + 1]) {
@@ -330,8 +333,8 @@ async function publishRelease(version, { notes, notesFile }) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  if (!opts.bump && !opts.build && !opts.publish) {
-    console.log('Usage: node scripts/release.mjs [--bump x.y.z] [--min-native x.y.z] [--build] [--publish] [--notes "..."] [--notes-file path]');
+  if (!opts.bump && !opts.build && !opts.publish && !opts.syncRelay) {
+    console.log('Usage: node scripts/release.mjs [--bump x.y.z] [--min-native x.y.z] [--build] [--publish] [--sync-relay] [--notes "..."] [--notes-file path]');
     process.exit(1);
   }
 
@@ -347,6 +350,9 @@ async function main() {
   }
   if (opts.publish) {
     await publishRelease(version, opts);
+  }
+  if (opts.syncRelay) {
+    runCmd('node', ['scripts/deploy-relay.mjs']);
   }
 }
 
