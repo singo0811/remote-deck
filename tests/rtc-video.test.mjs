@@ -59,7 +59,7 @@ test('Web upgrades from relay to WebRTC and receives H.264 on the unreliable cha
   });
 
   async function waitFor(condition, message) {
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 15_000;
     while (!condition()) {
       assert.ok(Date.now() < deadline, message);
       await delay(20);

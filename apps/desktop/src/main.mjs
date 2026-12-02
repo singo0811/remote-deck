@@ -1273,7 +1273,8 @@ if (gotLock) {
   app.setName('RemoteDeck');
 
   const iconPath = path.join(__dirname, '..', 'assets', 'remotedeck.ico');
-  const iconImg = existsSync(iconPath)
+  const hasIco = existsSync(iconPath);
+  const iconImg = hasIco
     ? nativeImage.createFromPath(iconPath)
     : nativeImage.createFromBuffer(buildAppIconPng(64));
 
@@ -1293,7 +1294,7 @@ if (gotLock) {
     frame: process.platform !== 'win32',
     backgroundColor: '#f4f5f7',
     title: 'RemoteDeck',
-    icon: iconImg,
+    icon: process.platform === 'win32' && hasIco ? iconPath : iconImg,
     autoHideMenuBar: true,
     webPreferences: {
       preload: preloadPath,

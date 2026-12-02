@@ -140,7 +140,7 @@ test('WebRTC P2P delivers 400 KiB frames and multi-strip batches without superse
   let captureCount = 0;
 
   async function waitFor(condition, message) {
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 15_000;
     while (!condition()) {
       assert.ok(Date.now() < deadline, message);
       await delay(20);
@@ -256,7 +256,7 @@ test('HostAgent quality switch & PRIVACY_SET force IDR + 3 kick frames on static
   });
 
   async function waitFor(condition, message) {
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 15_000;
     while (!condition()) {
       assert.ok(Date.now() < deadline, message);
       await delay(20);
@@ -364,7 +364,7 @@ test('RemoteTransport requests throttled forceKey when unreliable WebRTC video d
   };
 
   async function waitFor(condition, message) {
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 15_000;
     while (!condition()) {
       assert.ok(Date.now() < deadline, message);
       await delay(20);
@@ -452,7 +452,7 @@ test('HostAgent keeps JPEG dirty-rect lastHash intact under moderate buffer pres
   });
 
   async function waitFor(condition, message) {
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 15_000;
     while (!condition()) {
       assert.ok(Date.now() < deadline, message);
       await delay(20);

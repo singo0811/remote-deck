@@ -426,6 +426,7 @@ func createShortcuts(destDir, newExe, iconPath string) {
 		psSingleQuote(iconPath),
 	)
 	_ = runHidden("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	_, _, _ = procSHChangeNotify.Call(0x08000000, 0x0000, 0, 0)
 }
 
 var (
@@ -596,10 +597,7 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 	cleanupStage = false
 
 	newExe := filepath.Join(destDir, "RemoteDeck.exe")
-	iconPath := filepath.Join(destDir, "resources", "app", "apps", "desktop", "assets", "remotedeck.ico")
-	if _, err := os.Stat(iconPath); err != nil {
-		iconPath = newExe
-	}
+	iconPath := newExe
 
 	if !opts.ExtractOnly {
 		report(92, "正在更新快捷方式与系统配置...")
@@ -664,6 +662,7 @@ var (
 	procCoTaskMemFree        = ole32.NewProc("CoTaskMemFree")
 	procSHBrowseForFolderW   = shell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW = shell32.NewProc("SHGetPathFromIDListW")
+	procSHChangeNotify       = shell32.NewProc("SHChangeNotify")
 )
 
 const (

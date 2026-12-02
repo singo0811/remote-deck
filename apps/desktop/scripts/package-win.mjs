@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -32,6 +33,26 @@ await fs.mkdir(outDir, { recursive: true });
 // 1. Copy Electron runtime and rename electron.exe -> RemoteDeck.exe
 await fs.cp(electronDist, outDir, { recursive: true });
 await fs.rename(path.join(outDir, 'electron.exe'), path.join(outDir, 'RemoteDeck.exe'));
+if (process.platform === 'win32') {
+  execFileSync(
+    'go',
+    [
+      'run',
+      '.',
+      '-exe', path.join(outDir, 'RemoteDeck.exe'),
+      '-ico', path.join(repoRoot, 'apps/desktop/assets/remotedeck.ico'),
+      '-product', 'RemoteDeck',
+      '-description', 'RemoteDeck',
+      '-company', 'RemoteDeck',
+      '-original', 'RemoteDeck.exe',
+      '-version', appVersion,
+    ],
+    {
+      cwd: path.join(repoRoot, 'apps/desktop/scripts/patch-win-exe'),
+      stdio: 'inherit',
+    },
+  );
+}
 await fs.rm(path.join(outDir, 'resources/default_app.asar'), { force: true });
 await fs.rm(path.join(outDir, 'LICENSES.chromium.html'), { force: true });
 
