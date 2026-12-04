@@ -24,6 +24,22 @@
         } catch (e) {}
       })();
     </script>
+    <script>
+      (function () {
+        window.__rdBootError = null;
+        window.addEventListener('error', function (ev) {
+          if (!window.__rdBootError) {
+            window.__rdBootError = (ev && (ev.message || (ev.error && ev.error.stack))) || 'Script error';
+          }
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (!window.__rdBootError) {
+            var r = ev && ev.reason;
+            window.__rdBootError = (r && (r.stack || r.message)) || String(r || 'Unhandled rejection');
+          }
+        });
+      })();
+    </script>
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />

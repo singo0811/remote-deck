@@ -531,7 +531,7 @@ export function createRelayServer(options = {}) {
     }
 
     let clientAborted = false;
-    req.on('close', () => {
+    res.on('close', () => {
       if (!res.writableEnded) clientAborted = true;
     });
 
@@ -549,19 +549,9 @@ export function createRelayServer(options = {}) {
     }
 
     let written = 0;
-    try {
-      for await (const rawChunk of upRes.body) {
-        if (clientAborted || res.destroyed) break;
-        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-        written += buf.length;
-        if (fh) {
-          await fh.write(buf);
-        }
-        if (!res.write(buf)) {
-          await once(res, 'drain');
-        }
-      }
-      if (fh) {
+    const commitCacheFile = async () => {
+      if (!fh) return;
+      try {
         await fh.close();
         fh = null;
         if (!clientAborted && (!upLen || written === upLen)) {
@@ -569,7 +559,26 @@ export function createRelayServer(options = {}) {
           void pruneOldReleaseTags(releasesDir, 3);
           tmpPath = '';
         }
+      } catch {}
+    };
+
+    try {
+      for await (const rawChunk of upRes.body) {
+        if (clientAborted || res.destroyed) break;
+        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        written += buf.length;
+        if (fh) {
+          await fh.write(buf);
+          // Commit cache file before flushing the final Content-Length byte to the client.
+          if (upLen > 0 && written === upLen) {
+            await commitCacheFile();
+          }
+        }
+        if (!res.write(buf)) {
+          await once(res, 'drain');
+        }
       }
+      await commitCacheFile();
       if (!res.writableEnded) res.end();
     } catch {
       if (!res.writableEnded) res.destroy();

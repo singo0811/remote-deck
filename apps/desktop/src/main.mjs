@@ -2,7 +2,7 @@ import electron from 'electron';
 const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, Notification, powerSaveBlocker, screen, shell } = electron;
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HostAgent, FileService } from '@remote-deck/host-agent';
@@ -67,6 +67,72 @@ if (process.argv.includes('--secure-desktop')) {
 // boot-service instance skips `requestSingleInstanceLock()`, so GUI launches
 // started after boot-service still obtain the lock and reuse the port client.
 const isHeadlessInstance = process.argv.includes('--headless') || process.env.REMOTEDECK_SECURE_DESKTOP === '1';
+
+function writeDesktopLog(msg) {
+  try {
+    const logDir = path.join(app.getPath('temp'), 'RemoteDeck-Updates');
+    mkdirSync(logDir, { recursive: true });
+    appendFileSync(path.join(logDir, 'desktop.log'), `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+  } catch {}
+}
+
+// Win11 fixes: prevent proxy clients from hijacking loopback 127.0.0.1 and avoid
+// shader disk cache Access Denied / corruption errors on multi-session or locked paths.
+app.commandLine.appendSwitch('proxy-bypass-list', '127.0.0.1;localhost;[::1];<local>');
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+
+const gpuFallbackPath = path.join(app.getPath('userData'), 'gpu-fallback.json');
+let gpuDisabledMode = process.argv.includes('--disable-gpu');
+if (!gpuDisabledMode) {
+  try {
+    if (existsSync(gpuFallbackPath)) {
+      const cfg = JSON.parse(readFileSync(gpuFallbackPath, 'utf8'));
+      if (cfg?.disableGpu === true) gpuDisabledMode = true;
+    }
+  } catch {}
+}
+if (gpuDisabledMode) {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('disable-gpu');
+  writeDesktopLog('[startup] software GPU mode active');
+}
+
+function triggerGpuFallbackRelaunch(reason) {
+  try {
+    mkdirSync(path.dirname(gpuFallbackPath), { recursive: true });
+    writeFileSync(gpuFallbackPath, JSON.stringify({ disableGpu: true, reason, ts: Date.now() }, null, 2), 'utf8');
+  } catch {}
+  writeDesktopLog(`[gpu-fallback] relaunching with --disable-gpu (${reason})`);
+  const nextArgs = process.argv.slice(1).filter((a) => a !== '--disable-gpu');
+  nextArgs.push('--disable-gpu');
+  app.relaunch({ args: nextArgs });
+  app.exit(0);
+}
+
+if (isHeadlessInstance || isSmokeTest) {
+  try {
+    const isolatedSessionDir = path.join(
+      app.getPath('temp'),
+      isHeadlessInstance ? 'RemoteDeck-headless-session' : 'RemoteDeck-smoke-session',
+    );
+    mkdirSync(isolatedSessionDir, { recursive: true });
+    app.setPath('sessionData', isolatedSessionDir);
+  } catch {}
+}
+
+let gpuCrashCount = 0;
+let gpuFallbackTriggered = false;
+app.on('child-process-gone', (_ev, details) => {
+  writeDesktopLog(`[child-process-gone] type=${details?.type} reason=${details?.reason} exitCode=${details?.exitCode}`);
+  if (details?.type === 'GPU' && details?.reason !== 'clean-exit') {
+    gpuCrashCount += 1;
+    if (!gpuDisabledMode && !isSmokeTest && !isHeadlessInstance && gpuCrashCount >= 2 && !gpuFallbackTriggered) {
+      gpuFallbackTriggered = true;
+      triggerGpuFallbackRelaunch(`child-gpu:${details.reason || 'unknown'}`);
+    }
+  }
+});
+
 const gotLock = isSmokeTest || isHeadlessInstance ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -1245,6 +1311,14 @@ function registerIpc() {
     await saveSettings();
     return updater ? updater.setAutoUpdate(desktopSettings.autoUpdate) : null;
   });
+  ipcMain.handle('rd:relaunch-safe-gpu', async () => {
+    isQuitting = true;
+    stopReusedStatusPolling();
+    syncPowerSaveBlocker(0);
+    await agent?.stop().catch(() => {});
+    triggerGpuFallbackRelaunch('manual');
+    return true;
+  });
 }
 
 if (gotLock) {
@@ -1317,7 +1391,7 @@ if (gotLock) {
     height: 820,
     minWidth: 380,
     minHeight: 560,
-    show: !isSmokeTest,
+    show: !isSmokeTest && !isHeadlessInstance,
     frame: process.platform !== 'win32',
     backgroundColor: '#f4f5f7',
     title: 'RemoteDeck',
@@ -1354,7 +1428,119 @@ if (gotLock) {
     }
   });
 
-  await mainWindow.loadURL(`http://127.0.0.1:${status.lanPort}/`);
+  const targetUrl = `http://127.0.0.1:${status.lanPort}/`;
+  let loadFailCount = 0;
+  let renderCrashCount = 0;
+  let blankDomRetried = false;
+  let blankDomTimer = null;
+
+  const clearBlankDomWatch = () => {
+    if (blankDomTimer) {
+      clearTimeout(blankDomTimer);
+      blankDomTimer = null;
+    }
+  };
+
+  mainWindow.on('closed', () => clearBlankDomWatch());
+
+  const loadRecoveryPage = (reasonTitle, detailText) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    clearBlankDomWatch();
+    const esc = (s) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    const safeTargetLit = JSON.stringify(targetUrl).replace(/</g, '\\u003c');
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RemoteDeck</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f4f5f7;color:#1f2329;font-family:"Microsoft YaHei UI",system-ui,sans-serif;padding:24px;box-sizing:border-box}.card{max-width:460px;width:100%;background:#fff;border-radius:12px;padding:24px;box-shadow:0 6px 24px rgba(15,23,42,.08)}h2{margin:0 0 8px;font-size:18px}p{margin:0 0 12px;font-size:13px;color:#64748b;line-height:1.6}pre{margin:0 0 16px;padding:10px;border-radius:8px;background:#f8fafc;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto}.row{display:flex;gap:10px;flex-wrap:wrap}button{padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;color:#1f2329;cursor:pointer;font-size:13px}button.primary{background:#2563eb;border-color:#2563eb;color:#fff}</style></head><body><div class="card"><h2>${esc(reasonTitle)}</h2><p>窗口页面未能正常显示，可尝试重新连接本地界面或关闭硬件加速后重启。</p><pre>${esc(detailText)}</pre><div class="row"><button class="primary" id="btn-retry">重新加载</button><button id="btn-gpu">关闭硬件加速并重启</button></div></div><script>document.getElementById('btn-retry').onclick=function(){location.href=${safeTargetLit};};var g=document.getElementById('btn-gpu');if(window.remoteDeckDesktop&&window.remoteDeckDesktop.relaunchSafeGpu){g.onclick=function(){window.remoteDeckDesktop.relaunchSafeGpu();};}else{g.style.display='none';}</script></body></html>`;
+    mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+  };
+
+  mainWindow.webContents.on('did-fail-load', async (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    if (String(validatedURL || '').startsWith('data:')) return;
+    writeDesktopLog(`[did-fail-load] code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+    loadFailCount += 1;
+    if (loadFailCount <= 3) {
+      try {
+        await mainWindow.webContents.session.setProxy({ mode: 'direct' });
+        await mainWindow.webContents.session.clearCache();
+      } catch {}
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.loadURL(targetUrl).catch(() => {});
+        }
+      }, 350 * loadFailCount);
+      return;
+    }
+    loadRecoveryPage('本地页面加载失败', `错误码: ${errorCode} (${errorDescription || 'unknown'})`);
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_ev, details) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (details?.reason === 'clean-exit') return;
+    writeDesktopLog(`[render-process-gone] reason=${details?.reason} exitCode=${details?.exitCode}`);
+    renderCrashCount += 1;
+    if (renderCrashCount <= 2) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.loadURL(targetUrl).catch(() => {});
+        }
+      }, 300);
+      return;
+    }
+    if (!gpuDisabledMode && !isSmokeTest && !isHeadlessInstance && !gpuFallbackTriggered) {
+      gpuFallbackTriggered = true;
+      isQuitting = true;
+      stopReusedStatusPolling();
+      syncPowerSaveBlocker(0);
+      triggerGpuFallbackRelaunch(`render-gone:${details?.reason || 'unknown'}`);
+      return;
+    }
+    loadRecoveryPage('渲染进程异常退出', `原因: ${details?.reason || 'unknown'}`);
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (isSmokeTest || isHeadlessInstance || !mainWindow || mainWindow.isDestroyed()) return;
+    const loadedUrl = mainWindow.webContents.getURL();
+    if (!loadedUrl.startsWith(`http://127.0.0.1:${status.lanPort}`)) return;
+    clearBlankDomWatch();
+    blankDomTimer = setTimeout(async () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      try {
+        const probe = await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const r = document.getElementById('root');
+            const len = r ? r.innerHTML.trim().length : -1;
+            return { len, bootErr: window.__rdBootError || null, ready: document.readyState };
+          })()`,
+        );
+        if (probe && probe.len === 0) {
+          writeDesktopLog(`[blank-dom] root empty ready=${probe.ready} err=${probe.bootErr || 'none'}`);
+          if (!blankDomRetried) {
+            blankDomRetried = true;
+            try {
+              await mainWindow.webContents.session.setProxy({ mode: 'direct' });
+              await mainWindow.webContents.session.clearCache();
+            } catch {}
+            mainWindow.webContents.reloadIgnoringCache();
+            return;
+          }
+          loadRecoveryPage('界面初始化空白', probe.bootErr || '前端脚本未完成渲染');
+        }
+      } catch (err) {
+        writeDesktopLog(`[blank-dom-probe-error] ${err?.message || err}`);
+      }
+    }, 2200);
+  });
+
+  try {
+    await mainWindow.loadURL(targetUrl);
+  } catch (err) {
+    writeDesktopLog(`[loadURL-error] ${err?.message || err}`);
+    loadRecoveryPage('无法打开本地界面', err?.message || String(err));
+  }
 
   if (!isSmokeTest && !isHeadlessInstance) {
     setTimeout(() => {
@@ -1386,6 +1572,20 @@ if (gotLock) {
     await agent.stop();
     app.quit();
   }
+  }).catch((err) => {
+    const msg = err?.stack || err?.message || String(err);
+    writeDesktopLog(`[startup-error] ${msg}`);
+    if (!isSmokeTest && !isHeadlessInstance) {
+      try {
+        dialog.showErrorBox('RemoteDeck 启动失败', `程序初始化失败，请尝试重新安装或关闭硬件加速后启动。\n\n${err?.message || msg}`);
+      } catch {}
+    }
+    if (isSmokeTest) {
+      console.error('SMOKE_TEST_FAIL:', msg);
+      process.exitCode = 1;
+    }
+    isQuitting = true;
+    app.quit();
   });
 }
 

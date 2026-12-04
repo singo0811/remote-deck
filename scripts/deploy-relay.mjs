@@ -8,6 +8,7 @@
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,10 +47,23 @@ function buildSshBaseArgs(opts) {
   return args;
 }
 
-function runTool(cmd, args, label) {
-  console.log(`\n> ${label || `${cmd} ${args.join(' ')}`}`);
-  const res = spawnSync(cmd, args, { cwd: repoRoot, stdio: 'inherit' });
-  if (res.status !== 0) {
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function runTool(cmd, args, label, cwd = repoRoot) {
+  const maxAttempts = cmd === 'ssh' || cmd === 'scp' ? 3 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const suffix = attempt > 1 ? ` (retry ${attempt}/${maxAttempts})` : '';
+    console.log(`\n> ${(label || `${cmd} ${args.join(' ')}`)}${suffix}`);
+    const res = spawnSync(cmd, args, { cwd, stdio: 'inherit' });
+    if (res.status === 0) return;
+    if (attempt < maxAttempts && res.status === 255) {
+      const waitMs = attempt * 5000;
+      console.warn(`${cmd} exited 255; waiting ${waitMs / 1000}s before retry...`);
+      sleepSync(waitMs);
+      continue;
+    }
     throw new Error(`${cmd} failed with exit code ${res.status}`);
   }
 }
@@ -74,121 +88,138 @@ async function main() {
   const sshBase = buildSshBaseArgs(opts);
   const target = `${opts.user}@${opts.host}`;
   const appDir = opts.appDir.replace(/\/+$/, '');
+  const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'remotedeck-deploy-'));
 
-  if (!opts.skipCode) {
-    const relayFiles = await listRelativeFiles('packages/relay-server/src');
-    const sharedFiles = await listRelativeFiles('packages/shared/src');
-    const webFiles = await listRelativeFiles('apps/web/dist');
-    if (webFiles.length === 0) {
-      throw new Error('apps/web/dist is empty; run npm run build first.');
-    }
+  try {
+    let uploadRels = [];
+    let tag = '';
+    let remoteReleaseDir = '';
+    const remoteTarName = `remotedeck-code-${process.pid}.tar.gz`;
 
-    runTool(
-      'ssh',
-      [
-        ...sshBase,
-        target,
-        `install -d -m 0755 "${appDir}/packages/relay-server/src" "${appDir}/packages/shared/src" "${appDir}/node_modules/@remote-deck/shared/src" "${appDir}/apps/web/dist"`,
-      ],
-      `Preparing remote directories on ${opts.host}`,
-    );
-
-    runTool(
-      'scp',
-      [...sshBase, ...relayFiles, `${target}:${appDir}/packages/relay-server/src/`],
-      'Uploading packages/relay-server/src',
-    );
-    runTool(
-      'scp',
-      [...sshBase, 'packages/shared/package.json', `${target}:${appDir}/packages/shared/`],
-      'Uploading packages/shared/package.json',
-    );
-    runTool(
-      'scp',
-      [...sshBase, ...sharedFiles, `${target}:${appDir}/packages/shared/src/`],
-      'Uploading packages/shared/src',
-    );
-    runTool(
-      'scp',
-      [...sshBase, ...webFiles, `${target}:${appDir}/apps/web/dist/`],
-      'Uploading apps/web/dist',
-    );
-
-    runTool(
-      'ssh',
-      [
-        ...sshBase,
-        target,
-        [
-          `cp -a "${appDir}/packages/shared/." "${appDir}/node_modules/@remote-deck/shared/"`,
-          `systemctl restart "${opts.service}"`,
-          'sleep 2',
-          `systemctl is-active "${opts.service}"`,
-          'curl -fsS "http://127.0.0.1:19600/api/health"',
-        ].join(' && '),
-      ],
-      `Syncing @remote-deck/shared & restarting ${opts.service}`,
-    );
-  }
-
-  if (!opts.skipAssets) {
-    const manifestRel = 'dist/installers/hot-manifest.json';
-    const manifestAbs = path.join(repoRoot, manifestRel);
-    if (!existsSync(manifestAbs)) {
-      throw new Error(`Missing ${manifestRel}. Run "node scripts/release.mjs --build" first.`);
-    }
-    const manifest = JSON.parse(await fs.readFile(manifestAbs, 'utf8'));
-    const version = String(manifest.version || '').trim().replace(/^v/i, '');
-    if (!version) {
-      throw new Error('hot-manifest.json missing version');
-    }
-    const tag = `v${version}`;
-    const candidateAssets = [
-      'hot-manifest.json',
-      'SHA256SUMS.txt',
-      manifest.windowsExeAsset,
-      manifest.webHotAsset,
-      manifest.harmonyAsset,
-    ].filter(Boolean);
-
-    const uploadRels = [];
-    for (const name of candidateAssets) {
-      const rel = path.posix.join('dist/installers', String(name));
-      if (existsSync(path.join(repoRoot, rel))) {
-        uploadRels.push(rel);
+    if (!opts.skipCode) {
+      const webFiles = await listRelativeFiles('apps/web/dist');
+      if (webFiles.length === 0) {
+        throw new Error('apps/web/dist is empty; run npm run build first.');
       }
-    }
-    if (uploadRels.length === 0) {
-      throw new Error('No release assets found in dist/installers to sync.');
-    }
-
-    const remoteReleaseDir = `${appDir}/data/releases/${tag}`;
-    runTool(
-      'ssh',
-      [...sshBase, target, `install -d -m 0755 "${appDir}/data/releases" "${remoteReleaseDir}"`],
-      `Preparing remote release directory ${tag}`,
-    );
-    runTool(
-      'scp',
-      [...sshBase, ...uploadRels, `${target}:${remoteReleaseDir}/`],
-      `Uploading ${uploadRels.length} release artifacts for ${tag}`,
-    );
-    runTool(
-      'ssh',
-      [
-        ...sshBase,
-        target,
+      runTool(
+        'tar',
         [
-          `cp -f "${remoteReleaseDir}/hot-manifest.json" "${appDir}/data/releases/hot-manifest.json"`,
-          `chmod 644 "${remoteReleaseDir}"/* "${appDir}/data/releases/hot-manifest.json"`,
-          `curl -fsS "http://127.0.0.1:19600/api/updates/latest" | head -c 500`,
-        ].join(' && '),
-      ],
-      `Activating ${tag} on ${opts.domain || opts.host}`,
-    );
-  }
+          '-C',
+          repoRoot,
+          '-czf',
+          'remotedeck-code.tar.gz',
+          'packages/relay-server/src',
+          'packages/shared/package.json',
+          'packages/shared/src',
+          'apps/web/dist',
+        ],
+        'Bundling relay, shared, and web/dist archive',
+        stageDir,
+      );
+    }
 
-  console.log(`\nRelay deploy/sync complete (${opts.domain || opts.host}).`);
+    if (!opts.skipAssets) {
+      const manifestRel = 'dist/installers/hot-manifest.json';
+      const manifestAbs = path.join(repoRoot, manifestRel);
+      if (!existsSync(manifestAbs)) {
+        throw new Error(`Missing ${manifestRel}. Run "node scripts/release.mjs --build" first.`);
+      }
+      const manifest = JSON.parse(await fs.readFile(manifestAbs, 'utf8'));
+      const version = String(manifest.version || '').trim().replace(/^v/i, '');
+      if (!version) {
+        throw new Error('hot-manifest.json missing version');
+      }
+      tag = `v${version}`;
+      const candidateAssets = [
+        'hot-manifest.json',
+        'SHA256SUMS.txt',
+        manifest.windowsExeAsset,
+        manifest.webHotAsset,
+        manifest.harmonyAsset,
+      ].filter(Boolean);
+
+      for (const name of candidateAssets) {
+        const rel = path.posix.join('dist/installers', String(name));
+        if (existsSync(path.join(repoRoot, rel))) {
+          uploadRels.push(rel);
+        }
+      }
+      if (uploadRels.length === 0) {
+        throw new Error('No release assets found in dist/installers to sync.');
+      }
+      remoteReleaseDir = `${appDir}/data/releases/${tag}`;
+    }
+
+    if (!opts.skipAssets) {
+      const prepDirs = [
+        `"${appDir}/data/releases"`,
+        `"${remoteReleaseDir}"`,
+      ];
+      if (!opts.skipCode) {
+        prepDirs.push(
+          `"${appDir}/packages/relay-server/src"`,
+          `"${appDir}/packages/shared/src"`,
+          `"${appDir}/node_modules/@remote-deck/shared/src"`,
+          `"${appDir}/apps/web/dist"`,
+        );
+      }
+      runTool(
+        'ssh',
+        [...sshBase, target, `install -d -m 0755 ${prepDirs.join(' ')}`],
+        `Preparing remote directories on ${opts.host}`,
+      );
+    }
+
+    if (!opts.skipCode) {
+      runTool(
+        'scp',
+        [...sshBase, 'remotedeck-code.tar.gz', `${target}:/tmp/${remoteTarName}`],
+        'Uploading bundled code & web/dist archive',
+        stageDir,
+      );
+    }
+
+    if (!opts.skipAssets) {
+      runTool(
+        'scp',
+        [...sshBase, ...uploadRels, `${target}:${remoteReleaseDir}/`],
+        `Uploading ${uploadRels.length} release artifacts for ${tag}`,
+      );
+    }
+
+    const finalCmds = [];
+    if (!opts.skipCode) {
+      finalCmds.push(
+        `install -d -m 0755 "${appDir}/packages/relay-server/src" "${appDir}/packages/shared/src" "${appDir}/node_modules/@remote-deck/shared/src" "${appDir}/apps/web/dist"`,
+        `tar -xzf "/tmp/${remoteTarName}" -C "${appDir}"`,
+        `rm -f "/tmp/${remoteTarName}"`,
+        `cp -a "${appDir}/packages/shared/." "${appDir}/node_modules/@remote-deck/shared/"`,
+        `systemctl restart "${opts.service}"`,
+        'sleep 2',
+        `systemctl is-active "${opts.service}"`,
+        'curl -fsS "http://127.0.0.1:19600/api/health"',
+      );
+    }
+    if (!opts.skipAssets) {
+      finalCmds.push(
+        `cp -f "${remoteReleaseDir}/hot-manifest.json" "${appDir}/data/releases/hot-manifest.json"`,
+        `chmod 644 "${remoteReleaseDir}"/* "${appDir}/data/releases/hot-manifest.json"`,
+        `curl -fsS "http://127.0.0.1:19600/api/updates/latest" | head -c 500`,
+      );
+    }
+
+    if (finalCmds.length > 0) {
+      runTool(
+        'ssh',
+        [...sshBase, target, finalCmds.join(' && ')],
+        `Finalizing deploy on ${opts.domain || opts.host}`,
+      );
+    }
+
+    console.log(`\nRelay deploy/sync complete (${opts.domain || opts.host}).`);
+  } finally {
+    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 main().catch((err) => {

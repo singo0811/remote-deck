@@ -37,7 +37,18 @@ export function App() {
 
   useEffect(() => {
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      if (desktopApi) {
+        navigator.serviceWorker.getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+          .catch(() => {});
+        if ('caches' in window) {
+          caches.keys()
+            .then((names) => Promise.all(names.filter((n) => n.startsWith('remotedeck-shell-')).map((n) => caches.delete(n))))
+            .catch(() => {});
+        }
+      } else {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
     }
     const result = consumeAccountTokenFromUrl();
     if (result === 'wechat_failed') {

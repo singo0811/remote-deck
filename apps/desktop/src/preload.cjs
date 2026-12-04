@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('remoteDeckDesktop', {
   setDeviceName: (name) => ipcRenderer.invoke('rd:set-device-name', name),
   setPrivacy: (enabled) => ipcRenderer.invoke('rd:set-privacy', enabled),
   relaunchAdmin: () => ipcRenderer.invoke('rd:relaunch-admin'),
+  relaunchSafeGpu: () => ipcRenderer.invoke('rd:relaunch-safe-gpu'),
   setQuickTunnel: (enabled) => ipcRenderer.invoke('rd:set-quick-tunnel', enabled),
   setTunnelConfig: (cfg) => ipcRenderer.invoke('rd:set-tunnel-config', cfg),
   getTunnelConfig: () => ipcRenderer.invoke('rd:get-tunnel-config'),

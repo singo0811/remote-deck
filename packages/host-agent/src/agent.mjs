@@ -1156,8 +1156,10 @@ export class HostAgent {
     const url = new URL(req.url || '/', 'http://localhost');
     let relPath = decodeURIComponent(url.pathname);
     if (relPath === '/') relPath = '/index.html';
-    const resolved = path.resolve(this.webDistDir, `.${relPath}`);
-    if (!resolved.startsWith(this.webDistDir)) {
+    const baseDir = path.resolve(this.webDistDir);
+    const resolved = path.resolve(baseDir, `.${relPath}`);
+    const relCheck = path.relative(baseDir, resolved);
+    if (relCheck === '..' || relCheck.startsWith(`..${path.sep}`) || relCheck.startsWith('../') || path.isAbsolute(relCheck)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
@@ -1167,7 +1169,7 @@ export class HostAgent {
       const st = await fs.stat(filePath);
       if (st.isDirectory()) filePath = path.join(filePath, 'index.html');
     } catch {
-      if (!path.extname(relPath)) filePath = path.join(this.webDistDir, 'index.html');
+      if (!path.extname(relPath)) filePath = path.join(baseDir, 'index.html');
       else {
         res.writeHead(404);
         res.end('Not found');
@@ -1177,7 +1179,10 @@ export class HostAgent {
     try {
       const body = await fs.readFile(filePath);
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { 'content-type': MIME_TYPES[ext] || 'application/octet-stream' });
+      res.writeHead(200, {
+        'content-type': MIME_TYPES[ext] || 'application/octet-stream',
+        'cache-control': /\.(html|js|css)$/i.test(filePath) ? 'no-store' : 'no-cache',
+      });
       res.end(body);
     } catch {
       res.writeHead(404);

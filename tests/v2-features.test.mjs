@@ -527,3 +527,63 @@ test('classifyPhoneStreamError sanitizes raw IP:port TCP errors and connectPhone
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+test('HostAgent static server handles case-mismatched webDistDir with no-store headers and blocks encoded traversal', async () => {
+  const { default: http } = await import('node:http');
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-static-test-'));
+  const webDir = path.join(tmpRoot, 'WebDist');
+  await fs.mkdir(webDir, { recursive: true });
+  await fs.writeFile(path.join(tmpRoot, 'secret.txt'), 'top-secret', 'utf8');
+  await fs.writeFile(path.join(webDir, 'index.html'), '<html><body>ok</body></html>', 'utf8');
+  await fs.writeFile(path.join(webDir, 'app.js'), 'console.log("ok");', 'utf8');
+
+  // Flip drive-letter casing on Windows to simulate mixed-case webDistDir paths.
+  const oddCaseWebDir = webDir.replace(/^[A-Za-z]:/, (m) => (m === m.toUpperCase() ? m.toLowerCase() : m.toUpperCase()));
+  const agent = new HostAgent({
+    lanPort: 0,
+    lanHost: '127.0.0.1',
+    discoveryPort: 0,
+    deviceId: 'RD-8888-9999',
+    pin: 'ABCD1234',
+    webDistDir: oddCaseWebDir,
+    configPath: path.join(tmpRoot, 'identity.json'),
+    nativeBridge: new MockNativeBridge(),
+  });
+
+  try {
+    const info = await agent.start();
+    const port = info.lanPort;
+
+    const indexRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(indexRes.status, 200);
+    assert.equal(indexRes.headers.get('cache-control'), 'no-store');
+    assert.equal(await indexRes.text(), '<html><body>ok</body></html>');
+
+    const jsRes = await fetch(`http://127.0.0.1:${port}/app.js`);
+    assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.headers.get('cache-control'), 'no-store');
+
+    const fetchRaw = (rawPath) =>
+      new Promise((resolve, reject) => {
+        const req = http.get({ host: '127.0.0.1', port, path: rawPath }, (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+        });
+        req.on('error', reject);
+      });
+
+    const dotRes = await fetchRaw('/%2e%2e/secret.txt');
+    assert.ok(dotRes.status === 403 || dotRes.status === 404, `expected 403/404, got ${dotRes.status}`);
+    assert.equal(dotRes.body.includes('top-secret'), false);
+
+    if (process.platform === 'win32') {
+      const backslashRes = await fetchRaw('/%5c..%5csecret.txt');
+      assert.equal(backslashRes.status, 403);
+      assert.equal(backslashRes.body.includes('top-secret'), false);
+    }
+  } finally {
+    await agent.stop();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

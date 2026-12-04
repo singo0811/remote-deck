@@ -91,3 +91,15 @@ test('built web bundle enforces Scheme 2 device tabs, stops auto-binding, and st
     assert.ok(css.includes(cls), `app.css is missing: ${cls}`);
   }
 });
+
+test('built web bundle includes Win11 blank-page error boundary, boot capture, and desktop SW guard', async () => {
+  const html = await fs.readFile(path.join(distDir, 'index.html'), 'utf8');
+  const js = await fs.readFile(path.join(distDir, 'app.js'), 'utf8');
+  const decodedJs = js.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const sw = await fs.readFile(path.join(distDir, 'sw.js'), 'utf8');
+
+  assert.ok(html.includes('__rdBootError'), 'dist/index.html must initialize __rdBootError trap');
+  assert.ok(decodedJs.includes('界面渲染异常'), 'dist/app.js must include AppErrorBoundary fallback UI');
+  assert.ok(decodedJs.includes('getRegistrations'), 'dist/app.js must unregister stale service workers in Desktop Electron');
+  assert.ok(sw.includes("new Response('Offline'"), 'dist/sw.js must return an explicit Response when cache miss occurs offline');
+});
