@@ -375,3 +375,23 @@ func TestCommitStageDirFallsBackToAltDirWhenDestBlocked(t *testing.T) {
 		t.Fatalf("missing RemoteDeck.exe in altDir: err=%v got=%q", err, string(b))
 	}
 }
+
+func TestPickFallbackDestDirDoesNotStackSuffixes(t *testing.T) {
+	tmp := t.TempDir()
+	stacked := filepath.Join(tmp, "RemoteDeck-1.2.1-2-2-2")
+	wantFirst := filepath.Join(tmp, "RemoteDeck-1.2.1-2")
+	if got := pickFallbackDestDir(stacked); got != wantFirst {
+		t.Fatalf("pickFallbackDestDir(%q) = %q, want %q", stacked, got, wantFirst)
+	}
+	if err := os.MkdirAll(wantFirst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantSecond := filepath.Join(tmp, "RemoteDeck-1.2.1-3")
+	if got := pickFallbackDestDir(stacked); got != wantSecond {
+		t.Fatalf("pickFallbackDestDir(%q) when -2 exists = %q, want %q", stacked, got, wantSecond)
+	}
+	dotted := filepath.Join(tmp, "RemoteDeck-1.2.0")
+	if got := pickFallbackDestDir(dotted); got != dotted+"-2" {
+		t.Fatalf("pickFallbackDestDir(%q) = %q, want %q", dotted, got, dotted+"-2")
+	}
+}

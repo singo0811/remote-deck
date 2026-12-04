@@ -1200,11 +1200,12 @@ export class HostAgent {
       // PIN. /api/phones/frame returns a live screenshot of the mirrored phone,
       // so leaving it open let any LAN peer — or any web page, since CORS is * —
       // grab phone frames.
-      const allowPrivileged = () => {
+      const isLoopbackIp = () => {
         const remoteIp = req.socket?.remoteAddress || '';
-        const isLoopback =
-          remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-        if (isLoopback || !this.pin) return true;
+        return remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+      };
+      const allowPrivileged = () => {
+        if (isLoopbackIp() || !this.pin) return true;
         const headerPin = String(req.headers['x-remotedeck-pin'] || '').trim().toUpperCase();
         return headerPin === this.pin;
       };
@@ -1213,8 +1214,7 @@ export class HostAgent {
         res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
       };
       if (url.pathname === '/api/info' || url.pathname === '/api/health') {
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({
+        const baseInfo = {
           ok: true,
           service: 'remote-deck-host',
           deviceId: this.deviceId,
@@ -1232,7 +1232,10 @@ export class HostAgent {
           passwordMode: this.passwordMode,
           hasPermanentPin: Boolean(this.permanentPin),
           mac: this.mac || '',
-        }));
+        };
+        const payload = isLoopbackIp() ? { ...this.getHostStatus(), ...baseInfo } : baseInfo;
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(payload));
         return;
       }
       // Control plane for a second, window-only instance on the same machine:
@@ -1303,6 +1306,17 @@ export class HostAgent {
           await this.setQuickTunnel(enabled).catch(() => {});
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, tunnelUrl: this.tunnelUrl }));
+          return;
+        }
+        if (url.pathname === '/api/host/privacy') {
+          try {
+            await this.setPrivacy(Boolean(body.enabled));
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, status: this.getHostStatus() }));
+          } catch (err) {
+            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || '隐私黑屏开关失败', status: this.getHostStatus() }));
+          }
           return;
         }
         res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });

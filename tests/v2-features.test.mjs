@@ -96,12 +96,34 @@ test('HostAgent enforces dual-password modes without exposing raw permanent pass
     assert.equal(status.passwordMode, 'both');
     assert.equal('permanentPin' in status, false);
 
-    // Info endpoint must never leak permanentPin
+    // Info endpoint must never leak permanentPin, while loopback receives full host panel state
     const infoRes = await fetch(`http://127.0.0.1:${status.lanPort}/api/info`);
     const info = await infoRes.json();
     assert.equal(info.hasPermanentPin, true);
     assert.equal(info.passwordMode, 'both');
     assert.equal('permanentPin' in info, false);
+    assert.equal(typeof info.requireApproval, 'boolean');
+    assert.equal(typeof info.autoRotatePin, 'boolean');
+    assert.equal(typeof info.activeSessions, 'number');
+    assert.equal(info.pin, 'TEMP8888');
+
+    const secRes = await fetch(`http://127.0.0.1:${status.lanPort}/api/host/security`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requireApproval: true, autoRotatePin: true }),
+    });
+    const secData = await secRes.json();
+    assert.equal(secData.ok, true);
+    assert.equal(secData.status?.requireApproval, true);
+    assert.equal(secData.status?.autoRotatePin, true);
+    const infoAfter = await (await fetch(`http://127.0.0.1:${status.lanPort}/api/info`)).json();
+    assert.equal(infoAfter.requireApproval, true);
+    assert.equal(infoAfter.autoRotatePin, true);
+    await fetch(`http://127.0.0.1:${status.lanPort}/api/host/security`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requireApproval: false, autoRotatePin: false }),
+    });
 
     // mode='both': both temp & fixed passwords pass; wrong fails
     const c1 = await connectWsAndAuth(status.lanPort, 'TEMP8888');

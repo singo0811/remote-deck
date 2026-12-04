@@ -515,14 +515,39 @@ func commitStageDir(
 	)
 }
 
+func stripNumericFallbackSuffixes(baseDir string) string {
+	dir := filepath.Dir(baseDir)
+	name := filepath.Base(baseDir)
+	for {
+		idx := strings.LastIndexByte(name, '-')
+		if idx <= 0 || idx == len(name)-1 {
+			break
+		}
+		tail := name[idx+1:]
+		allDigits := true
+		for i := 0; i < len(tail); i++ {
+			if tail[i] < '0' || tail[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if !allDigits {
+			break
+		}
+		name = name[:idx]
+	}
+	return filepath.Join(dir, name)
+}
+
 func pickFallbackDestDir(baseDir string) string {
+	cleanBase := stripNumericFallbackSuffixes(baseDir)
 	for i := 2; i <= 50; i++ {
-		cand := fmt.Sprintf("%s-%d", baseDir, i)
+		cand := fmt.Sprintf("%s-%d", cleanBase, i)
 		if _, err := os.Stat(cand); os.IsNotExist(err) {
 			return cand
 		}
 	}
-	return fmt.Sprintf("%s-%d", baseDir, time.Now().Unix())
+	return fmt.Sprintf("%s-%d", cleanBase, time.Now().Unix())
 }
 
 func updateGuardianConfig(destDir string) {

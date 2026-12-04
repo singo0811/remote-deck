@@ -332,6 +332,9 @@ func watch(cfg launcherConfig, asSystem bool) {
 			continue
 		}
 		if proc == 0 {
+			if fresh, err := loadConfig(); err == nil && fresh.AppPath != "" {
+				cfg = fresh
+			}
 			h, pid, err := launchInSession(cfg, sid, asSystem)
 			if err != nil {
 				failures++

@@ -56,16 +56,54 @@ export function useHostDesk(desktopApi) {
   useEffect(() => {
     if (!desktopApi) return;
     let mounted = true;
-    desktopApi.getHostStatus().then((st) => {
+    const applyHostStatus = (st) => {
       if (!mounted || !st) return;
       setHostStatus(st);
-      if (st.tunnelUrl) {
+      if (st.tunnelUrl && !prevTunnelRef.current) {
         prevTunnelRef.current = st.tunnelUrl;
         setQrTarget('wan');
-      } else if (st.tsnet?.tailscaleIp) {
-        setQrTarget('mesh');
+      } else if (!st.tunnelUrl && prevTunnelRef.current) {
+        prevTunnelRef.current = '';
+        setQrTarget(st.tsnet?.tailscaleIp ? 'mesh' : 'lan');
+      }
+    };
+    const loadStatus = async () => {
+      try {
+        const st = await desktopApi.getHostStatus();
+        if (st && st.deviceId) {
+          applyHostStatus(st);
+          return true;
+        }
+      } catch {}
+      if (
+        typeof window !== 'undefined' &&
+        /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname)
+      ) {
+        try {
+          const r = await fetch('/api/info');
+          if (r.ok) {
+            const info = await r.json();
+            if (info && info.deviceId) {
+              applyHostStatus({ ...info, reusedHost: true });
+              return true;
+            }
+          }
+        } catch {}
+      }
+      return false;
+    };
+
+    const retryTimers = [];
+    void loadStatus().then((ok) => {
+      if (ok || !mounted) return;
+      for (const delay of [1000, 2500]) {
+        const timer = setTimeout(() => {
+          if (mounted) void loadStatus();
+        }, delay);
+        retryTimers.push(timer);
       }
     });
+
     desktopApi.getAutoLaunch?.().then((val) => { if (mounted) setAutoLaunch(Boolean(val)); });
     desktopApi.getAdminAutostart?.().then((val) => { if (mounted) setAdminAuto(Boolean(val)); });
     desktopApi.getTunnelConfig?.().then((cfg) => {
@@ -76,18 +114,11 @@ export function useHostDesk(desktopApi) {
     desktopApi.getServiceStatus?.().then((st) => { if (mounted) setSvcStatus(st); });
 
     const unsub = desktopApi.onHostStatus((st) => {
-      if (!mounted) return;
-      setHostStatus(st);
-      if (st.tunnelUrl && !prevTunnelRef.current) {
-        prevTunnelRef.current = st.tunnelUrl;
-        setQrTarget('wan');
-      } else if (!st.tunnelUrl && prevTunnelRef.current) {
-        prevTunnelRef.current = '';
-        setQrTarget(st.tsnet?.tailscaleIp ? 'mesh' : 'lan');
-      }
+      applyHostStatus(st);
     });
     return () => {
       mounted = false;
+      for (const t of retryTimers) clearTimeout(t);
       unsub?.();
     };
   }, [desktopApi]);

@@ -77,7 +77,15 @@ let sessionPillWindow = null;
 let tray = null;
 let agent = null;
 let reusedHostStatus = null;
+let reusedStatusTimer = null;
 let powerBlockerId = null;
+
+function stopReusedStatusPolling() {
+  if (reusedStatusTimer) {
+    clearInterval(reusedStatusTimer);
+    reusedStatusTimer = null;
+  }
+}
 
 function syncPowerSaveBlocker(activeCount) {
   if (isSmokeTest) return;
@@ -789,12 +797,19 @@ async function startHostAgent() {
       `[remote-deck] port ${preferredPort} is already served by RemoteDeck host ` +
         `${other.deviceId}; this instance will show its UI instead of starting a second agent.`,
     );
-    return {
+    reusedHostStatus = {
       ...other,
       lanPort: preferredPort,
-      pin: '',
+      pin: other.pin || '',
       reusedHost: true,
     };
+    await refreshReusedStatus(preferredPort);
+    stopReusedStatusPolling();
+    reusedStatusTimer = setInterval(() => {
+      void refreshReusedStatus(preferredPort);
+    }, 4000);
+    reusedStatusTimer.unref?.();
+    return reusedHostStatus;
   }
 
   console.warn(
@@ -875,6 +890,13 @@ function registerIpc() {
     return currentStatus();
   });
   ipcMain.handle('rd:set-security', async (_ev, sec) => {
+    if (!agent && reusedHostStatus) {
+      await callReusedHost('security', sec || {});
+      if (typeof sec?.requireApproval === 'boolean') desktopSettings.requireApproval = sec.requireApproval;
+      if (typeof sec?.autoRotatePin === 'boolean') desktopSettings.autoRotatePin = sec.autoRotatePin;
+      await saveSettings();
+      return currentStatus();
+    }
     const next = agent?.setSecurityOptions(sec);
     if (typeof next?.requireApproval === 'boolean') desktopSettings.requireApproval = next.requireApproval;
     if (typeof next?.autoRotatePin === 'boolean') desktopSettings.autoRotatePin = next.autoRotatePin;
@@ -990,6 +1012,10 @@ function registerIpc() {
   });
   ipcMain.handle('rd:set-privacy', async (_ev, enabled) => {
     try {
+      if (!agent && reusedHostStatus) {
+        const res = await callReusedHost('privacy', { enabled: Boolean(enabled) });
+        return { ok: res?.ok !== false, error: res?.error, status: currentStatus() };
+      }
       await agent?.setPrivacy(Boolean(enabled));
       return { ok: true, status: currentStatus() };
     } catch (err) {
@@ -1253,6 +1279,7 @@ if (gotLock) {
     },
     onBeforeQuitForUpdate: async () => {
       isQuitting = true;
+      stopReusedStatusPolling();
       syncPowerSaveBlocker(0);
       if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
         sessionPillWindow.destroy();
@@ -1364,6 +1391,7 @@ if (gotLock) {
 
 app.on('before-quit', async () => {
   isQuitting = true;
+  stopReusedStatusPolling();
   syncPowerSaveBlocker(0);
   if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
     sessionPillWindow.destroy();
