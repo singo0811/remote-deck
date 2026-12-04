@@ -82,8 +82,8 @@ if (existsSync(stageProfilePath)) {
       await fs.mkdir(path.dirname(localSigningCache), { recursive: true });
       await fs.writeFile(localSigningCache, `${JSON.stringify(preservedSigningConfigs, null, 2)}\n`, 'utf8');
     }
-  } catch {
-    // Ignore parse errors
+  } catch (err) {
+    console.warn(`Warning: failed to read signingConfigs from staged build-profile.json5: ${err?.message || err}`);
   }
 }
 if (!preservedSigningConfigs && existsSync(localSigningCache)) {
@@ -92,12 +92,14 @@ if (!preservedSigningConfigs && existsSync(localSigningCache)) {
     if (Array.isArray(cached) && cached.length > 0) {
       preservedSigningConfigs = cached;
     }
-  } catch {
-    // Ignore corrupt cache
+  } catch (err) {
+    console.warn(`Warning: corrupt local signingConfigs cache: ${err?.message || err}`);
   }
 }
 
 await fs.mkdir(stageDir, { recursive: true });
+await fs.rm(path.join(stageDir, 'entry/src'), { recursive: true, force: true });
+await fs.rm(path.join(stageDir, 'AppScope'), { recursive: true, force: true });
 await fs.cp(harmonyRoot, stageDir, {
   recursive: true,
   force: true,
@@ -117,8 +119,8 @@ if (preservedSigningConfigs) {
       await fs.writeFile(stageProfilePath, `${JSON.stringify(stagedProfile, null, 2)}\n`, 'utf8');
       console.log('Preserved existing DevEco Studio signingConfigs in staged build-profile.json5');
     }
-  } catch {
-    // Ignore
+  } catch (err) {
+    console.warn(`Warning: could not restore signingConfigs in staged build-profile.json5: ${err?.message || err}`);
   }
 }
 
@@ -142,7 +144,19 @@ await fs.rm(path.join(stageDir, 'entry/build/default/outputs/default/entry-defau
 await fs.rm(path.join(outDir, 'RemoteDeck-entry-default-signed.hap'), { force: true });
 
 runTool(ohpmBin, ['install', '--all']);
-runTool(hvigorwBin, ['assembleHap', '-p', 'product=default', '--no-daemon']);
+try {
+  runTool(hvigorwBin, ['assembleHap', '-p', 'product=default', '--no-daemon']);
+} finally {
+  if (existsSync(stageProfilePath)) {
+    try {
+      const profile = parseJson5Loose(await fs.readFile(stageProfilePath, 'utf8'));
+      if (profile?.app?.signingConfigs) {
+        delete profile.app.signingConfigs;
+        await fs.writeFile(stageProfilePath, `${JSON.stringify(profile, null, 2)}\n`, 'utf8');
+      }
+    } catch {}
+  }
+}
 
 const hapSrc = path.join(stageDir, 'entry/build/default/outputs/default/entry-default-unsigned.hap');
 if (!existsSync(hapSrc)) {

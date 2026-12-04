@@ -135,8 +135,13 @@ export struct AccountPane {
   private phoneId: string = '';
   private pingTimer: number = -1;
   private listTimer: number = -1;
+  private destroyed: boolean = false;
 
   private openUpdateUrl(url: string): void {
+    if (!url.startsWith('https://')) {
+      this.copyUpdateUrl(url);
+      return;
+    }
     try {
       const ctx = this.getContext();
       const want: Want = {
@@ -194,8 +199,15 @@ export struct AccountPane {
   }
 
   aboutToDisappear(): void {
-    if (this.pingTimer >= 0) clearInterval(this.pingTimer);
-    if (this.listTimer >= 0) clearInterval(this.listTimer);
+    this.destroyed = true;
+    if (this.pingTimer >= 0) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = -1;
+    }
+    if (this.listTimer >= 0) {
+      clearInterval(this.listTimer);
+      this.listTimer = -1;
+    }
   }
 
   private getContext(): common.UIAbilityContext {
@@ -245,9 +257,11 @@ export struct AccountPane {
       return;
     }
     const res = await getJson(`${this.server}/api/auth/me`, saved);
+    if (this.destroyed) return;
     if (res.ok === true) {
       if (savedServer.length === 0) {
         await this.writePref(SERVER_KEY, this.server);
+        if (this.destroyed) return;
       }
       this.applyUser(saved, res);
       this.startTimers();
@@ -271,6 +285,7 @@ export struct AccountPane {
   }
 
   private startTimers(): void {
+    if (this.destroyed) return;
     if (this.pingTimer >= 0) clearInterval(this.pingTimer);
     if (this.listTimer >= 0) clearInterval(this.listTimer);
     void this.reportSelf();
@@ -339,7 +354,9 @@ export struct AccountPane {
       await this.writePref(TOKEN_KEY, token);
       this.applyUser(token, res);
       this.passwordInput = '';
-      this.startTimers();
+      if (!this.destroyed) {
+        this.startTimers();
+      }
       this.onAccountChanged();
     } finally {
       this.busy = false;
@@ -368,6 +385,9 @@ export struct AccountPane {
     this.token = '';
     this.username = '';
     this.email = '';
+    this.passwordInput = '';
+    this.codeInput = '';
+    this.codeSent = false;
     this.devices = [];
     this.onAccountChanged();
   }

@@ -40,6 +40,7 @@ type startupInfoExW struct {
 type ptySession struct {
 	id         string
 	mode       string
+	mu         sync.Mutex
 	hpc        uintptr
 	hpcOnce    sync.Once
 	inWriter   *os.File
@@ -51,10 +52,12 @@ type ptySession struct {
 
 func (s *ptySession) closeHpc() {
 	s.hpcOnce.Do(func() {
+		s.mu.Lock()
 		if s.hpc != 0 {
 			procClosePseudoConsole.Call(s.hpc)
 			s.hpc = 0
 		}
+		s.mu.Unlock()
 	})
 }
 
@@ -309,6 +312,12 @@ func pumpPtySession(sess *ptySession) {
 		procWaitForSingleObject.Call(uintptr(sess.procHandle), infiniteTimeout)
 		var exitCode uint32
 		procGetExitCodeProcess.Call(uintptr(sess.procHandle), uintptr(unsafe.Pointer(&exitCode)))
+		sess.mu.Lock()
+		if sess.procHandle != 0 {
+			syscall.CloseHandle(sess.procHandle)
+			sess.procHandle = 0
+		}
+		sess.mu.Unlock()
 		sess.closeHpc()
 		exitCh <- exitCode
 	}()
@@ -324,7 +333,7 @@ func pumpPtySession(sess *ptySession) {
 		}
 	}
 	exitCode := <-exitCh
-	closePty(sess.id)
+	closePtySession(sess)
 	writeJSONFrame(evtPtyExit, map[string]any{"id": sess.id, "code": int(exitCode)})
 }
 
@@ -338,7 +347,7 @@ func pumpPipeSession(sess *ptySession) {
 			code = 1
 		}
 	}
-	closePty(sess.id)
+	closePtySession(sess)
 	writeJSONFrame(evtPtyExit, map[string]any{"id": sess.id, "code": code})
 }
 
@@ -355,21 +364,32 @@ func resizePty(id string, cols, rows int) {
 	ptyMu.Lock()
 	sess := ptyMap[id]
 	ptyMu.Unlock()
-	if sess != nil && sess.hpc != 0 {
-		procResizePseudoConsole.Call(sess.hpc, packCoord(cols, rows))
+	if sess != nil {
+		sess.mu.Lock()
+		hpc := sess.hpc
+		if hpc != 0 {
+			procResizePseudoConsole.Call(hpc, packCoord(cols, rows))
+		}
+		sess.mu.Unlock()
 	}
 }
 
 func closePty(id string) {
 	ptyMu.Lock()
-	sess, ok := ptyMap[id]
-	if ok {
-		delete(ptyMap, id)
-	}
+	sess := ptyMap[id]
 	ptyMu.Unlock()
+	closePtySession(sess)
+}
+
+func closePtySession(sess *ptySession) {
 	if sess == nil {
 		return
 	}
+	ptyMu.Lock()
+	if ptyMap[sess.id] == sess {
+		delete(ptyMap, sess.id)
+	}
+	ptyMu.Unlock()
 	sess.closeOnce.Do(func() {
 		if sess.inWriter != nil {
 			_ = sess.inWriter.Close()
@@ -378,10 +398,12 @@ func closePty(id string) {
 		if sess.outReader != nil {
 			_ = sess.outReader.Close()
 		}
-		if sess.procHandle != 0 {
-			procTerminateProcess.Call(uintptr(sess.procHandle), 0)
-			syscall.CloseHandle(sess.procHandle)
+		sess.mu.Lock()
+		h := sess.procHandle
+		if h != 0 {
+			procTerminateProcess.Call(uintptr(h), 0)
 		}
+		sess.mu.Unlock()
 		if sess.cmd != nil && sess.cmd.Process != nil {
 			_ = sess.cmd.Process.Kill()
 		}

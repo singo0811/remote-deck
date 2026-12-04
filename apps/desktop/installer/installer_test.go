@@ -454,3 +454,29 @@ func TestBuildAsyncRemoveCmdUsesEnvWithoutBrokenQuotes(t *testing.T) {
 		t.Fatalf("expected RD_RM_DIR=%q in cmd.Env", target)
 	}
 }
+
+func TestRunInstallSilentRejectsUnsafeOverwriteDir(t *testing.T) {
+	tmp := t.TempDir()
+	unsafeTarget := filepath.Join(tmp, "SharedTools")
+	if err := os.MkdirAll(unsafeTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unsafeTarget, "existing.txt"), []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := runInstall(installOpts{
+		Silent:      true,
+		ExtractOnly: true,
+		NoLaunch:    true,
+		Dest:        unsafeTarget,
+	}, nil)
+	if err == nil {
+		t.Fatalf("expected runInstall silent mode to reject non-empty unrelated target directory")
+	}
+	if !strings.Contains(err.Error(), "非空") {
+		t.Fatalf("unexpected error for unsafe overwrite dir: %v", err)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(unsafeTarget, "existing.txt")); rerr != nil || string(data) != "keep-me" {
+		t.Fatalf("existing user file must remain untouched: err=%v data=%q", rerr, string(data))
+	}
+}

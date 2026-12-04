@@ -20,10 +20,33 @@ export class FileService {
     this.activeUploads = new Map();
   }
 
-  assertAllowed(targetPath) {
-    const resolved = path.resolve(String(targetPath || ''));
+  async #resolveCanonicalPath(targetPath) {
+    const abs = path.resolve(String(targetPath || ''));
+    try {
+      return await fs.realpath(abs);
+    } catch {
+      const tails = [];
+      let cur = abs;
+      while (true) {
+        const parent = path.dirname(cur);
+        if (parent === cur) return abs;
+        tails.unshift(path.basename(cur));
+        cur = parent;
+        try {
+          const canonParent = await fs.realpath(cur);
+          return path.join(canonParent, ...tails);
+        } catch {}
+      }
+    }
+  }
+
+  async assertAllowed(targetPath) {
+    const resolved = await this.#resolveCanonicalPath(targetPath);
     if (!this.allowedRoots) return resolved;
-    const ok = this.allowedRoots.some((root) => {
+    const roots = await Promise.all(
+      this.allowedRoots.map((r) => fs.realpath(r).catch(() => path.resolve(r))),
+    );
+    const ok = roots.some((root) => {
       const rel = path.relative(root, resolved);
       return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
     });
@@ -68,7 +91,7 @@ export class FileService {
   }
 
   async listDir(targetPath) {
-    const dir = this.assertAllowed(targetPath || os.homedir());
+    const dir = await this.assertAllowed(targetPath || os.homedir());
     const entries = await fs.readdir(dir, { withFileTypes: true });
     const items = [];
 
@@ -108,20 +131,20 @@ export class FileService {
   }
 
   async mkdir(dirPath) {
-    const target = this.assertAllowed(dirPath);
+    const target = await this.assertAllowed(dirPath);
     await fs.mkdir(target, { recursive: true });
     return { path: target };
   }
 
   async rename(oldPath, newPath) {
-    const src = this.assertAllowed(oldPath);
-    const dst = this.assertAllowed(newPath);
+    const src = await this.assertAllowed(oldPath);
+    const dst = await this.assertAllowed(newPath);
     await fs.rename(src, dst);
     return { oldPath: src, newPath: dst };
   }
 
   async remove(targetPath) {
-    const target = this.assertAllowed(targetPath);
+    const target = await this.assertAllowed(targetPath);
     const parsed = path.parse(target);
     if (target === parsed.root) {
       throw new Error('Refusing to remove filesystem root');
@@ -131,7 +154,7 @@ export class FileService {
   }
 
   async readText(filePath) {
-    const target = this.assertAllowed(filePath);
+    const target = await this.assertAllowed(filePath);
     const st = await fs.stat(target);
     if (st.isDirectory()) {
       throw new Error('Cannot preview a directory');
@@ -153,14 +176,14 @@ export class FileService {
   }
 
   async writeText(filePath, content) {
-    const target = this.assertAllowed(filePath);
+    const target = await this.assertAllowed(filePath);
     await fs.writeFile(target, String(content ?? ''), 'utf8');
     const st = await fs.stat(target);
     return { path: target, size: st.size };
   }
 
   async streamDownload(filePath, transferId, emitChunk) {
-    const target = this.assertAllowed(filePath);
+    const target = await this.assertAllowed(filePath);
     const st = await fs.stat(target);
     if (st.isDirectory()) {
       throw new Error('Cannot download a directory directly');
@@ -200,13 +223,13 @@ export class FileService {
   }
 
   async startUpload({ transferId, dirPath, fileName, total = 0, offset = 0 }) {
-    const dir = this.assertAllowed(dirPath);
+    const dir = await this.assertAllowed(dirPath);
     const rawName = String(fileName || 'upload.bin').trim();
     const safeName = path.basename(rawName);
     if (!safeName || safeName === '.' || safeName === '..' || rawName === '.' || rawName === '..') {
       throw new Error('Invalid upload filename');
     }
-    const destPath = this.assertAllowed(path.join(dir, safeName));
+    const destPath = await this.assertAllowed(path.join(dir, safeName));
     if (this.activeUploads.has(transferId)) {
       this.closeUpload(transferId);
     }
@@ -235,9 +258,11 @@ export class FileService {
 
   async #collectZipEntries(targets, baseRoot, out, state) {
     for (const target of targets) {
-      const full = this.assertAllowed(target);
-      const st = await fs.lstat(full).catch(() => null);
-      if (!st || st.isSymbolicLink()) continue;
+      const resolvedRaw = path.resolve(String(target || ''));
+      const lst = await fs.lstat(resolvedRaw).catch(() => null);
+      if (!lst || lst.isSymbolicLink()) continue;
+      const full = await this.assertAllowed(resolvedRaw);
+      const st = lst;
       if (st.isDirectory()) {
         const children = await fs.readdir(full).catch(() => []);
         for (const child of children) {
@@ -264,7 +289,7 @@ export class FileService {
   async streamZip(targets, transferId, emitChunk) {
     const list = (Array.isArray(targets) ? targets : [targets]).filter(Boolean);
     if (list.length === 0) throw new Error('没有选择要打包的文件');
-    const roots = list.map((t) => this.assertAllowed(t));
+    const roots = await Promise.all(list.map((t) => this.assertAllowed(t)));
     const baseRoot = roots.length === 1
       ? (await fs.stat(roots[0]).catch(() => null))?.isDirectory()
         ? path.dirname(roots[0])
@@ -341,6 +366,17 @@ export class FileService {
     try {
       entry.stream.destroy();
     } catch {}
+  }
+
+  async abortUpload(transferId) {
+    const entry = this.activeUploads.get(transferId);
+    if (!entry) return false;
+    this.activeUploads.delete(transferId);
+    try {
+      entry.stream.destroy();
+    } catch {}
+    await fs.rm(entry.destPath, { force: true }).catch(() => {});
+    return true;
   }
 
   closeAllUploads() {

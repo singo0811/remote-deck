@@ -37,6 +37,7 @@ export function SessionWorkspace({
   const [reconnectMsg, setReconnectMsg] = useState('');
 
   const [activeTab, setActiveTab] = useState(config.initialTab || 'screen');
+  const [filesOpened, setFilesOpened] = useState(() => (config.initialTab || 'screen') === 'files');
   const [displays, setDisplays] = useState([]);
   const [activeDisplayId, setActiveDisplayId] = useState(0);
   const [qualityPreset, setQualityPreset] = useState('auto');
@@ -342,7 +343,8 @@ export function SessionWorkspace({
           });
         }
         if (audioEnabledRef.current && authInfo.permissions?.audio !== false) {
-          RemoteAudioPlayer.supportedOpus()
+          Promise.resolve(audioRef.current?.start?.())
+            .then(() => RemoteAudioPlayer.supportedOpus())
             .then((opusOk) => {
               if (transportRef.current === t && !t.closed && audioEnabledRef.current) {
                 t.sendJson({ type: MSG.AUDIO_START, codec: opusOk ? 'opus' : 'ima_adpcm' });
@@ -470,8 +472,10 @@ export function SessionWorkspace({
             dropUploadAckRef.current.clear();
             for (const resolve of pending) resolve({ ok: false, error: msg.error || '远端写入失败' });
           }
-          fsEventsRef.current.push(msg);
-          setFsTick((n) => n + 1);
+          if (!(typeof msg.transferId === 'string' && msg.transferId.startsWith('drop-'))) {
+            fsEventsRef.current.push(msg);
+            setFsTick((n) => n + 1);
+          }
         } else if (msg.type === MSG.CLIPBOARD_DATA) {
           if (msg.watch) return;
           const text = msg.text || '';
@@ -540,10 +544,10 @@ export function SessionWorkspace({
         framePaintRafRef.current = 0;
       }
       dropUploadCancelRef.current = true;
-      if (dropUploadAckRef.current) {
-        try { dropUploadAckRef.current({ ok: false, error: '会话已关闭' }); } catch {}
-        dropUploadAckRef.current = null;
+      for (const resolveFn of dropUploadAckRef.current.values()) {
+        try { resolveFn({ ok: false, error: '会话已关闭' }); } catch {}
       }
+      dropUploadAckRef.current.clear();
       for (const resolveFn of dropRootsWaitersRef.current.splice(0)) {
         try { resolveFn([]); } catch {}
       }
@@ -649,7 +653,7 @@ export function SessionWorkspace({
         });
         while (offset < file.size || file.size === 0) {
           if (dropUploadCancelRef.current) {
-            t.sendBinary(FRAME_KIND.FILE_UP, { transferId, done: true }, new Uint8Array(0));
+            t.sendBinary(FRAME_KIND.FILE_UP, { transferId, cancel: true }, new Uint8Array(0));
             return;
           }
           const buf = new Uint8Array(await file.slice(offset, offset + CHUNK).arrayBuffer());
@@ -802,6 +806,12 @@ export function SessionWorkspace({
 
   const permissions = sessionInfo?.permissions || { view: true, control: true, terminal: true, files: true, audio: true };
   const effectiveTab = activeTab === 'split' && tier !== 'desktop' ? 'screen' : activeTab;
+
+  useEffect(() => {
+    if (effectiveTab === 'files') {
+      setFilesOpened(true);
+    }
+  }, [effectiveTab]);
 
   return (
     <div ref={stageShellRef} className={`session-workspace ${isActiveTab ? '' : 'hidden'}`}>
@@ -1026,8 +1036,8 @@ export function SessionWorkspace({
           </div>
         )}
 
-        {effectiveTab === 'files' && (
-          <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
+        {filesOpened && (
+          <div style={{ flex: 1, minWidth: 0, display: effectiveTab === 'files' ? 'flex' : 'none' }}>
             <FilePanel
               tier={tier}
               transport={transportInst}

@@ -101,6 +101,8 @@ export function ConnectView({
   const [showPinInput, setShowPinInput] = useState(false);
   const [defaultLaunchTab, setDefaultLaunchTab] = useState('screen');
 
+  const isLoopbackOrigin = typeof window !== 'undefined' && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname);
+  const [isHostOrigin, setIsHostOrigin] = useState(Boolean(desktopApi));
   const [deviceSubTab, setDeviceSubTab] = useState('recent'); // 'account' | 'recent' | 'book' | 'lan'
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [book, setBook] = useState(() => loadAddressBook());
@@ -167,11 +169,6 @@ export function ConnectView({
   };
 
   const fetchLanDevices = async () => {
-    if (!desktopApi) {
-      setLanDevices([]);
-      setLoadingDevices(false);
-      return;
-    }
     setLoadingDevices(true);
     try {
       let selfId = '';
@@ -183,16 +180,24 @@ export function ConnectView({
       }
       const base = typeof window !== 'undefined' ? window.location.origin : '';
       const endpoint = desktopApi ? `${base}/api/lan-devices` : `${base}/api/devices`;
-      const res = await fetch(endpoint);
+      const res = await fetch(endpoint, { signal: AbortSignal.timeout(3000) });
       if (res.ok) {
         const data = await res.json();
+        const hostOrigin = Boolean(desktopApi || data?.service === 'remote-deck-host');
+        setIsHostOrigin(hostOrigin);
+        if (!hostOrigin) {
+          setLanDevices([]);
+          return;
+        }
         const rawList = data.devices || [];
         const list = selfId ? rawList.filter((d) => d.deviceId !== selfId) : rawList;
         setLanDevices(list);
       } else {
+        setIsHostOrigin(Boolean(desktopApi));
         setLanDevices([]);
       }
     } catch {
+      setIsHostOrigin(Boolean(desktopApi));
       setLanDevices([]);
     } finally {
       setLoadingDevices(false);
@@ -504,6 +509,8 @@ export function ConnectView({
   }, [deviceSubTab, favoriteOnly, book, lanDevices, otherAccountDevices, accountDevices, searchQuery, selectedTag]);
 
   const hasHostColumn = Boolean(desktopApi && hostState.hostStatus);
+  const canShowPhonesRail = Boolean(desktopApi || (isHostOrigin && isLoopbackOrigin));
+  const canShowLanTab = Boolean(desktopApi || isHostOrigin);
 
   return (
     <div className={`home-shell tier-${tier}`}>
@@ -511,7 +518,7 @@ export function ConnectView({
         {[
           ['home', '远程'],
           ['settings', '设置'],
-          ...(desktopApi ? [['phones', '手机']] : []),
+          ...(canShowPhonesRail ? [['phones', '手机']] : []),
           ['account', '账号'],
         ].map(([id, label]) => (
           <button
@@ -650,7 +657,7 @@ export function ConnectView({
                     ['account', `我的设备 (${otherAccountDevices.length})`],
                     ['recent', `最近连接 (${recentCount})`],
                     ['book', `常用设备 (${book.length})`],
-                    ['lan', `附近设备 (${lanDevices.length})`],
+                    ...(canShowLanTab ? [['lan', `附近设备 (${lanDevices.length})`]] : []),
                   ].map(([k, label]) => (
                     <button
                       key={k}
@@ -932,7 +939,7 @@ export function ConnectView({
           />
         )}
 
-        {desktopApi && railTab === 'phones' && <PhoneMirrorPane />}
+        {canShowPhonesRail && railTab === 'phones' && <PhoneMirrorPane />}
 
         {railTab === 'account' && (
           <AccountPane

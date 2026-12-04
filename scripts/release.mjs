@@ -73,7 +73,8 @@ function parseArgs(argv) {
 function runCmd(cmd, args, cwd = repoRoot) {
   console.log(`\n> ${cmd} ${args.join(' ')}`);
   const isWin = process.platform === 'win32';
-  const res = isWin
+  const needShell = isWin && /\.(cmd|bat)$/i.test(cmd) || (isWin && cmd.toLowerCase() === 'npm');
+  const res = needShell
     ? spawnSync('cmd.exe', ['/d', '/s', '/c', cmd, ...args], { cwd, stdio: 'inherit' })
     : spawnSync(cmd, args, { cwd, stdio: 'inherit' });
   if (res.status !== 0) {

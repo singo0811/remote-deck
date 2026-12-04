@@ -185,6 +185,9 @@ export class HarmonyAudioPlayer {
       this.renderer = r;
       if (this.enabled) {
         await r.start();
+        if (!this.enabled) {
+          await r.stop().catch(() => {});
+        }
       }
       return true;
     } catch {
@@ -215,8 +218,9 @@ export class HarmonyAudioPlayer {
     while (this.queuedBytes > maxBytes && this.queue.length > 1) {
       const dropped = this.queue.shift();
       if (dropped) {
-        this.queuedBytes -= dropped.byteLength;
-        this.droppedBytes += dropped.byteLength;
+        const avail = Math.max(0, dropped.byteLength - this.readOffset);
+        this.queuedBytes = Math.max(0, this.queuedBytes - avail);
+        this.droppedBytes += avail;
       }
       this.readOffset = 0;
       this.playing = true; // still behind: keep playing the newer audio

@@ -716,6 +716,9 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 			return errors.New("无法确定默认安装目录（环境变量 LOCALAPPDATA 未设置）")
 		}
 	}
+	if isUnsafeOverwriteDir(destDir) {
+		return fmt.Errorf("所选安装目录非空，请选择空目录或末尾包含 \\RemoteDeck：%s", destDir)
+	}
 
 	if err := os.MkdirAll(filepath.Dir(destDir), 0o755); err != nil {
 		return err

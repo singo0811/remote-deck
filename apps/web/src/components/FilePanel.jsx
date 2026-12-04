@@ -13,6 +13,16 @@ function formatBytes(bytes) {
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
+function isSafeSingleSegmentName(name) {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !/[\\/:]/.test(name)
+  );
+}
+
 function joinFsPath(dirPath, name) {
   const cleanDir = String(dirPath || '').replace(/[\\/]+$/, '');
   const sep = cleanDir.includes('\\') || /^[a-zA-Z]:/.test(cleanDir) ? '\\' : '/';
@@ -119,8 +129,13 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
   }, []);
 
   useEffect(() => {
-    if (!transport || authSeq <= 0 || roots.length > 0) return;
-    sendFs(MSG.FS_ROOTS);
+    if (!transport || authSeq <= 0) return;
+    setLoading(false);
+    if (currentPath) {
+      openRemoteDir(currentPath);
+    } else if (roots.length === 0) {
+      sendFs(MSG.FS_ROOTS);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, authSeq]);
 
@@ -156,7 +171,7 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
           if (uploadCancelRef.current.has(meta.transferId)) return;
           const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload || 0);
           if (bytes.byteLength > 0 || !rec.started) {
-            await desktopApi.localFsWriteChunk(rec.targetPath, rec.offset, bytes, !rec.started);
+            await desktopApi.localFsWriteChunk(rec.targetPath, rec.offset, bytes, !rec.started, rec.baseDir);
             rec.started = true;
             rec.offset += bytes.byteLength;
           }
@@ -227,8 +242,8 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
     try {
       while (offset < total || total === 0) {
         if (uploadCancelRef.current.has(transferId)) {
-          transport.sendBinary(FRAME_KIND.FILE_UP, { transferId, done: true }, new Uint8Array(0));
-          upsertTransfer(transferId, { status: 'error', error: '已取消' });
+          transport?.sendBinary(FRAME_KIND.FILE_UP, { transferId, cancel: true }, new Uint8Array(0));
+          upsertTransfer(transferId, { status: 'cancelled', error: '已取消' });
           return;
         }
         let chunk;
@@ -243,10 +258,18 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
         }
         offset += chunk.byteLength;
         const done = offset >= total || chunk.byteLength === 0;
-        transport.sendBinary(FRAME_KIND.FILE_UP, { transferId, done }, chunk);
+        const sent = transport?.sendBinary(FRAME_KIND.FILE_UP, { transferId, done }, chunk);
+        if (!sent) {
+          throw new Error('传输通道已断开，上传中断');
+        }
         upsertTransfer(transferId, { doneBytes: offset, totalBytes: total });
         if (done) break;
-        while (transport.bufferedAmount() > 4 * 1024 * 1024) {
+        while ((transport?.bufferedAmount?.() || 0) > 4 * 1024 * 1024) {
+          if (uploadCancelRef.current.has(transferId)) {
+            transport?.sendBinary(FRAME_KIND.FILE_UP, { transferId, cancel: true }, new Uint8Array(0));
+            upsertTransfer(transferId, { status: 'cancelled', error: '已取消' });
+            return;
+          }
           await new Promise((r) => setTimeout(r, 8));
         }
       }
@@ -265,7 +288,7 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
       const transferId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       pendingStartsRef.current.set(transferId, { transferId, file, name: file.name, total: file.size });
       upsertTransfer(transferId, { dir: 'up', name: file.name, doneBytes: 0, totalBytes: file.size, status: 'running' });
-      transport.sendJson({
+      transport?.sendJson({
         type: MSG.FS_UPLOAD_START,
         transferId,
         dirPath: currentPath,
@@ -286,7 +309,7 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
       total: localItem.size || 0,
     });
     upsertTransfer(transferId, { dir: 'up', name: localItem.name, doneBytes: 0, totalBytes: localItem.size || 0, status: 'running' });
-    transport.sendJson({
+    transport?.sendJson({
       type: MSG.FS_UPLOAD_START,
       transferId,
       dirPath: currentPath,
@@ -298,11 +321,16 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
 
   const downloadRemoteItem = (remoteItem) => {
     if (dualSupported && localPath && !remoteItem.isDir) {
+      if (!isSafeSingleSegmentName(remoteItem.name)) {
+        onNotify?.(`跳过非法文件名: ${remoteItem.name || '(空)'}`);
+        return;
+      }
       const transferId = `dual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const targetPath = joinFsPath(localPath, remoteItem.name);
       dualDownloadsRef.current.set(transferId, {
         name: remoteItem.name,
         targetPath,
+        baseDir: localPath,
         total: remoteItem.size || 0,
         offset: 0,
         started: false,
@@ -315,19 +343,19 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
         totalBytes: remoteItem.size || 0,
         status: 'running',
       });
-      transport.sendJson({ type: MSG.FS_DOWNLOAD, path: remoteItem.path, transferId });
+      transport?.sendJson({ type: MSG.FS_DOWNLOAD, path: remoteItem.path, transferId });
       return;
     }
 
     if (remoteItem.isDir) {
-      transport.sendJson({
+      transport?.sendJson({
         type: MSG.FS_ZIP_DOWNLOAD,
         paths: [remoteItem.path],
         transferId: `zip-${Date.now()}`,
       });
       return;
     }
-    transport.sendJson({
+    transport?.sendJson({
       type: MSG.FS_DOWNLOAD,
       path: remoteItem.path,
       transferId: `dl-${Date.now()}`,
@@ -404,7 +432,7 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                   if (dualSupported && localPath) {
                     items.filter((x) => selected.has(x.path) && !x.isDir).forEach(downloadRemoteItem);
                   } else {
-                    transport.sendJson({ type: MSG.FS_ZIP_DOWNLOAD, paths: [...selected], transferId: `zip-${Date.now()}` });
+                    transport?.sendJson({ type: MSG.FS_ZIP_DOWNLOAD, paths: [...selected], transferId: `zip-${Date.now()}` });
                   }
                 }}
               >
@@ -742,7 +770,13 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                   <button
                     type="button"
                     className="btn-ghost"
-                    onClick={() => uploadCancelRef.current.add(tr.id)}
+                    onClick={() => {
+                      uploadCancelRef.current.add(tr.id);
+                      if (dualDownloadsRef.current.has(tr.id)) {
+                        dualDownloadsRef.current.delete(tr.id);
+                      }
+                      upsertTransfer(tr.id, { status: 'cancelled', error: '已取消' });
+                    }}
                   >
                     取消
                   </button>

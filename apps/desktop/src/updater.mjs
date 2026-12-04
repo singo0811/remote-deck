@@ -177,6 +177,19 @@ Write-UpdateLog "Update to v$version completed successfully"
 `;
 }
 
+function isSafeUpdateUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol === 'https:') return true;
+    if (u.protocol === 'http:') {
+      return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1' || u.hostname === '[::1]';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function createDesktopUpdater(options = {}) {
   const repo = String(options.repo || DEFAULT_GITHUB_REPO);
   const currentVersion = String(options.currentVersion || '0.0.0').replace(/^v/i, '');
@@ -258,7 +271,7 @@ export function createDesktopUpdater(options = {}) {
 
   function resolveRelayBase() {
     const raw = String(getRelayBaseUrl?.() || '').trim().replace(/\/+$/, '');
-    return /^https?:\/\//i.test(raw) ? raw : '';
+    return isSafeUpdateUrl(raw) ? raw : '';
   }
 
   function resolveAssetUrls(asset, tag) {
@@ -275,7 +288,7 @@ export function createDesktopUpdater(options = {}) {
     const out = [];
     for (const candidate of rawList) {
       const clean = String(candidate || '').trim();
-      if (clean && /^https?:\/\//i.test(clean) && !out.includes(clean)) {
+      if (clean && isSafeUpdateUrl(clean) && !out.includes(clean)) {
         out.push(clean);
       }
     }
@@ -375,6 +388,7 @@ export function createDesktopUpdater(options = {}) {
         const picked = await fetchReleaseMetadata();
         const needChecksums = Boolean(
           picked.checksumsUrl &&
+            isSafeUpdateUrl(picked.checksumsUrl) &&
             ((picked.windows && !picked.windows.sha256) || (picked.webHot && !picked.webHot.sha256)),
         );
         if (needChecksums) {
@@ -395,7 +409,7 @@ export function createDesktopUpdater(options = {}) {
           } catch {}
         }
 
-        if (picked.hotManifestUrl && !picked.hotManifest) {
+        if (picked.hotManifestUrl && isSafeUpdateUrl(picked.hotManifestUrl) && !picked.hotManifest) {
           try {
             const hmRes = await fetchImpl(picked.hotManifestUrl, {
               headers: { 'user-agent': `RemoteDeck/${currentVersion}` },
@@ -424,7 +438,7 @@ export function createDesktopUpdater(options = {}) {
           selectedAsset.sha256 = String(hotManifest.webHotSha256).toLowerCase();
         }
         const resolvedUrls = resolveAssetUrls(selectedAsset, picked.tag || (picked.version ? `v${picked.version}` : ''));
-        const primaryUrl = resolvedUrls[0] || String(selectedAsset?.url || '');
+        const primaryUrl = resolvedUrls[0] || '';
 
         if (!newer || !primaryUrl) {
           if (wasHotReady) {
@@ -552,7 +566,7 @@ export function createDesktopUpdater(options = {}) {
     const candidates = [];
     for (const u of [...(Array.isArray(state.downloadUrls) ? state.downloadUrls : []), state.downloadUrl]) {
       const clean = String(u || '').trim();
-      if (clean && /^https?:\/\//i.test(clean) && !candidates.includes(clean)) {
+      if (clean && isSafeUpdateUrl(clean) && !candidates.includes(clean)) {
         candidates.push(clean);
       }
     }
@@ -1032,9 +1046,17 @@ export function createDesktopUpdater(options = {}) {
     }
   }
 
+  function clearActiveWebVersion() {
+    setState({
+      activeWebVersion: currentVersion,
+      ...(state.status === 'hot-ready' ? { status: 'idle', progress: 0 } : {}),
+    });
+  }
+
   return {
     getState,
     setAutoUpdate,
+    clearActiveWebVersion,
     check,
     download,
     installAndRestart,

@@ -18,7 +18,7 @@ public:
     ScreenShareServer(const ScreenShareServer&) = delete;
     ScreenShareServer& operator=(const ScreenShareServer&) = delete;
 
-    bool Start(int32_t port, int32_t width, int32_t height, int32_t fps);
+    bool Start(int32_t port, int32_t width, int32_t height, int32_t fps, const std::string& pin = "");
     void Stop();
     bool Resize(int32_t width, int32_t height);
     void RequestKeyFrame();
@@ -26,6 +26,7 @@ public:
 
 private:
     void AcceptLoop(uint64_t expectedGen);
+    void SenderLoop(uint64_t expectedGen);
     void ReleaseHardwareLocked();
     void CloseAllClientsLocked();
     void BroadcastPacket(uint8_t flags, int64_t ptsUs, const uint8_t* data, size_t size);

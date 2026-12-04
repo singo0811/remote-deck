@@ -10,6 +10,16 @@ import { NativeBridge } from './native-bridge.mjs';
 const bridge = new NativeBridge({ binaryPath: workerData?.binaryPath });
 let seq = 0;
 
+bridge.on('video_packet', ({ meta, data }) => {
+  const buf = data && data.length ? Buffer.from(data) : null;
+  if (buf) {
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    parentPort.postMessage({ type: 'video_packet', meta, data: ab }, [ab]);
+  } else {
+    parentPort.postMessage({ type: 'video_packet', meta, data: null });
+  }
+});
+
 parentPort.on('message', async (msg) => {
   if (!msg) return;
   if (msg.type === 'capture') {
@@ -41,6 +51,12 @@ parentPort.on('message', async (msg) => {
       bridge.stopVideo();
     } catch {}
     return;
+  }
+  if (msg.type === 'dispose') {
+    try {
+      bridge.stop();
+    } catch {}
+    process.exit(0);
   }
   if (msg.type === 'ping') {
     seq += 1;

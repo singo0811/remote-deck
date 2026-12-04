@@ -102,7 +102,8 @@ test('Folder ZIP download streams a valid archive to the controller', async () =
   try {
     const info = await agent.start();
     const { ws, auth } = await connectAndAuthWs(`ws://127.0.0.1:${info.lanPort}/ws`, 'ZIPPIN99');
-    assert.ok(Array.isArray(auth.lanEndpoints), 'AUTH_OK should include lanEndpoints');
+    try {
+      assert.ok(Array.isArray(auth.lanEndpoints), 'AUTH_OK should include lanEndpoints');
     assert.equal(typeof auth.tunnelUrl, 'string', 'AUTH_OK should include tunnelUrl string');
 
     const chunks = [];
@@ -158,8 +159,9 @@ test('Folder ZIP download streams a valid archive to the controller', async () =
       ws.send(JSON.stringify({ type: MSG.CLIPBOARD_WATCH, enabled: true }));
     });
     assert.equal(ack.enabled, true);
-
-    ws.close();
+    } finally {
+      try { ws.close(); } catch {}
+    }
   } finally {
     await agent.stop();
     await fs.rm(tempRoot, { recursive: true, force: true });
@@ -313,8 +315,21 @@ test('HarmonyOS H.264 phone stream decoder and /ws/phone-stream relay work end-t
     sock.write(p1);
     sock.write(p2);
   });
-  await new Promise((r) => tcpSrv.listen(0, '127.0.0.1', r));
-  const tcpPort = tcpSrv.address().port;
+  let tcpPort = 0;
+  for (const cand of [19603, 9604, 9603]) {
+    try {
+      await new Promise((resolve, reject) => {
+        const onErr = (e) => { tcpSrv.off('listening', onOk); reject(e); };
+        const onOk = () => { tcpSrv.off('error', onErr); resolve(); };
+        tcpSrv.once('error', onErr);
+        tcpSrv.once('listening', onOk);
+        tcpSrv.listen(cand, '127.0.0.1');
+      });
+      tcpPort = cand;
+      break;
+    } catch {}
+  }
+  assert.ok(tcpPort > 0, 'Expected a free phone-stream test port');
 
   const agent = new HostAgent({
     lanPort: 0,
@@ -329,31 +344,34 @@ test('HarmonyOS H.264 phone stream decoder and /ws/phone-stream relay work end-t
   try {
     await agent.start();
     const ws = new WebSocket(`ws://127.0.0.1:${agent.lanPort}/ws/phone-stream?host=127.0.0.1&port=${tcpPort}`);
-    ws.binaryType = 'arraybuffer';
+    try {
+      ws.binaryType = 'arraybuffer';
 
-    const received = [];
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('phone stream timeout')), 5000);
-      ws.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      ws.on('message', (data, isBinary) => {
-        if (!isBinary) return;
-        const env = decodeBinaryEnvelope(data);
-        if (env.kind === FRAME_KIND.VIDEO) {
-          received.push(env);
-          if (received.length >= 2) {
-            clearTimeout(timer);
-            resolve();
+      const received = [];
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('phone stream timeout')), 5000);
+        ws.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        ws.on('message', (data, isBinary) => {
+          if (!isBinary) return;
+          const env = decodeBinaryEnvelope(data);
+          if (env.kind === FRAME_KIND.VIDEO) {
+            received.push(env);
+            if (received.length >= 2) {
+              clearTimeout(timer);
+              resolve();
+            }
           }
-        }
+        });
       });
-    });
-    ws.close();
-    assert.equal(received[0].meta.width, 720);
-    assert.equal(received[1].meta.key, true);
-    assert.deepEqual(Buffer.from(received[1].payload), idr);
+      assert.equal(received[0].meta.width, 720);
+      assert.equal(received[1].meta.key, true);
+      assert.deepEqual(Buffer.from(received[1].payload), idr);
+    } finally {
+      try { ws.close(); } catch {}
+    }
   } finally {
     await agent.stop();
     await new Promise((r) => tcpSrv.close(r));

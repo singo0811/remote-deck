@@ -266,6 +266,7 @@ export interface PhoneShareStatus {
   clients: number;
   frames: number;
   bytesSent: number;
+  pin: string;
   lastError: string;
 }
 
@@ -281,6 +282,7 @@ export function emptyPhoneShareStatus(): PhoneShareStatus {
     clients: 0,
     frames: 0,
     bytesSent: 0,
+    pin: '',
     lastError: '',
   };
 }
@@ -299,6 +301,7 @@ export function parsePhoneShareStatus(raw: string): PhoneShareStatus {
     clients: jsonNum(obj, 'clients', 0),
     frames: jsonNum(obj, 'frames', 0),
     bytesSent: jsonNum(obj, 'bytesSent', 0),
+    pin: jsonStr(obj, 'pin', ''),
     lastError: jsonStr(obj, 'lastError', ''),
   };
 }
@@ -472,6 +475,7 @@ export interface OutMsgFsUploadEnd {
 export interface OutMetaFileUp {
   transferId: string;
   done: boolean;
+  cancel?: boolean;
 }
 
 export interface OutMsgClipboardSet {
@@ -528,8 +532,12 @@ export function utf8Encode(text: string): Uint8Array {
   return textEncoder.encodeInto(text);
 }
 
-export function utf8Decode(bytes: Uint8Array, stream: boolean = false): string {
-  return textDecoder.decodeToString(bytes, { stream });
+export function utf8Decode(bytes: Uint8Array, _stream: boolean = false): string {
+  return textDecoder.decodeToString(bytes, { stream: false });
+}
+
+export function createUtf8StreamDecoder(): util.TextDecoder {
+  return util.TextDecoder.create('utf-8');
 }
 
 export function jsonAsObject(raw: Object | undefined | null): Record<string, Object> | null {
@@ -792,7 +800,13 @@ export function parseConnectUrl(rawInput: string): ParsedConnectUrl | null {
       const eq = pairs[i].indexOf('=');
       if (eq < 0) continue;
       const k = pairs[i].slice(0, eq);
-      const v = decodeURIComponent(pairs[i].slice(eq + 1));
+      const rawVal = pairs[i].slice(eq + 1);
+      let v = rawVal;
+      try {
+        v = decodeURIComponent(rawVal);
+      } catch {
+        v = rawVal;
+      }
       if (k === 'mode') mode = v;
       if (k === 'id') id = v;
       if (k === 'pin') pin = v;
@@ -805,7 +819,7 @@ export function parseConnectUrl(rawInput: string): ParsedConnectUrl | null {
     mode: resolvedMode,
     serverUrl: httpBase,
     deviceId: id.toUpperCase(),
-    pin: pin.toUpperCase(),
+    pin: pin,
   };
 }
 

@@ -46,22 +46,32 @@ function defaultShellFor(platform) {
   return typeof navigator !== 'undefined' && navigator.userAgent.includes('Win') ? 'powershell' : 'bash';
 }
 
+function createTermId() {
+  return `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
 export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyTick, remotePlatform = '' }) {
-  const [termId] = useState(() => `term-${Math.random().toString(36).slice(2, 8)}`);
+  const termIdRef = useRef(createTermId());
   const [shell, setShell] = useState(() => defaultShellFor(remotePlatform));
   const shellTouchedRef = useRef(false);
   const [status, setStatus] = useState('已断开');
   const hostRef = useRef(null);
   const termRef = useRef(null);
   const fitRef = useRef(null);
-  const lastSeqRef = useRef(0);
   const openedRef = useRef(false);
   const historyRef = useRef('');
   const transportRef = useRef(transport);
-  const termIdRef = useRef(termId);
+  const shellRef = useRef(shell);
+  const lastTransportRef = useRef(null);
 
   transportRef.current = transport;
-  termIdRef.current = termId;
+  shellRef.current = shell;
+
+  useEffect(() => {
+    if (!shellTouchedRef.current && remotePlatform) {
+      setShell(defaultShellFor(remotePlatform));
+    }
+  }, [remotePlatform]);
 
   const sendRaw = (data) => {
     transportRef.current?.sendJson({ type: MSG.PTY_INPUT, id: termIdRef.current, data });
@@ -151,19 +161,23 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
   // Re-open the shell once the terminal exists and transport is authenticated.
   useEffect(() => {
     const term = termRef.current;
-    if (!term || openedRef.current || !transport || authSeq <= 0) return undefined;
+    if (!term || !transport || authSeq <= 0) return undefined;
+    if (openedRef.current && lastTransportRef.current === transport) return undefined;
+    lastTransportRef.current = transport;
+    const nextId = createTermId();
+    termIdRef.current = nextId;
     openedRef.current = true;
     setStatus('连接中');
     transport.sendJson({
       type: MSG.PTY_OPEN,
-      id: termIdRef.current,
-      shell,
+      id: nextId,
+      shell: shellRef.current,
       cols: term.cols || (tier === 'phone' ? 60 : 110),
       rows: term.rows || (tier === 'phone' ? 20 : 30),
     });
     return () => {
       openedRef.current = false;
-      transport.sendJson({ type: MSG.PTY_CLOSE, id: termIdRef.current });
+      transport.sendJson({ type: MSG.PTY_CLOSE, id: nextId });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, authSeq]);
@@ -193,11 +207,15 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
   const restart = (targetShell = shell) => {
     const term = termRef.current;
     setStatus('连接中');
-    transportRef.current?.sendJson({ type: MSG.PTY_CLOSE, id: termIdRef.current });
+    const prevId = termIdRef.current;
+    const nextId = createTermId();
+    termIdRef.current = nextId;
+    openedRef.current = true;
+    transportRef.current?.sendJson({ type: MSG.PTY_CLOSE, id: prevId });
     term?.reset();
     transportRef.current?.sendJson({
       type: MSG.PTY_OPEN,
-      id: termIdRef.current,
+      id: nextId,
       shell: targetShell,
       cols: term?.cols || 110,
       rows: term?.rows || 30,

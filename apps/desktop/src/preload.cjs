@@ -52,7 +52,7 @@ contextBridge.exposeInMainWorld('remoteDeckDesktop', {
   localFsRename: (oldPath, newPath) => ipcRenderer.invoke('rd:local-fs-rename', { oldPath, newPath }),
   localFsDelete: (targetPath) => ipcRenderer.invoke('rd:local-fs-delete', targetPath),
   localFsReadChunk: (filePath, offset, length) => ipcRenderer.invoke('rd:local-fs-read-chunk', { filePath, offset, length }),
-  localFsWriteChunk: (filePath, offset, bytes, truncate) => ipcRenderer.invoke('rd:local-fs-write-chunk', { filePath, offset, bytes, truncate }),
+  localFsWriteChunk: (filePath, offset, bytes, truncate, baseDir) => ipcRenderer.invoke('rd:local-fs-write-chunk', { filePath, offset, bytes, truncate, baseDir }),
   onHostStatus: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const listener = (_ev, payload) => cb(payload);

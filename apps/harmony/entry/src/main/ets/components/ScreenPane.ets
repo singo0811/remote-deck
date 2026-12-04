@@ -234,9 +234,17 @@ export struct ScreenPane {
       return;
     }
     const isHevc: boolean = meta.codec === 'hevc';
-    if ((this.xCompVideoW === 0 || this.xCompIsHevc !== isHevc) && meta.width > 0 && meta.height > 0) {
+    const sizeChanged = meta.width > 0 && meta.height > 0 && (
+      this.xCompVideoW !== meta.width ||
+      this.xCompVideoH !== meta.height ||
+      this.xCompIsHevc !== isHevc
+    );
+    if (sizeChanged) {
       const ok = tsnetBridge.videoInit(this.xCompSurfaceId, meta.width, meta.height, isHevc);
       if (!ok) {
+        this.xCompVideoW = 0;
+        this.xCompVideoH = 0;
+        this.bufferedVideoFrame = null;
         this.client?.setCodec(isHevc ? 'h264' : 'jpeg');
         return;
       }
@@ -247,6 +255,9 @@ export struct ScreenPane {
     const ptsUs = meta.ts > 0 ? Math.round(meta.ts) : Date.now() * 1000;
     const rc = tsnetBridge.videoPush(data, ptsUs, meta.key, meta.width, meta.height, isHevc);
     if (rc === 0) {
+      this.xCompVideoW = 0;
+      this.xCompVideoH = 0;
+      this.bufferedVideoFrame = null;
       this.client?.setCodec(isHevc ? 'h264' : 'jpeg');
     } else if (rc === 2) {
       this.client?.requestKeyFrame();
@@ -265,6 +276,16 @@ export struct ScreenPane {
   }
 
   aboutToDisappear(): void {
+    if (this.dragStartButtonDown && this.client) {
+      this.client.sendMouse('up', this.localCursorX, this.localCursorY, 'left');
+    }
+    this.dragStartButtonDown = false;
+    this.activeDrag = false;
+    this.dragLock = false;
+    this.ctrlSticky = false;
+    this.altSticky = false;
+    this.shiftSticky = false;
+    this.metaSticky = false;
     this.attachedClient?.setDirectFrameListener(null);
     this.attachedClient?.setVideoFrameListener(null);
     this.attachedClient = null;
@@ -452,7 +473,9 @@ export struct ScreenPane {
 
   private onScaleModeChange(): void {
     if (this.scaleMode === 'original') {
-      const targetW = this.directFrameMeta !== null && this.directFrameMeta.width > 0 ? this.directFrameMeta.width : 1920;
+      const targetW = this.videoActive && this.xCompVideoW > 0
+        ? this.xCompVideoW
+        : (this.directFrameMeta !== null && this.directFrameMeta.width > 0 ? this.directFrameMeta.width : 1920);
       const rectW = Math.max(1, this.getRenderedImageRect().w);
       const ratio = Math.max(1.25, Math.min(3.5, targetW / rectW));
       this.zoom = Number(ratio.toFixed(2));
@@ -955,6 +978,7 @@ export struct ScreenPane {
                   this.xCompIsHevc = false;
                   if (this.bufferedVideoFrame !== null) {
                     const bf = this.bufferedVideoFrame;
+                    this.bufferedVideoFrame = null;
                     this.handleVideoFrame(bf.data, bf.meta);
                   }
                 })
@@ -1107,6 +1131,7 @@ export struct ScreenPane {
                   .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
+                    if (!this.canControl) return;
                     this.dragLock = !this.dragLock;
                   })
                 Button('右键')
@@ -1117,6 +1142,7 @@ export struct ScreenPane {
                   .borderRadius(6)
                   .margin(3)
                   .onClick(() => {
+                    if (!this.canControl) return;
                     this.client?.sendMouse('click', this.localCursorX, this.localCursorY, 'right');
                   })
                 Button(this.audioEnabled ? '声音开' : '声音')
@@ -1351,6 +1377,7 @@ export struct ScreenPane {
                 .fontColor(this.dragLock ? '#3B82F6' : '#ECEEF2')
                 .borderRadius(6)
                 .onClick(() => {
+                  if (!this.canControl) return;
                   this.dragLock = !this.dragLock;
                 })
 
@@ -1361,6 +1388,7 @@ export struct ScreenPane {
                 .fontColor('#ECEEF2')
                 .borderRadius(6)
                 .onClick(() => {
+                  if (!this.canControl) return;
                   this.client?.sendMouse('click', this.localCursorX, this.localCursorY, 'right');
                 })
 

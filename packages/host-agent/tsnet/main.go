@@ -76,7 +76,7 @@ func main() {
 		}
 		switch req.Op {
 		case "start":
-			_ = mgr.Start(req.StateDir, req.Hostname, req.AuthKey, req.ForwardPort)
+			_ = mgr.StartWithPorts(req.StateDir, req.Hostname, req.AuthKey, req.ForwardPort, req.TargetPort)
 		case "stop":
 			mgr.Stop()
 		case "logout":

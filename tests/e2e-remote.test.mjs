@@ -114,13 +114,16 @@ test('E2E LAN direct: auth, real screen JPEG capture, PTY execution, and file CR
     const infoJson = await infoRes.json();
     assert.equal(infoJson.deviceId, 'RD-9001-0001');
 
-    // Wrong PIN must be rejected
     const badAttempt = await connectAndAuthWs(`ws://127.0.0.1:${info.lanPort}/ws`, 'WRONGPIN', true);
-    assert.match(badAttempt.authError.error, /失败|error/i);
-    badAttempt.ws.close();
+    try {
+      assert.match(badAttempt.authError.error, /失败|error/i);
+    } finally {
+      badAttempt.ws.close();
+    }
 
     // Valid auth over LAN WS
     const { ws, auth } = await connectAndAuthWs(`ws://127.0.0.1:${info.lanPort}/ws`, 'TESTPIN8');
+    try {
     assert.equal(auth.deviceId, 'RD-9001-0001');
     assert.equal(auth.channel, 'lan');
 
@@ -254,8 +257,9 @@ test('E2E LAN direct: auth, real screen JPEG capture, PTY execution, and file CR
     });
     ws.send(JSON.stringify({ type: MSG.FS_DOWNLOAD, path: path.join(subDir, 'hello.txt'), transferId: 'dl-1' }));
     assert.equal(await dlPromise, 'Hello RemoteDeck!\n');
-
-    ws.close();
+    } finally {
+      ws.close();
+    }
   } finally {
     await agent.stop();
     await new Promise((r) => setTimeout(r, 200));
@@ -312,95 +316,106 @@ test('E2E WAN Relay + Signaling + WebRTC DataChannel P2P upgrade', async () => {
 
     const pc = new RTCPeerConnection({ iceServers: [] });
     const dc = pc.createDataChannel('remotedeck', { ordered: true });
+    const pendingRemoteIce = [];
 
-    let relayAuthed = false;
-    let relayFrameReceived = false;
-    let rtcAuthed = false;
-    let rtcFrameReceived = false;
+    try {
+      let relayAuthed = false;
+      let relayFrameReceived = false;
+      let rtcAuthed = false;
+      let rtcFrameReceived = false;
 
-    const donePromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`WAN test incomplete: relayAuthed=${relayAuthed}, relayFrame=${relayFrameReceived}, rtcAuthed=${rtcAuthed}, rtcFrame=${rtcFrameReceived}`));
-      }, 15000);
+      const donePromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`WAN test incomplete: relayAuthed=${relayAuthed}, relayFrame=${relayFrameReceived}, rtcAuthed=${rtcAuthed}, rtcFrame=${rtcFrameReceived}`));
+        }, 15000);
 
-      const maybeFinish = () => {
-        if (relayAuthed && relayFrameReceived && rtcAuthed && rtcFrameReceived) {
-          clearTimeout(timer);
-          resolve();
-        }
-      };
+        const maybeFinish = () => {
+          if (relayAuthed && relayFrameReceived && rtcAuthed && rtcFrameReceived) {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
 
-      pc.onicecandidate = (ev) => {
-        if (ev.candidate && ctrlWs.readyState === WebSocket.OPEN) {
-          ctrlWs.send(JSON.stringify({ type: MSG.RTC_ICE, candidate: ev.candidate }));
-        }
-      };
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate && ctrlWs.readyState === WebSocket.OPEN) {
+            ctrlWs.send(JSON.stringify({ type: MSG.RTC_ICE, candidate: ev.candidate }));
+          }
+        };
 
-      dc.onopen = () => {
-        // Wait for auth_challenge on DataChannel
-      };
+        dc.onopen = () => {
+          // Wait for auth_challenge on DataChannel
+        };
 
-      dc.onmessage = (ev) => {
-        const raw = ev.data;
-        if (typeof raw === 'string') {
-          const msg = JSON.parse(raw);
-          if (msg.type === MSG.AUTH_CHALLENGE) {
+        dc.onmessage = (ev) => {
+          const raw = ev.data;
+          if (typeof raw === 'string') {
+            const msg = JSON.parse(raw);
+            if (msg.type === MSG.AUTH_CHALLENGE) {
+              const proof = computeChallengeProof('WANPIN99', msg.nonce, msg.deviceId);
+              dc.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
+            } else if (msg.type === MSG.AUTH_OK) {
+              rtcAuthed = true;
+              dc.send(JSON.stringify({ type: MSG.SCREEN_START, displayId: 0, fps: 10, scale: 0.25, quality: 50 }));
+            }
+          } else {
+            const env = decodeBinaryEnvelope(raw);
+            if (env.kind === FRAME_KIND.SCREEN && env.payload[0] === 0xff) {
+              rtcFrameReceived = true;
+              dc.send(JSON.stringify({ type: MSG.SCREEN_STOP }));
+              maybeFinish();
+            }
+          }
+        };
+
+        ctrlWs.on('open', () => {
+          ctrlWs.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId: 'RD-8002-0002' }));
+        });
+
+        ctrlWs.on('message', async (data, isBinary) => {
+          if (isBinary) {
+            const env = decodeBinaryEnvelope(data);
+            if (env.kind === FRAME_KIND.SCREEN && env.payload[0] === 0xff) {
+              relayFrameReceived = true;
+              ctrlWs.send(JSON.stringify({ type: MSG.SCREEN_STOP }));
+              maybeFinish();
+            }
+            return;
+          }
+          const msg = JSON.parse(data.toString('utf8'));
+          if (msg.type === MSG.ROUTE_CANDIDATES) {
+            assert.equal(msg.relayAvailable, true);
+            assert.ok(Array.isArray(msg.lanEndpoints));
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            ctrlWs.send(JSON.stringify({ type: MSG.RTC_OFFER, sdp: offer.sdp }));
+          } else if (msg.type === MSG.RTC_ANSWER) {
+            await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+            for (const c of pendingRemoteIce.splice(0)) {
+              await pc.addIceCandidate(c).catch(() => {});
+            }
+          } else if (msg.type === MSG.RTC_ICE && msg.candidate) {
+            if (pc.remoteDescription) {
+              await pc.addIceCandidate(msg.candidate);
+            } else {
+              pendingRemoteIce.push(msg.candidate);
+            }
+          } else if (msg.type === MSG.AUTH_CHALLENGE) {
             const proof = computeChallengeProof('WANPIN99', msg.nonce, msg.deviceId);
-            dc.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
+            ctrlWs.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
           } else if (msg.type === MSG.AUTH_OK) {
-            rtcAuthed = true;
-            dc.send(JSON.stringify({ type: MSG.SCREEN_START, displayId: 0, fps: 10, scale: 0.25, quality: 50 }));
+            relayAuthed = true;
+            assert.equal(msg.channel, 'relay');
+            ctrlWs.send(JSON.stringify({ type: MSG.SCREEN_START, displayId: 0, fps: 10, scale: 0.25, quality: 50 }));
           }
-        } else {
-          const env = decodeBinaryEnvelope(raw);
-          if (env.kind === FRAME_KIND.SCREEN && env.payload[0] === 0xff) {
-            rtcFrameReceived = true;
-            dc.send(JSON.stringify({ type: MSG.SCREEN_STOP }));
-            maybeFinish();
-          }
-        }
-      };
-
-      ctrlWs.on('open', () => {
-        ctrlWs.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId: 'RD-8002-0002' }));
+        });
       });
 
-      ctrlWs.on('message', async (data, isBinary) => {
-        if (isBinary) {
-          const env = decodeBinaryEnvelope(data);
-          if (env.kind === FRAME_KIND.SCREEN && env.payload[0] === 0xff) {
-            relayFrameReceived = true;
-            ctrlWs.send(JSON.stringify({ type: MSG.SCREEN_STOP }));
-            maybeFinish();
-          }
-          return;
-        }
-        const msg = JSON.parse(data.toString('utf8'));
-        if (msg.type === MSG.ROUTE_CANDIDATES) {
-          assert.equal(msg.relayAvailable, true);
-          assert.ok(Array.isArray(msg.lanEndpoints));
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          ctrlWs.send(JSON.stringify({ type: MSG.RTC_OFFER, sdp: offer.sdp }));
-        } else if (msg.type === MSG.RTC_ANSWER) {
-          await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-        } else if (msg.type === MSG.RTC_ICE && msg.candidate) {
-          await pc.addIceCandidate(msg.candidate);
-        } else if (msg.type === MSG.AUTH_CHALLENGE) {
-          const proof = computeChallengeProof('WANPIN99', msg.nonce, msg.deviceId);
-          ctrlWs.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
-        } else if (msg.type === MSG.AUTH_OK) {
-          relayAuthed = true;
-          assert.equal(msg.channel, 'relay');
-          ctrlWs.send(JSON.stringify({ type: MSG.SCREEN_START, displayId: 0, fps: 10, scale: 0.25, quality: 50 }));
-        }
-      });
-    });
-
-    await donePromise;
-    dc.close();
-    pc.close();
-    ctrlWs.close();
+      await donePromise;
+    } finally {
+      try { dc.close(); } catch {}
+      try { pc.close(); } catch {}
+      try { ctrlWs.close(); } catch {}
+    }
   } finally {
     await agent.stop();
     await relay.stop();

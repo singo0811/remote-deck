@@ -80,7 +80,7 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
   }, [token, user?.username]);
 
   useEffect(() => {
-    if (!token || !user) return;
+    if (token && user) return;
     // The account token may arrive from a WeChat/browser callback.
     const fromUrl = account.consumeTokenFromUrl();
     if (fromUrl && fromUrl !== 'wechat_failed') setTokenState(fromUrl);

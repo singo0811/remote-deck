@@ -196,6 +196,7 @@ await normalizeOutTimestamps(outDir);
 // with, which looks like "the new icon / UI never showed up". The installed
 // copy under %LOCALAPPDATA% wins when present, because that is what the Start
 // Menu shortcut and the uninstaller use.
+if (process.argv.includes('--update-local-service')) {
 try {
   const svcConfigPath = path.join(process.env.ProgramData || 'C:\\ProgramData', 'RemoteDeck', 'svc-config.json');
   if (existsSync(svcConfigPath)) {
@@ -212,6 +213,7 @@ try {
   }
 } catch (err) {
   console.log(`Guardian config not updated: ${err.message}`);
+}
 }
 
 console.log(`Done: ${path.join(outDir, 'RemoteDeck.exe')}`);

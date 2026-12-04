@@ -47,6 +47,7 @@ struct DecoderImpl {
     std::thread feederThread;
     bool running = false;
     bool waitingForKeyFrame = true;
+    int64_t lastKeyReqMs = 0;
     std::atomic<bool> hasError{false};
 };
 
@@ -55,11 +56,16 @@ DecoderImpl& State() {
     return inst;
 }
 
-void OnCodecError(OH_AVCodec* /*codec*/, int32_t /*errorCode*/, void* /*userData*/) {
+void OnCodecError(OH_AVCodec* codec, int32_t /*errorCode*/, void* userData) {
+    auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     DecoderImpl& s = State();
-    s.hasError.store(true);
     std::lock_guard<std::mutex> lk(s.queueMu);
+    if (s.generation != gen || (codec != nullptr && s.codec != codec)) {
+        return;
+    }
+    s.hasError.store(true);
     s.waitingForKeyFrame = true;
+    s.lastKeyReqMs = 0;
     s.pendingPackets.clear();
     s.queueCv.notify_all();
 }
@@ -108,12 +114,22 @@ void FeederLoop(uint64_t expectedGen) {
             codec = s.codec;
         }
 
+        auto returnSlot = [&]() {
+            if (slot.buffer == nullptr) return;
+            std::lock_guard<std::mutex> lk(s.queueMu);
+            if (s.running && s.generation == expectedGen && s.codec == codec) {
+                s.inputSlots.push_front(slot);
+            }
+        };
+
         if (codec == nullptr || slot.buffer == nullptr || pkt.data.empty()) {
+            returnSlot();
             continue;
         }
         uint8_t* dst = OH_AVBuffer_GetAddr(slot.buffer);
         int32_t cap = OH_AVBuffer_GetCapacity(slot.buffer);
         if (dst == nullptr || cap <= 0 || static_cast<int32_t>(pkt.data.size()) > cap) {
+            returnSlot();
             continue;
         }
         std::memcpy(dst, pkt.data.data(), pkt.data.size());
@@ -122,8 +138,9 @@ void FeederLoop(uint64_t expectedGen) {
         attr.size = static_cast<int32_t>(pkt.data.size());
         attr.offset = 0;
         attr.flags = pkt.isKey ? AVCODEC_BUFFER_FLAGS_SYNC_FRAME : AVCODEC_BUFFER_FLAGS_NONE;
-        if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) == AV_ERR_OK) {
-            OH_VideoDecoder_PushInputBuffer(codec, slot.index);
+        if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) != AV_ERR_OK ||
+            OH_VideoDecoder_PushInputBuffer(codec, slot.index) != AV_ERR_OK) {
+            returnSlot();
         }
     }
 }
@@ -284,12 +301,22 @@ int32_t H264DecoderEngine::PushFrame(const uint8_t* data, size_t len, int64_t pt
         return -1; // XComponent surface not bound yet
     }
 
+    auto shouldReqKeyFrameLocked = [&]() -> bool {
+        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (s.lastKeyReqMs == 0 || now - s.lastKeyReqMs >= 500) {
+            s.lastKeyReqMs = now;
+            return true;
+        }
+        return false;
+    };
+
     bool needReconfig = (s.codec == nullptr) || s.hasError.load() || (s.isHevc != isHevc) ||
                         (width > 0 && height > 0 && (width != s.width || height != s.height));
     if (needReconfig) {
         if (!isKey || width <= 0 || height <= 0) {
-            // Wait safely for next IDR keyframe when resolution changed or recovering from error.
-            return 1;
+            std::lock_guard<std::mutex> qLock(s.queueMu);
+            return shouldReqKeyFrameLocked() ? 2 : 1;
         }
         if (!ConfigureAndStartLocked(s, width, height, isHevc)) {
             return 0;
@@ -307,9 +334,10 @@ int32_t H264DecoderEngine::PushFrame(const uint8_t* data, size_t len, int64_t pt
     }
     if (s.waitingForKeyFrame) {
         if (!isKey) {
-            return 1;
+            return shouldReqKeyFrameLocked() ? 2 : 1;
         }
         s.waitingForKeyFrame = false;
+        s.lastKeyReqMs = 0;
     }
     if (isKey) {
         // Drop any unconsumed older P-frames so latency stays tight.

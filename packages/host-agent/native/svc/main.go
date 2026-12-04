@@ -44,6 +44,11 @@ var (
 	procCreateToolhelp32Snapshot     = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW              = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW               = kernel32.NewProc("Process32NextW")
+	procLocalFree                    = kernel32.NewProc("LocalFree")
+	procGetNamedSecurityInfoW        = advapi32.NewProc("GetNamedSecurityInfoW")
+	procGetAclInformation            = advapi32.NewProc("GetAclInformation")
+	procGetAce                       = advapi32.NewProc("GetAce")
+	procConvertSidToStringSidW       = advapi32.NewProc("ConvertSidToStringSidW")
 )
 
 const (
@@ -160,6 +165,162 @@ func loadConfig() (launcherConfig, error) {
 	return cfg, nil
 }
 
+func utf16PtrString(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	var buf [256]uint16
+	base := unsafe.Pointer(p)
+	for i := 0; i < len(buf); i++ {
+		ch := *(*uint16)(unsafe.Add(base, uintptr(i)*2))
+		buf[i] = ch
+		if ch == 0 {
+			return syscall.UTF16ToString(buf[:i])
+		}
+	}
+	return syscall.UTF16ToString(buf[:])
+}
+
+func sidString(psid uintptr) string {
+	if psid == 0 {
+		return ""
+	}
+	var strPtr *uint16
+	r, _, _ := procConvertSidToStringSidW.Call(psid, uintptr(unsafe.Pointer(&strPtr)))
+	if r == 0 || strPtr == nil {
+		return ""
+	}
+	defer procLocalFree.Call(uintptr(unsafe.Pointer(strPtr)))
+	return strings.ToUpper(utf16PtrString(strPtr))
+}
+
+func isPrivilegedSidStr(sid string) bool {
+	switch sid {
+	case "S-1-5-18", // SYSTEM
+		"S-1-5-32-544", // Administrators
+		"S-1-5-19",     // LocalService
+		"S-1-5-20",     // NetworkService
+		"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": // TrustedInstaller
+		return true
+	default:
+		return false
+	}
+}
+
+func hasSafeAdminSecurity(target string) bool {
+	p16, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return false
+	}
+	attrs, err := syscall.GetFileAttributes(p16)
+	if err != nil {
+		return false
+	}
+	const fileAttrReparsePoint = 0x0400
+	if attrs&fileAttrReparsePoint != 0 {
+		return false
+	}
+
+	const (
+		seFileObject             = 1
+		ownerSecurityInformation = 0x00000001
+		daclSecurityInformation  = 0x00000004
+	)
+	var ownerSid uintptr
+	var dacl uintptr
+	var secDesc uintptr
+	r, _, _ := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(p16)),
+		seFileObject,
+		ownerSecurityInformation|daclSecurityInformation,
+		uintptr(unsafe.Pointer(&ownerSid)),
+		0,
+		uintptr(unsafe.Pointer(&dacl)),
+		0,
+		uintptr(unsafe.Pointer(&secDesc)),
+	)
+	if r != 0 || secDesc == 0 {
+		return false
+	}
+	defer procLocalFree.Call(secDesc)
+
+	ownerStr := sidString(ownerSid)
+	if ownerStr != "S-1-5-18" && ownerStr != "S-1-5-32-544" && ownerStr != "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" {
+		return false
+	}
+	if dacl == 0 {
+		return false
+	}
+
+	type aclSizeInfo struct {
+		AceCount      uint32
+		AclBytesInUse uint32
+		AclBytesFree  uint32
+	}
+	var info aclSizeInfo
+	const aclSizeInformation = 2
+	ok, _, _ := procGetAclInformation.Call(dacl, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), aclSizeInformation)
+	if ok == 0 {
+		return false
+	}
+
+	const (
+		accessAllowedAceType = 0
+		inheritOnlyAce       = 0x08
+		writeMask            = 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+	)
+	type aceHeader struct {
+		AceType  byte
+		AceFlags byte
+		AceSize  uint16
+	}
+	type accessAllowedAce struct {
+		Header   aceHeader
+		Mask     uint32
+		SidStart uint32
+	}
+	for i := uint32(0); i < info.AceCount; i++ {
+		var pAce unsafe.Pointer
+		if got, _, _ := procGetAce.Call(dacl, uintptr(i), uintptr(unsafe.Pointer(&pAce))); got == 0 || pAce == nil {
+			return false
+		}
+		ace := (*accessAllowedAce)(pAce)
+		if ace.Header.AceType != accessAllowedAceType || (ace.Header.AceFlags&inheritOnlyAce) != 0 {
+			continue
+		}
+		if ace.Mask&writeMask == 0 {
+			continue
+		}
+		sid := sidString(uintptr(unsafe.Pointer(&ace.SidStart)))
+		if sid == "S-1-3-0" { // CREATOR OWNER
+			continue
+		}
+		if !isPrivilegedSidStr(sid) {
+			return false
+		}
+	}
+	return true
+}
+
+// isAdminProtectedPath verifies that the executable and its parent directory are
+// owned by SYSTEM/Administrators/TrustedInstaller without non-admin write ACEs,
+// blocking user-writable binary substitution before LocalSystem execution.
+func isAdminProtectedPath(appPath string) bool {
+	clean := filepath.Clean(strings.TrimSpace(appPath))
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	st, err := os.Lstat(clean)
+	if err != nil || st.IsDir() || (st.Mode()&os.ModeSymlink) != 0 {
+		return false
+	}
+	dir := filepath.Dir(clean)
+	if !hasSafeAdminSecurity(dir) {
+		return false
+	}
+	return hasSafeAdminSecurity(clean)
+}
+
 func activeConsoleSession() uint32 {
 	r, _, _ := procWTSGetActiveConsoleSessionId.Call()
 	return uint32(r)
@@ -198,18 +359,24 @@ func enableTcbPrivilege() {
 }
 
 // sessionToken prefers the logged-on user's token; falls back to winlogon's
-// SYSTEM token (needed when nobody is logged on but the session still exists).
-func sessionToken(sessionID uint32, system bool) (uintptr, error) {
+// SYSTEM token ONLY when both cfgPath and appPath reside in admin-protected locations.
+func sessionToken(sessionID uint32, system bool, appPath string) (uintptr, error) {
 	if system {
+		if cfgPath == "" || !isAdminProtectedPath(cfgPath) || !isAdminProtectedPath(appPath) {
+			return 0, fmt.Errorf("refusing SYSTEM launch unless config and appPath are admin-protected (cfg=%q app=%q)", cfgPath, appPath)
+		}
 		if tok, err := winlogonToken(sessionID); err == nil && tok != 0 {
 			return tok, nil
 		}
+		return 0, fmt.Errorf("winlogon SYSTEM token unavailable for session %d", sessionID)
 	}
 	var tok uintptr
 	r, _, err := procWTSQueryUserToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&tok)))
 	if r == 0 || tok == 0 {
-		if sysTok, sysErr := winlogonToken(sessionID); sysErr == nil && sysTok != 0 {
-			return sysTok, nil
+		if cfgPath != "" && appPath != "" && isAdminProtectedPath(cfgPath) && isAdminProtectedPath(appPath) {
+			if sysTok, sysErr := winlogonToken(sessionID); sysErr == nil && sysTok != 0 {
+				return sysTok, nil
+			}
 		}
 		return 0, fmt.Errorf("WTSQueryUserToken failed: %v", err)
 	}
@@ -289,7 +456,7 @@ func duplicateProcessToken(pid uint32) (uintptr, error) {
 }
 
 func launchInSession(cfg launcherConfig, sessionID uint32, asSystem bool) (uintptr, uintptr, error) {
-	tok, err := sessionToken(sessionID, asSystem)
+	tok, err := sessionToken(sessionID, asSystem, cfg.AppPath)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -444,12 +611,14 @@ func main() {
 	if *selfTest {
 		sid := activeConsoleSession()
 		logf("selftest: elevated=%v activeConsoleSession=%d", isElevated(), sid)
+		var loadedCfg launcherConfig
 		if cfg, err := loadConfig(); err == nil {
-			logf("selftest: config ok app=%s", cfg.AppPath)
+			loadedCfg = cfg
+			logf("selftest: config ok app=%s adminProtected=%v", cfg.AppPath, isAdminProtectedPath(cfg.AppPath))
 		} else {
 			logf("selftest: config error: %v", err)
 		}
-		if tok, err := sessionToken(sid, *systemMode); err == nil {
+		if tok, err := sessionToken(sid, *systemMode, loadedCfg.AppPath); err == nil {
 			procCloseHandle.Call(tok)
 			logf("selftest: session token acquired for session %d", sid)
 		} else {

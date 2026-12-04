@@ -33,6 +33,12 @@ function toDosTimeDate(mtimeMs = Date.now()) {
  * Uses DEFLATE compression for non-empty files and STORE for tiny/empty entries.
  */
 export function buildZipBuffer(entries) {
+  if (!Array.isArray(entries)) {
+    throw new Error('ZIP entries must be an array');
+  }
+  if (entries.length > 65535) {
+    throw new Error('ZIP entry count exceeds 65535 limit');
+  }
   const localParts = [];
   const centralParts = [];
   let offset = 0;

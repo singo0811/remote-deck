@@ -49,7 +49,8 @@ export function stripAnsiChunk(currentText: string, incomingChunk: string): stri
   const paramNum = (raw: string, fallback: number): number => {
     if (!raw) return fallback;
     const n = parseInt(raw, 10);
-    return Number.isNaN(n) ? fallback : n;
+    if (Number.isNaN(n)) return fallback;
+    return Math.min(1000, Math.max(0, n));
   };
 
   const applyCsi = (params: string, cmd: string): void => {
@@ -131,14 +132,20 @@ export function stripAnsiChunk(currentText: string, incomingChunk: string): stri
           i = st + 2;
           continue;
         }
+        i = incomingChunk.length;
+        continue;
       }
       if (next === '[') {
         let j = i + 2;
-        while (j < incomingChunk.length && !/[A-Za-z~]/.test(incomingChunk[j])) {
+        while (j < incomingChunk.length && j - i < 64 && !/[\x40-\x7e]/.test(incomingChunk[j])) {
           j += 1;
         }
-        applyCsi(incomingChunk.slice(i + 2, j), j < incomingChunk.length ? incomingChunk[j] : '');
-        i = j + 1;
+        if (j < incomingChunk.length && /[\x40-\x7e]/.test(incomingChunk[j])) {
+          applyCsi(incomingChunk.slice(i + 2, j), incomingChunk[j]);
+          i = j + 1;
+        } else {
+          i = incomingChunk.length;
+        }
         continue;
       }
       i += 2;
@@ -193,9 +200,21 @@ export struct TerminalPane {
   @State shell: string = 'powershell';
   @State cmdLine: string = '';
   private scroller: Scroller = new Scroller();
+  private scrollTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.scrollTimer !== -1) {
+      clearTimeout(this.scrollTimer);
+      this.scrollTimer = -1;
+    }
+  }
 
   onOutputChanged(): void {
-    setTimeout(() => {
+    if (this.scrollTimer !== -1) {
+      clearTimeout(this.scrollTimer);
+    }
+    this.scrollTimer = setTimeout(() => {
+      this.scrollTimer = -1;
       this.scroller.scrollEdge(Edge.Bottom);
     }, 30);
   }

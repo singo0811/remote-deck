@@ -168,10 +168,10 @@ export class RecentStore {
     return filtered;
   }
 
-  async toggleFavorite(deviceId: string): Promise<RecentDeviceItem[]> {
+  async toggleFavorite(deviceId: string, serverUrl: string = ''): Promise<RecentDeviceItem[]> {
     const existing = await this.loadRecent();
     const next: RecentDeviceItem[] = existing.map((item) => {
-      if (item.deviceId === deviceId) {
+      if (item.deviceId === deviceId && (!serverUrl || item.serverUrl === serverUrl)) {
         return {
           mode: item.mode,
           serverUrl: item.serverUrl,
@@ -194,10 +194,17 @@ export class RecentStore {
     return next;
   }
 
-  async updateMeta(deviceId: string, alias: string, note: string, tags: string[], mac: string): Promise<RecentDeviceItem[]> {
+  async updateMeta(
+    deviceId: string,
+    alias: string,
+    note: string,
+    tags: string[],
+    mac: string,
+    serverUrl: string = ''
+  ): Promise<RecentDeviceItem[]> {
     const existing = await this.loadRecent();
     const next: RecentDeviceItem[] = existing.map((item) => {
-      if (item.deviceId === deviceId) {
+      if (item.deviceId === deviceId && (!serverUrl || item.serverUrl === serverUrl)) {
         return {
           mode: item.mode,
           serverUrl: item.serverUrl,

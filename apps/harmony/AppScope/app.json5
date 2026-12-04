@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.remotedeck.harmony",
     "vendor": "RemoteDeck",
-    "versionCode": 1002012,
-    "versionName": "1.2.12",
+    "versionCode": 1002013,
+    "versionName": "1.2.13",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

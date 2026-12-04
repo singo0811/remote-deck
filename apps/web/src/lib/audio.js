@@ -119,6 +119,7 @@ export class RemoteAudioPlayer {
       this.opusDecoder = null;
     }
     this.opusConfigKey = '';
+    this.opusHead = null;
   }
 
   stop() {
@@ -216,9 +217,17 @@ export class RemoteAudioPlayer {
     const channels = Math.max(1, Math.min(2, Number(meta?.channels) || 2));
 
     if (meta?.codec === 'opus') {
-      if (meta.head && !this.opusHead) {
+      if (meta.head) {
         try {
-          this.opusHead = base64ToBytes(meta.head);
+          const nextHead = base64ToBytes(meta.head);
+          const sameHead =
+            this.opusHead &&
+            nextHead.byteLength === this.opusHead.byteLength &&
+            nextHead.every((b, idx) => b === this.opusHead[idx]);
+          if (!sameHead) {
+            this.#resetOpus();
+            this.opusHead = nextHead;
+          }
         } catch {}
       }
       if (this.#ensureOpusDecoder(sampleRate, channels, this.opusHead)) {

@@ -45,12 +45,7 @@ function isRunnableBinary(binPath) {
 
 function getDownloadCandidates() {
   const raw = getDownloadUrl();
-  if (raw.endsWith('.tgz')) return [raw];
-  return [
-    raw,
-    `https://ghfast.top/${raw}`,
-    `https://gh-proxy.com/${raw}`,
-  ];
+  return [raw];
 }
 
 function resolveExistingBinary() {
@@ -158,12 +153,13 @@ export class QuickTunnel {
 
     const namedMode = Boolean(this.token);
     const args = namedMode
-      ? ['tunnel', '--no-autoupdate', 'run', '--token', this.token]
+      ? ['tunnel', '--no-autoupdate', 'run']
       : ['tunnel', '--url', `http://127.0.0.1:${this.localPort}`, '--protocol', 'http2', '--no-autoupdate'];
 
     const proc = spawn(bin, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      env: namedMode ? { ...process.env, TUNNEL_TOKEN: this.token } : process.env,
     });
     this.proc = proc;
 
@@ -176,9 +172,9 @@ export class QuickTunnel {
       const text = chunk.toString('utf8');
       if (namedMode) {
         if (/Registered tunnel connection|Connection registered|connIndex=/i.test(text)) {
-          if (this.publicUrl && this.state !== 'ready') {
+          if (this.state !== 'ready') {
             this.#emitStatus('ready', '');
-            this.onUrl?.(this.publicUrl);
+            if (this.publicUrl) this.onUrl?.(this.publicUrl);
           }
         }
       } else {

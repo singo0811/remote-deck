@@ -44,9 +44,10 @@ import { ThemeColors, getTheme } from '../theme/Theme';
 @Component
 struct Index {
   @StorageLink('pendingDeepLinkMode') pendingMode: string = '';
-  @StorageLink('pendingDeepLinkServer') @Watch('applyPendingDeepLink') pendingServer: string = '';
+  @StorageLink('pendingDeepLinkServer') pendingServer: string = '';
   @StorageLink('pendingDeepLinkDeviceId') pendingDeviceId: string = '';
   @StorageLink('pendingDeepLinkPin') pendingPin: string = '';
+  @StorageLink('pendingDeepLinkTick') @Watch('applyPendingDeepLink') pendingDeepLinkTick: number = 0;
 
   @State layoutOverride: string = 'auto'; // 'auto' | 'phone' | 'tablet' | 'desktop'
   @State detectedTier: string = 'phone';
@@ -125,6 +126,7 @@ struct Index {
   @State termStatus: string = 'closed';
   @State termOutput: string = '';
   private ptyInitialized: boolean = false;
+  private activeShell: string = 'powershell';
 
   @State fsRoots: FileRoot[] = [];
   @State fsCurrentPath: string = '';
@@ -174,6 +176,10 @@ struct Index {
   private updateCheckTimer: number = -1;
 
   private openExternalUpdateUrl(url: string): void {
+    if (!url.startsWith('https://')) {
+      this.copyExternalUpdateUrl(url);
+      return;
+    }
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
@@ -348,7 +354,27 @@ struct Index {
     }
   }
 
-  private handleTogglePhoneShare(enabled: boolean): void {
+  private async ensurePhoneSharePin(): Promise<string> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const store = await preferences.getPreferences(ctx, 'remotedeck_account');
+      let pin = ((await store.get('phone_pin', '')) as string).trim();
+      if (pin.length < 6) {
+        pin = '';
+        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        for (let i = 0; i < 8; i++) {
+          pin += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+        }
+        await store.put('phone_pin', pin);
+        await store.flush();
+      }
+      return pin;
+    } catch {
+      return '';
+    }
+  }
+
+  private async handleTogglePhoneShare(enabled: boolean): Promise<void> {
     if (!enabled) {
       tsnetBridge.shareStop();
       this.stopSharePolling();
@@ -363,7 +389,8 @@ struct Index {
     const h = sz[1];
     this.shareTargetW = w;
     this.shareTargetH = h;
-    const ok = tsnetBridge.shareStart(9603, w, h, 60);
+    const sharePin = await this.ensurePhoneSharePin();
+    const ok = tsnetBridge.shareStart(9603, w, h, 60, sharePin);
     this.refreshPhoneShareStatus();
     if (!ok) {
       this.showToast(this.phoneShareStatus.lastError || '启动手机屏幕共享失败');
@@ -558,13 +585,34 @@ struct Index {
           this.reconnectBanner = '';
           this.connState = 'idle';
           this.errorMsg = detail || '连接已断开';
+          this.sessionInfo = null;
+          this.displays = [];
+          this.activeDisplayId = 0;
+          this.activeTab = 'screen';
           this.pixelMap = null;
           this.videoActive = false;
           this.codecMode = 'h264';
           this.frameMeta = null;
           this.cursorShape = null;
           this.audioEnabled = false;
+          this.clipSync = false;
+          this.hiResActive = false;
           this.privacyEnabled = false;
+          this.ptyInitialized = false;
+          this.termStatus = 'closed';
+          this.termOutput = '';
+          this.fsInitialized = false;
+          this.fsRoots = [];
+          this.fsCurrentPath = '';
+          this.fsParentPath = '';
+          this.fsItems = [];
+          this.fsLoading = false;
+          this.fsEditingPath = '';
+          this.fsEditingContent = '';
+          this.chatOpen = false;
+          this.chatMessages = [];
+          this.chatDraft = '';
+          this.unreadChatCount = 0;
           void this.audioPlayer.stop();
           this.hudCollapsed = false;
           this.orientationMode = 'auto';
@@ -580,8 +628,10 @@ struct Index {
         if (!wasConnected || !auth.displays.some((d) => d.id === this.activeDisplayId)) {
           this.activeDisplayId = auth.displays.length > 0 ? auth.displays[0].id : 0;
         }
-        if (auth.displays.length > 0 && auth.displays[0].width > 0 && auth.displays[0].height > 0) {
-          this.frameAspect = auth.displays[0].width / auth.displays[0].height;
+        const activeDisp = auth.displays.find((d) => d.id === this.activeDisplayId)
+          ?? (auth.displays.length > 0 ? auth.displays[0] : null);
+        if (activeDisp && activeDisp.width > 0 && activeDisp.height > 0) {
+          this.frameAspect = activeDisp.width / activeDisp.height;
         }
         this.errorMsg = '';
         if (!wasConnected) {
@@ -602,6 +652,18 @@ struct Index {
             const target = this.desiredInitialTab;
             this.desiredInitialTab = 'screen';
             this.openTab(target);
+          }
+        } else {
+          if (this.privacyEnabled) {
+            this.client?.setPrivacy(true);
+          }
+          if (this.hiResActive) {
+            this.client?.setHiRes(true);
+          }
+          if (this.ptyInitialized && auth.permissions.terminal !== false) {
+            this.termId = `term-${Date.now()}`;
+            this.termStatus = 'opening';
+            this.client?.openPty(this.termId, this.activeShell, this.effectiveTier() === 'phone' ? 56 : 110, 26);
           }
         }
 
@@ -659,13 +721,16 @@ struct Index {
       onAudioFrame: (sampleRate: number, channels: number, pcm: Uint8Array) => {
         this.audioPlayer.pushPcm(sampleRate, channels, pcm);
       },
-      onPtyOpened: (_id: string, mode: string) => {
+      onPtyOpened: (id: string, mode: string) => {
+        if (id.length > 0 && id !== this.termId) return;
         this.termStatus = `running (${mode})`;
       },
-      onPtyOutput: (_id: string, text: string) => {
+      onPtyOutput: (id: string, text: string) => {
+        if (id.length > 0 && id !== this.termId) return;
         this.termOutput = stripAnsiChunk(this.termOutput, text);
       },
-      onPtyExit: (_id: string, code: number) => {
+      onPtyExit: (id: string, code: number) => {
+        if (id.length > 0 && id !== this.termId) return;
         this.termStatus = `exited (${code})`;
       },
       onClipboardData: (text: string, imageBase64: string, auto: boolean) => {
@@ -727,6 +792,9 @@ struct Index {
         this.showToast(`文件操作失败: ${errMsg}`);
       },
       onChatMessage: (msg: ChatMessageItem) => {
+        if (this.chatMessages.some((m) => m.id === msg.id)) {
+          return;
+        }
         const nextList = this.chatMessages.slice(-199);
         nextList.push(msg);
         this.chatMessages = nextList;
@@ -741,6 +809,7 @@ struct Index {
   }
 
   private async saveDownloadedFile(fileName: string, bytes: Uint8Array): Promise<void> {
+    let f: fileIo.File | null = null;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
@@ -749,12 +818,20 @@ struct Index {
         this.showToast('已取消保存');
         return;
       }
-      const f = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(f.fd, bytes.buffer);
-      fileIo.closeSync(f);
+      f = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      const outBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      fileIo.writeSync(f.fd, outBuf);
       this.showToast(`已保存 ${fileName}`);
     } catch {
       this.showToast(`保存 ${fileName} 失败`);
+    } finally {
+      if (f !== null) {
+        try {
+          fileIo.closeSync(f);
+        } catch {
+          // Ignore close error
+        }
+      }
     }
   }
 
@@ -889,6 +966,51 @@ struct Index {
       return true;
     }
     return false;
+  }
+
+  private isAuthErrorMsg(msg: string): boolean {
+    return (
+      msg.includes('配对码') ||
+      msg.includes('PIN') ||
+      msg.includes('拒绝') ||
+      msg.includes('认证') ||
+      msg.includes('锁')
+    );
+  }
+
+  private async resolveDefaultRelayUrl(): Promise<string> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const acctStore: preferences.Preferences = await preferences.getPreferences(ctx, 'remotedeck_account');
+      const acctServer = ((await acctStore.get('server_url', '')) as string).trim().replace(/\/+$/, '');
+      return acctServer.length > 0 ? acctServer : await getCachedDefaultServer(ctx);
+    } catch {
+      return DEFAULT_SERVER;
+    }
+  }
+
+  private async resolveEndpointConnect(
+    c: RemoteClient,
+    effMode: string,
+    effServer: string,
+    effDeviceId: string,
+    effPin: string,
+    extraEndpoints: LanEndpoint[],
+    fallbackTunnelUrl: string,
+  ): Promise<string[]> {
+    try {
+      await c.connect(effMode, effServer, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl);
+      return [effMode, effServer];
+    } catch (directErr) {
+      const errMsg = (directErr as Error)?.message || '';
+      if (effMode === 'direct' && effDeviceId.startsWith('RD-') && !this.isAuthErrorMsg(errMsg)) {
+        const relaySrv = await this.resolveDefaultRelayUrl();
+        this.serverUrl = relaySrv;
+        await c.connect('relay', relaySrv, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl);
+        return ['relay', relaySrv];
+      }
+      throw (directErr instanceof Error ? directErr : new Error(errMsg || '连接失败'));
+    }
   }
 
   private async handleConnect(): Promise<void> {
@@ -1036,7 +1158,17 @@ struct Index {
           }
         }
       }
-      await c.connect(effMode, effServer, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl);
+      const resolvedConn = await this.resolveEndpointConnect(
+        c,
+        effMode,
+        effServer,
+        effDeviceId,
+        effPin,
+        extraEndpoints,
+        fallbackTunnelUrl,
+      );
+      effMode = resolvedConn[0];
+      effServer = resolvedConn[1];
       const finalLanEps = (this.sessionInfo?.lanEndpoints && this.sessionInfo.lanEndpoints.length > 0)
         ? this.sessionInfo.lanEndpoints
         : extraEndpoints;
@@ -1071,12 +1203,32 @@ struct Index {
     this.videoActive = false;
     this.codecMode = 'h264';
     this.frameMeta = null;
+    this.cursorShape = null;
     this.reconnectBanner = '';
     this.audioEnabled = false;
+    this.clipSync = false;
+    this.hiResActive = false;
     this.privacyEnabled = false;
+    this.ptyInitialized = false;
+    this.termStatus = 'closed';
+    this.termOutput = '';
+    this.fsInitialized = false;
+    this.fsRoots = [];
+    this.fsCurrentPath = '';
+    this.fsParentPath = '';
+    this.fsItems = [];
+    this.fsLoading = false;
+    this.fsEditingPath = '';
+    this.fsEditingContent = '';
+    this.chatOpen = false;
+    this.chatMessages = [];
+    this.chatDraft = '';
+    this.unreadChatCount = 0;
     void this.audioPlayer.stop();
     this.connState = 'idle';
     this.sessionInfo = null;
+    this.displays = [];
+    this.activeDisplayId = 0;
     this.activeTab = 'screen';
     this.hudCollapsed = false;
     this.orientationMode = 'auto';
@@ -1127,7 +1279,7 @@ struct Index {
     if ((tab === 'terminal' || tab === 'split') && !this.ptyInitialized) {
       this.ptyInitialized = true;
       this.termStatus = 'opening';
-      this.client?.openPty(this.termId, 'powershell', this.effectiveTier() === 'phone' ? 56 : 110, 26);
+      this.client?.openPty(this.termId, this.activeShell, this.effectiveTier() === 'phone' ? 56 : 110, 26);
     }
     if (tab === 'files' && !this.fsInitialized) {
       this.fsInitialized = true;
@@ -1138,6 +1290,7 @@ struct Index {
   }
 
   private restartShell(shell: string): void {
+    this.activeShell = shell;
     this.termOutput = '';
     this.termStatus = 'opening';
     this.client?.closePty(this.termId);
@@ -1222,6 +1375,11 @@ struct Index {
     const idx = order.indexOf(this.layoutOverride);
     this.layoutOverride = order[(idx + 1) % order.length];
     this.showToast(`视图模式: ${this.layoutOverride.toUpperCase()}`);
+  }
+
+  private activeDisplayLabel(): string {
+    const idx = this.displays.findIndex((d) => d.id === this.activeDisplayId);
+    return `屏幕${(idx >= 0 ? idx : 0) + 1}`;
   }
 
   @Builder
@@ -1336,7 +1494,7 @@ struct Index {
       .onClick(() => { this.cycleCodec(); })
 
     if (this.displays.length > 1) {
-      Button(`屏幕${this.activeDisplayId + 1}`)
+      Button(this.activeDisplayLabel())
         .height(compact ? 26 : 30)
         .fontSize(compact ? 11 : 12)
         .backgroundColor('#222429')
@@ -1558,7 +1716,7 @@ struct Index {
               onScanLan: () => { void this.scanLan(); },
               onToggleTsnet: (enabled: boolean, authKey: string) => { void this.handleToggleTsnet(enabled, authKey); },
               onLogoutTsnet: () => { void this.handleLogoutTsnet(); },
-              onTogglePhoneShare: (enabled: boolean) => { this.handleTogglePhoneShare(enabled); },
+              onTogglePhoneShare: (enabled: boolean) => { void this.handleTogglePhoneShare(enabled); },
               onToast: (msg: string) => { this.showToast(msg); },
             })
           }
@@ -1732,9 +1890,9 @@ struct Index {
               .onSubmit(() => {
                 const txt = this.chatDraft.trim();
                 if (!txt) return;
-                this.client?.sendChat(txt);
+                const sentId = this.client?.sendChat(txt) || `local-${Date.now()}`;
                 const list = this.chatMessages.slice(-199);
-                list.push({ id: `local-${Date.now()}`, sender: '本机', text: txt, mine: true, ts: Date.now() });
+                list.push({ id: sentId, sender: '本机', text: txt, mine: true, ts: Date.now() });
                 this.chatMessages = list;
                 this.chatDraft = '';
               })
@@ -1747,9 +1905,9 @@ struct Index {
               .onClick(() => {
                 const txt = this.chatDraft.trim();
                 if (!txt) return;
-                this.client?.sendChat(txt);
+                const sentId = this.client?.sendChat(txt) || `local-${Date.now()}`;
                 const list = this.chatMessages.slice(-199);
-                list.push({ id: `local-${Date.now()}`, sender: '本机', text: txt, mine: true, ts: Date.now() });
+                list.push({ id: sentId, sender: '本机', text: txt, mine: true, ts: Date.now() });
                 this.chatMessages = list;
                 this.chatDraft = '';
               })

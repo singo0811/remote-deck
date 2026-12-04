@@ -268,6 +268,9 @@ func injectText(text string) error {
 	if text == "" {
 		return nil
 	}
+	if detach := attachInputDesktop(); detach != nil {
+		defer detach()
+	}
 	units := utf16.Encode([]rune(text))
 	inputs := make([]winInput, 0, len(units)*2)
 	for _, u := range units {

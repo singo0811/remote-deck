@@ -63,19 +63,32 @@ export class NativeBridge extends EventEmitter {
       throw new Error(`Native helper binary not found at ${this.binaryPath}. Run "npm run build:native" first.`);
     }
     this.closing = false;
-    this.proc = spawn(this.binaryPath, [], {
+    this.rxBuffer = Buffer.alloc(0);
+    const proc = spawn(this.binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    this.proc = proc;
 
-    this.proc.stdin.on('error', () => {});
-    this.proc.stdout.on('data', (chunk) => this.#onStdoutData(chunk));
-    this.proc.stderr.on('data', (chunk) => {
+    proc.on('error', (err) => {
+      if (this.proc !== proc) return;
+      this.proc = null;
+      this.rxBuffer = Buffer.alloc(0);
+      this.#rejectAll(err || new Error('Native helper error'));
+      if (!this.closing) {
+        this.emit('exit', -1);
+      }
+    });
+    proc.stdin.on('error', () => {});
+    proc.stdout.on('data', (chunk) => this.#onStdoutData(chunk));
+    proc.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8').trim();
       if (text) this.emit('log', text);
     });
-    this.proc.on('exit', (code) => {
+    proc.on('exit', (code) => {
+      if (this.proc !== proc) return;
       this.proc = null;
+      this.rxBuffer = Buffer.alloc(0);
       this.#rejectAll(new Error(`Native helper exited with code ${code}`));
       if (!this.closing) {
         this.emit('exit', code);
@@ -89,6 +102,7 @@ export class NativeBridge extends EventEmitter {
       this.proc.kill();
       this.proc = null;
     }
+    this.rxBuffer = Buffer.alloc(0);
     this.#rejectAll(new Error('Native bridge stopped'));
   }
 
@@ -191,7 +205,12 @@ export class NativeBridge extends EventEmitter {
       if (payload.length < 4) return;
       const metaLen = payload.readUInt32BE(0);
       if (4 + metaLen > payload.length) return;
-      const meta = JSON.parse(payload.subarray(4, 4 + metaLen).toString('utf8'));
+      let meta;
+      try {
+        meta = JSON.parse(payload.subarray(4, 4 + metaLen).toString('utf8'));
+      } catch {
+        return;
+      }
       const jpeg = payload.subarray(4 + metaLen);
       const entry = meta.reqId
         ? this.capturePending.get(meta.reqId)

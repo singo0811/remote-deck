@@ -15,6 +15,7 @@ import {
 import { HostAgent, FileService } from '../packages/host-agent/src/agent.mjs';
 import { classifyPhoneStreamError, connectPhoneH264Stream } from '../packages/host-agent/src/phone-bridge.mjs';
 import { createRelayServer } from '../packages/relay-server/src/server.mjs';
+import { createAccountStore } from '../packages/relay-server/src/accounts.mjs';
 import { RemoteTransport } from '../apps/web/src/lib/transport.js';
 
 class MockNativeBridge extends EventEmitter {
@@ -691,5 +692,350 @@ test('HostAgent omits pin across CORS/tunnel, fixes tunnel endpoint, isolates un
   } finally {
     await agent.stop();
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.13 HostAgent enforces controlToken, Host guard, HTTP PIN lockout, tsnet isolation, and FileService hardening', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-1213-host-'));
+  const allowedDir = path.join(tmpRoot, 'allowed');
+  const outsideDir = path.join(tmpRoot, 'outside');
+  await fs.mkdir(allowedDir, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(allowedDir, 'ok.txt'), 'ok', 'utf8');
+  await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'secret', 'utf8');
+
+  const agent = new HostAgent({
+    lanPort: 0,
+    lanHost: '127.0.0.1',
+    discoveryPort: 0,
+    deviceId: 'RD-9913-0001',
+    pin: 'CTRL9913',
+    controlToken: 'tok-abc-123',
+    maxAuthFailures: 2,
+    authLockoutMs: 900,
+    allowedRoots: [allowedDir],
+    configPath: path.join(tmpRoot, 'identity.json'),
+    nativeBridge: new MockNativeBridge(),
+  });
+
+  const rawHttp = (port, reqStr) =>
+    new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1');
+      let raw = '';
+      sock.on('connect', () => sock.end(reqStr));
+      sock.on('data', (chunk) => {
+        raw += chunk.toString('utf8');
+      });
+      sock.on('end', () => {
+        const idx = raw.indexOf('\r\n\r\n');
+        const head = idx >= 0 ? raw.slice(0, idx) : raw;
+        const body = idx >= 0 ? raw.slice(idx + 4) : '';
+        const statusMatch = head.match(/^HTTP\/\S+\s+(\d+)/);
+        resolve({ status: statusMatch ? Number(statusMatch[1]) : 0, body });
+      });
+      sock.on('error', reject);
+    });
+
+  let tsnetRelaySrv = null;
+  try {
+    const status = await agent.start();
+    const base = `http://127.0.0.1:${status.lanPort}`;
+
+    // 1. Non-loopback Host header (DNS rebinding) loses privileged local trust even with controlToken
+    const rebindInfo = await rawHttp(
+      status.lanPort,
+      `GET /api/info HTTP/1.0\r\nHost: evil.attacker.test:${status.lanPort}\r\nX-RemoteDeck-Control-Token: tok-abc-123\r\nConnection: close\r\n\r\n`,
+    );
+    assert.equal(rebindInfo.status, 200);
+    assert.equal('pin' in JSON.parse(rebindInfo.body), false);
+
+    const rebindBody = JSON.stringify({ requireApproval: true });
+    const rebindPost = await rawHttp(
+      status.lanPort,
+      `POST /api/host/security HTTP/1.0\r\nHost: evil.attacker.test:${status.lanPort}\r\nContent-Type: application/json\r\nX-RemoteDeck-Control-Token: tok-abc-123\r\nContent-Length: ${Buffer.byteLength(rebindBody)}\r\nConnection: close\r\n\r\n${rebindBody}`,
+    );
+    assert.equal(rebindPost.status, 403);
+
+    // 2. controlToken gates local /api/info pin disclosure and /api/host/* mutations
+    const noTokInfo = await (await fetch(`${base}/api/info`)).json();
+    assert.equal('pin' in noTokInfo, false);
+
+    const withTokInfo = await (
+      await fetch(`${base}/api/info`, { headers: { 'x-remotedeck-control-token': 'tok-abc-123' } })
+    ).json();
+    assert.equal(withTokInfo.pin, 'CTRL9913');
+
+    const noTokPost = await fetch(`${base}/api/host/security`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requireApproval: false }),
+    });
+    assert.equal(noTokPost.status, 403);
+
+    const withTokPost = await fetch(`${base}/api/host/security`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-remotedeck-control-token': 'tok-abc-123' },
+      body: JSON.stringify({ requireApproval: false }),
+    });
+    assert.equal(withTokPost.status, 200);
+
+    // 3. __rdViaTsnet sockets never receive loopback privilege even with valid controlToken
+    tsnetRelaySrv = net.createServer((srvSock) => {
+      srvSock.__rdViaTsnet = true;
+      agent.httpServer.emit('connection', srvSock);
+    });
+    await new Promise((r) => tsnetRelaySrv.listen(0, '127.0.0.1', r));
+    const tsPort = tsnetRelaySrv.address().port;
+
+    const tsInfo = await rawHttp(
+      tsPort,
+      `GET /api/info HTTP/1.0\r\nHost: 127.0.0.1:${tsPort}\r\nX-RemoteDeck-Control-Token: tok-abc-123\r\nConnection: close\r\n\r\n`,
+    );
+    assert.equal(tsInfo.status, 200);
+    assert.equal('pin' in JSON.parse(tsInfo.body), false);
+
+    const tsPost = await rawHttp(
+      tsPort,
+      `POST /api/host/security HTTP/1.0\r\nHost: 127.0.0.1:${tsPort}\r\nContent-Type: application/json\r\nX-RemoteDeck-Control-Token: tok-abc-123\r\nContent-Length: ${Buffer.byteLength(rebindBody)}\r\nConnection: close\r\n\r\n${rebindBody}`,
+    );
+    assert.equal(tsPost.status, 403);
+
+    // 4. Proxied HTTP endpoints lock out after maxAuthFailures bad PINs
+    const lockHeaders = {
+      'cf-ray': 'ray-1',
+      'x-forwarded-for': '203.0.113.42',
+      'x-remotedeck-pin': 'WRONG000',
+    };
+    assert.equal((await fetch(`${base}/api/phones`, { headers: lockHeaders })).status, 403);
+    assert.equal((await fetch(`${base}/api/phones`, { headers: lockHeaders })).status, 429);
+    const blockedValid = await fetch(`${base}/api/phones`, {
+      headers: { ...lockHeaders, 'x-remotedeck-pin': 'CTRL9913' },
+    });
+    assert.equal(blockedValid.status, 429);
+    const blockedJson = await blockedValid.json();
+    assert.equal(blockedJson.code, 'auth_locked');
+
+    // 5. setRelayConfig clears timers cleanly
+    agent.setRelayConfig({ relayUrl: 'ws://127.0.0.1:1', relaySecret: 'abc' });
+    agent.setRelayConfig({ relayUrl: '', relaySecret: '' });
+    assert.equal(agent.relayUrl, '');
+    assert.equal(agent.reconnectTimer, null);
+    assert.equal(agent.relayHedgeTimer, null);
+    assert.equal(agent.relayWatchdog, null);
+
+    // 6. FileService rejects symlink traversal in assertAllowed and removes aborted upload temp file
+    const files = new FileService({ allowedRoots: [allowedDir] });
+    const linkPath = path.join(allowedDir, 'escape-link');
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(outsideDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkCreated = true;
+    } catch {}
+    if (symlinkCreated) {
+      await assert.rejects(() => files.assertAllowed(path.join(linkPath, 'secret.txt')));
+    }
+
+    const upRes = await files.startUpload({
+      transferId: 'up-abort-1213',
+      dirPath: allowedDir,
+      fileName: 'partial.bin',
+      total: 100,
+    });
+    await files.appendUploadChunk('up-abort-1213', Buffer.from('partial-bytes'));
+    assert.equal(await files.abortUpload('up-abort-1213'), true);
+    await assert.rejects(() => fs.stat(upRes.path));
+  } finally {
+    if (tsnetRelaySrv) {
+      await new Promise((r) => tsnetRelaySrv.close(r));
+    }
+    await agent.stop();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.13 Relay enforces split login rate limits, origin hardening, stripped /api/devices, and 64-device cap', { timeout: 15_000 }, async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-1213-relay-'));
+  const relaySecret = 'relay-sec-1213';
+  const relay = createRelayServer({ port: 0, host: '127.0.0.1', relaySecret, dataDir: tmpDir, iceServers: [] });
+  const { port } = await relay.start();
+  const httpBase = `http://127.0.0.1:${port}`;
+  const wsBase = `ws://127.0.0.1:${port}/ws`;
+  const prevWechatId = process.env.WECHAT_APP_ID;
+  let agentWs = null;
+  let pinnedRelay = null;
+
+  try {
+    // 1. Register user_alpha and user_beta
+    const regAlpha = await (
+      await fetch(`${httpBase}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'user_alpha', password: 'password123' }),
+      })
+    ).json();
+    assert.equal(regAlpha.ok, true);
+
+    const regBeta = await (
+      await fetch(`${httpBase}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'user_beta', password: 'password123' }),
+      })
+    ).json();
+    assert.equal(regBeta.ok, true);
+
+    // 2. Per-user bucket locks out user_alpha at 21 without blocking user_beta; IP bucket blocks at 61
+    let usedIpAttempts = 0;
+    for (let i = 0; i < 20; i += 1) {
+      const r = await fetch(`${httpBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'user_alpha', password: 'bad' }),
+      });
+      assert.equal(r.status, 401);
+      usedIpAttempts += 1;
+    }
+    const alphaLocked = await fetch(`${httpBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'user_alpha', password: 'password123' }),
+    });
+    assert.equal(alphaLocked.status, 429);
+    usedIpAttempts += 1;
+
+    // user_beta still allowed on the same IP
+    const betaOk = await fetch(`${httpBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'user_beta', password: 'password123' }),
+    });
+    assert.equal(betaOk.status, 200);
+    usedIpAttempts += 1;
+
+    // Fill remaining IP quota across synthetic usernames up to 60, then 61st hits IP limit
+    let idx = 0;
+    while (usedIpAttempts < 60) {
+      const r = await fetch(`${httpBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: `probe_${idx++}`, password: 'bad' }),
+      });
+      assert.equal(r.status, 401);
+      usedIpAttempts += 1;
+    }
+    const ipLocked = await fetch(`${httpBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'user_fresh_after_60', password: 'bad' }),
+    });
+    assert.equal(ipLocked.status, 429);
+
+    // 3. AGENT_REGISTER uppercases deviceId; /api/devices omits lanEndpoints/tunnelUrl unless X-Relay-Secret matches
+    agentWs = new WebSocket(`${wsBase}?role=agent&deviceId=rd-cap-1213`);
+    await new Promise((resolve, reject) => {
+      agentWs.once('open', resolve);
+      agentWs.once('error', reject);
+    });
+    const regWait = new Promise((resolve) => {
+      agentWs.on('message', (raw) => {
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === 'agent_registered') resolve(m);
+      });
+    });
+    agentWs.send(JSON.stringify({
+      type: 'agent_register',
+      deviceId: 'rd-cap-1213',
+      deviceName: 'CapHost',
+      platform: 'win32',
+      lanEndpoints: [{ iface: 'eth0', ip: '192.168.10.2', wsUrl: 'ws://192.168.10.2:9599/ws' }],
+      tunnelUrl: 'https://tun-1213.example',
+      relaySecret,
+    }));
+    const regAck = await regWait;
+    assert.equal(regAck.deviceId, 'RD-CAP-1213');
+
+    const bindRes = await (
+      await fetch(`${httpBase}/api/auth/bind`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${regBeta.token}` },
+        body: JSON.stringify({ deviceId: 'RD-CAP-1213' }),
+      })
+    ).json();
+    assert.equal(bindRes.ok, true);
+
+    const clientDevs = await (
+      await fetch(`${httpBase}/api/devices`, { headers: { authorization: `Bearer ${regBeta.token}` } })
+    ).json();
+    assert.equal(clientDevs.devices.length, 1);
+    assert.equal(clientDevs.devices[0].deviceId, 'RD-CAP-1213');
+    assert.deepEqual(clientDevs.devices[0].lanEndpoints, []);
+    assert.equal(clientDevs.devices[0].tunnelUrl, null);
+
+    const adminDevs = await (
+      await fetch(`${httpBase}/api/devices`, { headers: { 'x-relay-secret': relaySecret } })
+    ).json();
+    const matched = adminDevs.devices.find((d) => d.deviceId === 'RD-CAP-1213');
+    assert.ok(matched);
+    assert.equal(matched.lanEndpoints.length, 1);
+    assert.equal(matched.tunnelUrl, 'https://tun-1213.example');
+
+    // 4. resolveRequestOrigin trusts clean loopback X-Forwarded-Host and rejects invalid ones; publicOrigin wins
+    process.env.WECHAT_APP_ID = 'wx-test-1213';
+    const fwdOk = await fetch(`${httpBase}/api/auth/wechat/start`, {
+      redirect: 'manual',
+      headers: { 'x-forwarded-host': 'proxy.example', 'x-forwarded-proto': 'https' },
+    });
+    assert.equal(fwdOk.status, 302);
+    assert.ok(decodeURIComponent(fwdOk.headers.get('location') || '').includes('https://proxy.example/api/auth/wechat/callback'));
+
+    const fwdInject = await fetch(`${httpBase}/api/auth/wechat/start`, {
+      redirect: 'manual',
+      headers: { 'x-forwarded-host': 'evil.example/bad', 'x-forwarded-proto': 'https' },
+    });
+    assert.equal(fwdInject.status, 302);
+    assert.equal(decodeURIComponent(fwdInject.headers.get('location') || '').includes('evil.example/bad'), false);
+
+    const pinnedDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-1213-origin-'));
+    pinnedRelay = createRelayServer({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir: pinnedDir,
+      publicOrigin: 'https://canonical.example',
+      iceServers: [],
+    });
+    const { port: pinnedPort } = await pinnedRelay.start();
+    const pinnedRes = await fetch(`http://127.0.0.1:${pinnedPort}/api/auth/wechat/start`, {
+      redirect: 'manual',
+      headers: { 'x-forwarded-host': 'spoof.example', 'x-forwarded-proto': 'http' },
+    });
+    assert.equal(pinnedRes.status, 302);
+    assert.ok(decodeURIComponent(pinnedRes.headers.get('location') || '').includes('https://canonical.example/api/auth/wechat/callback'));
+    await pinnedRelay.stop();
+    pinnedRelay = null;
+    await fs.rm(pinnedDir, { recursive: true, force: true });
+
+    // 5. Account store caps upserted devices at 64
+    const acctDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-1213-cap-'));
+    try {
+      const store = await createAccountStore({ dataDir: acctDir, secret: 'cap-sec' });
+      const capReg = await store.register('cap_owner', 'secret123');
+      assert.equal(capReg.ok, true);
+      for (let i = 0; i < 64; i += 1) {
+        const up = store.upsertDevice(capReg.token, { deviceId: `DEV-${i}`, name: `D${i}`, platform: 'win32', kind: 'pc' });
+        assert.equal(up.ok, true);
+      }
+      const over = store.upsertDevice(capReg.token, { deviceId: 'DEV-64', name: 'D64', platform: 'win32', kind: 'pc' });
+      assert.equal(over.ok, false);
+      assert.match(over.error, /上限/);
+    } finally {
+      await fs.rm(acctDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevWechatId === undefined) delete process.env.WECHAT_APP_ID;
+    else process.env.WECHAT_APP_ID = prevWechatId;
+    try { agentWs?.close(); } catch {}
+    if (pinnedRelay) await pinnedRelay.stop();
+    await relay.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

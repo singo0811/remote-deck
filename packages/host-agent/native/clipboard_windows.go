@@ -19,6 +19,7 @@ import (
 var (
 	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
+	procGlobalSize                 = kernel32.NewProc("GlobalSize")
 )
 
 const (
@@ -66,6 +67,10 @@ func getClipboardPngBase64() (string, error) {
 	if hData == 0 {
 		return "", nil
 	}
+	globalSize, _, _ := procGlobalSize.Call(hData)
+	if globalSize < unsafe.Sizeof(bitmapInfoHeader{}) {
+		return "", fmt.Errorf("clipboard DIB too small (%d bytes)", globalSize)
+	}
 	ptr, _, err := procGlobalLock.Call(hData)
 	if ptr == 0 {
 		return "", fmt.Errorf("GlobalLock failed: %v", err)
@@ -87,11 +92,21 @@ func getClipboardPngBase64() (string, error) {
 	if bpp != 24 && bpp != 32 {
 		return "", fmt.Errorf("unsupported clipboard bpp %d", bpp)
 	}
+	if hdr.BiCompression != 0 && hdr.BiCompression != 3 {
+		return "", fmt.Errorf("unsupported clipboard compression %d", hdr.BiCompression)
+	}
+	if uintptr(hdr.BiSize) < unsafe.Sizeof(bitmapInfoHeader{}) {
+		return "", fmt.Errorf("invalid clipboard DIB header size %d", hdr.BiSize)
+	}
 	offset := uintptr(hdr.BiSize)
-	if hdr.BiCompression == 3 { // BI_BITFIELDS
+	if hdr.BiSize == 40 && hdr.BiCompression == 3 { // BI_BITFIELDS with BITMAPINFOHEADER
 		offset += 12
 	}
 	stride := ((w*bpp + 31) / 32) * 4
+	needBytes := offset + uintptr(stride)*uintptr(h)
+	if needBytes > globalSize || needBytes < offset {
+		return "", fmt.Errorf("clipboard DIB truncated (%d < %d)", globalSize, needBytes)
+	}
 	pixBase := ptr + offset
 	pixSlice := unsafe.Slice((*byte)(unsafe.Pointer(pixBase)), stride*h)
 
@@ -136,6 +151,13 @@ func setClipboardImageBase64(b64 string) error {
 	rawPng, err := base64.StdEncoding.DecodeString(clean)
 	if err != nil {
 		return err
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(rawPng))
+	if err != nil {
+		return err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
+		return fmt.Errorf("invalid image bounds %dx%d", cfg.Width, cfg.Height)
 	}
 	img, err := png.Decode(bytes.NewReader(rawPng))
 	if err != nil {

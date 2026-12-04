@@ -358,14 +358,14 @@ func injectKeyPlatform(req keyReq) error {
 func injectTextPlatform(text string) error {
 	if isWaylandSession() {
 		if _, err := exec.LookPath("wtype"); err == nil {
-			return exec.Command("wtype", text).Run()
+			return exec.Command("wtype", "--", text).Run()
 		}
 		if _, err := exec.LookPath("ydotool"); err == nil {
-			return exec.Command("ydotool", "type", text).Run()
+			return exec.Command("ydotool", "type", "--", text).Run()
 		}
 	}
 	if _, err := exec.LookPath("xdotool"); err == nil {
-		return exec.Command("xdotool", "type", "--clearmodifiers", text).Run()
+		return exec.Command("xdotool", "type", "--clearmodifiers", "--", text).Run()
 	}
 	return nil
 }

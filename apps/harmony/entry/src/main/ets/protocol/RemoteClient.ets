@@ -1,5 +1,6 @@
 import { connection, http, socket, webSocket } from '@kit.NetworkKit';
 import { image } from '@kit.ImageKit';
+import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
   AuthOkInfo,
@@ -59,9 +60,17 @@ import {
   OutMsgRoi,
   OutMsgRoiClear,
   base64ToBytes,
+  createUtf8StreamDecoder,
 } from './Protocol';
 import { TsnetClient } from './TsnetClient';
 import { decodeImaAdpcmToPcmBytes } from './AudioPlayer';
+
+interface UploadAckWaiter {
+  reqId: string;
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: number;
+}
 
 export interface ClientCallbacks {
   onLog: (line: string) => void;
@@ -270,6 +279,26 @@ export class RemoteClient {
   private lastCursorX: number = -1;
   private lastCursorY: number = -1;
   private pinnedPixelMap: image.PixelMap | null = null;
+  private connectSeq: number = 0;
+  private ptyDecoder: util.TextDecoder = createUtf8StreamDecoder();
+  private lastOpusHeadStr: string = '';
+  private uploadAckWaiters: Map<string, UploadAckWaiter> = new Map();
+
+  waitForUploadAck(transferId: string, reqId: string, timeoutMs: number = 5000): Promise<void> {
+    const prev = this.uploadAckWaiters.get(transferId);
+    if (prev) {
+      clearTimeout(prev.timer);
+      this.uploadAckWaiters.delete(transferId);
+      prev.reject(new Error('上传任务已被替换'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.uploadAckWaiters.delete(transferId);
+        reject(new Error('等待主机接收上传超时'));
+      }, timeoutMs);
+      this.uploadAckWaiters.set(transferId, { reqId, resolve, reject, timer });
+    });
+  }
 
   setDirectFrameListener(listener: ((pm: image.PixelMap, meta: ScreenFrameMeta) => void) | null): void {
     this.directFrameListener = listener;
@@ -593,7 +622,13 @@ export class RemoteClient {
   }
 
   private isAuthRejection(msg: string): boolean {
-    return msg.includes('配对码') || msg.includes('PIN') || msg.includes('拒绝') || msg.includes('认证');
+    return (
+      msg.includes('配对码') ||
+      msg.includes('PIN') ||
+      msg.includes('拒绝') ||
+      msg.includes('认证') ||
+      msg.includes('锁')
+    );
   }
 
   private async connectDirectWithFallback(
@@ -678,6 +713,7 @@ export class RemoteClient {
     fallbackUrl: string = ''
   ): Promise<void> {
     this.disconnect(false);
+    const mySeq = ++this.connectSeq;
     this.closed = false;
     this.wasAuthenticated = false;
     this.reconnectAttempt = 0;
@@ -699,7 +735,7 @@ export class RemoteClient {
 
     if (mode === 'direct') {
       const auth = await this.connectDirectWithFallback(wsUrl, pin, extraEndpoints, fallbackUrl, false);
-      if (this.closed) {
+      if (this.closed || mySeq !== this.connectSeq) {
         try {
           auth.ws.close();
         } catch {
@@ -713,7 +749,7 @@ export class RemoteClient {
 
     this.callbacks.onLog(`连接服务器: ${wsUrl}`);
     this.callbacks.onStatus('connecting', '正在查找设备并探测最优链路...');
-    await this.connectViaRelay(wsUrl, deviceId, pin);
+    await this.connectViaRelay(wsUrl, deviceId, pin, mySeq);
   }
 
   private openAndAuthWs(
@@ -862,7 +898,7 @@ export class RemoteClient {
           })
           .catch((err: Error) => {
             const msg = err?.message || `无法连接到 ${ep.wsUrl}`;
-            if (msg.includes('配对码') || msg.includes('PIN') || msg.includes('认证')) {
+            if (this.isAuthRejection(msg)) {
               authErrMsg = msg;
             } else {
               lastErrMsg = msg;
@@ -883,7 +919,12 @@ export class RemoteClient {
     });
   }
 
-  private connectViaRelay(relayWsUrl: string, deviceId: string, pin: string): Promise<void> {
+  private connectViaRelay(
+    relayWsUrl: string,
+    deviceId: string,
+    pin: string,
+    expectedSeq: number = this.connectSeq
+  ): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let relayAuthStarted = false;
@@ -961,7 +1002,7 @@ export class RemoteClient {
           if (endpoints.length > 0) {
             this.raceLanCandidates(endpoints, pin).then((winner) => {
               if (!winner) return;
-              if (!this.activeWs && !this.closed && !settled) {
+              if (!this.activeWs && !this.closed && !settled && expectedSeq === this.connectSeq) {
                 clearConnectTimer();
                 settled = true;
                 this.signalingWs = null;
@@ -1020,6 +1061,15 @@ export class RemoteClient {
           clearConnectTimer();
           settled = true;
           this.signalingWs = null;
+          if (this.closed || expectedSeq !== this.connectSeq) {
+            try {
+              ws.close();
+            } catch {
+              // Ignore
+            }
+            resolve();
+            return;
+          }
           const vc = jsonAsObject(msg['videoCapabilities']);
           const info: AuthOkInfo = {
             deviceId: jsonStr(msg, 'deviceId'),
@@ -1134,6 +1184,7 @@ export class RemoteClient {
 
   private async tryReconnectOnce(): Promise<void> {
     if (this.closed) return;
+    const mySeq = this.connectSeq;
     try {
       const wsUrl = toWsUrl(this.lastServerUrl);
       if (this.lastMode === 'direct') {
@@ -1144,7 +1195,7 @@ export class RemoteClient {
           this.lastFallbackUrl,
           true
         );
-        if (this.closed) {
+        if (this.closed || mySeq !== this.connectSeq) {
           try {
             auth.ws.close();
           } catch {
@@ -1154,7 +1205,7 @@ export class RemoteClient {
         }
         this.activateWs(auth.ws, auth.kind, auth.info);
       } else {
-        await this.connectViaRelay(wsUrl, this.lastDeviceId, this.lastPin);
+        await this.connectViaRelay(wsUrl, this.lastDeviceId, this.lastPin, mySeq);
       }
     } catch (err) {
       const msg = (err as Error)?.message || '';
@@ -1304,6 +1355,7 @@ export class RemoteClient {
   stopAudio(): void {
     TsnetClient.opusDestroy();
     this.opusHeadAb = undefined;
+    this.lastOpusHeadStr = '';
     const msg: OutMsgSimple = { type: MsgType.AUDIO_STOP };
     this.sendJson(msg);
   }
@@ -1380,6 +1432,7 @@ export class RemoteClient {
   }
 
   openPty(id: string, shell: string, cols: number, rows: number): void {
+    this.ptyDecoder = createUtf8StreamDecoder();
     const msg: OutMsgPtyOpen = {
       type: MsgType.PTY_OPEN,
       id,
@@ -1515,17 +1568,19 @@ export class RemoteClient {
     this.sendJson(msg);
   }
 
-  sendChat(text: string, sender: string = '鸿蒙端'): void {
+  sendChat(text: string, sender: string = '鸿蒙端'): string {
     const clean = text.trim();
-    if (!clean) return;
+    if (!clean) return '';
+    const id = `hm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const msg: OutMsgChatSend = {
       type: MsgType.CHAT_SEND,
-      id: `hm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id,
       sender,
       text: clean,
       ts: Date.now(),
     };
     this.sendJson(msg);
+    return id;
   }
 
   private handleControlMessage(msg: Record<string, Object>): void {
@@ -1601,7 +1656,18 @@ export class RemoteClient {
     }
 
     if (t === MsgType.FS_ERROR) {
-      this.callbacks.onFsError(jsonStr(msg, 'error', '文件操作失败'));
+      const errMsg = jsonStr(msg, 'error', '文件操作失败');
+      const reqId = jsonStr(msg, 'reqId');
+      if (reqId.length > 0) {
+        this.uploadAckWaiters.forEach((waiter, tid) => {
+          if (waiter.reqId === reqId) {
+            clearTimeout(waiter.timer);
+            this.uploadAckWaiters.delete(tid);
+            waiter.reject(new Error(errMsg));
+          }
+        });
+      }
+      this.callbacks.onFsError(errMsg);
       return;
     }
 
@@ -1637,6 +1703,19 @@ export class RemoteClient {
           jsonStr(msg, 'content'),
           jsonBool(msg, 'truncated', false)
         );
+      } else if (op === 'upload_ack') {
+        const tid = jsonStr(msg, 'transferId');
+        const waiter = this.uploadAckWaiters.get(tid);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.uploadAckWaiters.delete(tid);
+          if (jsonBool(msg, 'ok', true)) {
+            waiter.resolve();
+          } else {
+            waiter.reject(new Error(jsonStr(msg, 'error', '主机拒绝上传')));
+          }
+        }
+        return;
       } else {
         this.callbacks.onFsActionDone(op, jsonStr(msg, 'path'));
       }
@@ -1775,19 +1854,27 @@ export class RemoteClient {
       let pcm = env.payload;
       if (codec === 'opus') {
         const headStr = jsonStr(env.meta, 'head', '');
-        if (headStr.length > 0 && !this.opusHeadAb) {
+        if (headStr.length > 0 && headStr !== this.lastOpusHeadStr) {
           const headBytes = base64ToBytes(headStr);
           if (headBytes.byteLength >= 19) {
             const hab = new ArrayBuffer(headBytes.byteLength);
             new Uint8Array(hab).set(headBytes);
             this.opusHeadAb = hab;
+            this.lastOpusHeadStr = headStr;
+            TsnetClient.opusInit(sr, ch);
           }
+        }
+        if (env.payload.byteLength === 0) {
+          return;
         }
         const pktAb = new ArrayBuffer(env.payload.byteLength);
         new Uint8Array(pktAb).set(env.payload);
         pcm = TsnetClient.opusDecode(pktAb, sr, ch, this.opusHeadAb);
       } else if (codec === 'ima_adpcm') {
-        const frames = jsonNum(env.meta, 'frames', Math.max(0, env.payload.byteLength - ch * 4 + 1));
+        const defaultFrames = ch === 1
+          ? (env.payload.byteLength >= 4 ? 1 + (env.payload.byteLength - 4) * 2 : 0)
+          : Math.max(0, env.payload.byteLength - 7);
+        const frames = jsonNum(env.meta, 'frames', defaultFrames);
         pcm = decodeImaAdpcmToPcmBytes(env.payload, ch, frames);
       }
       if (pcm.byteLength > 0) {
@@ -1798,7 +1885,7 @@ export class RemoteClient {
 
     if (env.kind === FrameKind.PTY_OUT) {
       const id = jsonStr(env.meta, 'id');
-      const text = utf8Decode(env.payload, true);
+      const text = this.ptyDecoder.decodeToString(env.payload, { stream: true });
       this.callbacks.onPtyOutput(id, text);
       return;
     }
@@ -1904,6 +1991,8 @@ export class RemoteClient {
   }
 
   disconnect(userInitiated: boolean = true): void {
+    this.connectSeq += 1;
+    clearTimeout(this.clickTimer);
     if (userInitiated) {
       this.closed = true;
       this.wasAuthenticated = false;
@@ -1912,6 +2001,15 @@ export class RemoteClient {
         this.reconnectTimer = -1;
       }
     }
+    this.uploadAckWaiters.forEach((waiter) => {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('连接已关闭'));
+    });
+    this.uploadAckWaiters.clear();
+    this.ptyDecoder = createUtf8StreamDecoder();
+    TsnetClient.opusDestroy();
+    this.opusHeadAb = undefined;
+    this.lastOpusHeadStr = '';
     this.stopTelemetry();
     if (this.activeWs) {
       try {
@@ -1929,9 +2027,13 @@ export class RemoteClient {
       }
       this.signalingWs = null;
     }
+    const hadVideo = this.videoModeActive;
     this.pendingFrames = [];
     this.hasEmittedFirstFrame = false;
     this.videoModeActive = false;
+    if (hadVideo) {
+      this.callbacks.onVideoModeChange?.(false, 0);
+    }
     this.lastEmittedAspect = 0;
     this.lastCursorShapeId = -1;
     this.lastCursorX = -1;

@@ -7,8 +7,6 @@
 #include "screen_share.h"
 #include <hilog/log.h>
 #include <dlfcn.h>
-#include <signal.h>
-#include <ucontext.h>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -49,43 +47,7 @@ std::string EscapeJson(const std::string& input) {
     return out;
 }
 
-static struct sigaction g_prevSegv {};
-static void TempSegvHandler(int sig, siginfo_t* info, void* uctx) {
-    auto* uc = static_cast<ucontext_t*>(uctx);
-    uintptr_t pc = uc ? static_cast<uintptr_t>(uc->uc_mcontext.pc) : 0;
-    uintptr_t lr = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[30]) : 0;
-    uintptr_t x0 = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[0]) : 0;
-    uintptr_t x27 = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[27]) : 0;
-    uintptr_t x28 = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[28]) : 0;
-    Dl_info dpc {};
-    dladdr(reinterpret_cast<void*>(pc), &dpc);
-    uintptr_t pcOff = dpc.dli_fbase ? (pc - reinterpret_cast<uintptr_t>(dpc.dli_fbase)) : 0;
-    Dl_info dlr {};
-    dladdr(reinterpret_cast<void*>(lr), &dlr);
-    uintptr_t lrOff = dlr.dli_fbase ? (lr - reinterpret_cast<uintptr_t>(dlr.dli_fbase)) : 0;
-    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "RemoteDeckTs",
-        "SEGV addr=%{public}p pc=%{public}p(%{public}s+0x%{public}lx) lr=%{public}p(%{public}s+0x%{public}lx) x0=0x%{public}lx x27=0x%{public}lx x28=0x%{public}lx",
-        info ? info->si_addr : nullptr,
-        reinterpret_cast<void*>(pc), dpc.dli_fname ? dpc.dli_fname : "?", static_cast<unsigned long>(pcOff),
-        reinterpret_cast<void*>(lr), dlr.dli_fname ? dlr.dli_fname : "?", static_cast<unsigned long>(lrOff),
-        static_cast<unsigned long>(x0), static_cast<unsigned long>(x27), static_cast<unsigned long>(x28));
-    if (g_prevSegv.sa_flags & SA_SIGINFO) {
-        if (g_prevSegv.sa_sigaction) g_prevSegv.sa_sigaction(sig, info, uctx);
-    } else if (g_prevSegv.sa_handler && g_prevSegv.sa_handler != SIG_DFL && g_prevSegv.sa_handler != SIG_IGN) {
-        g_prevSegv.sa_handler(sig);
-    }
-    std::_Exit(1);
-}
-
 void* TryDlopen(const std::string& path, std::string& errors) {
-    static bool segvInstalled = false;
-    if (!segvInstalled) {
-        segvInstalled = true;
-        struct sigaction sa {};
-        sa.sa_sigaction = TempSegvHandler;
-        sa.sa_flags = SA_SIGINFO;
-        sigaction(SIGSEGV, &sa, &g_prevSegv);
-    }
     dlerror();
     void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -312,18 +274,32 @@ napi_value JsVideoDestroy(napi_env env, napi_callback_info /*info*/) {
 }
 
 napi_value JsShareStart(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t argc = 5;
+    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t port = 9603;
     int32_t width = 720;
     int32_t height = 1156;
     int32_t fps = 30;
+    std::string pin;
     if (argc >= 1 && args[0] != nullptr) napi_get_value_int32(env, args[0], &port);
     if (argc >= 2 && args[1] != nullptr) napi_get_value_int32(env, args[1], &width);
     if (argc >= 3 && args[2] != nullptr) napi_get_value_int32(env, args[2], &height);
     if (argc >= 4 && args[3] != nullptr) napi_get_value_int32(env, args[3], &fps);
-    bool ok = remotedeck::GetGlobalScreenShare().Start(port, width, height, fps);
+    if (argc >= 5 && args[4] != nullptr) {
+        napi_valuetype vt = napi_undefined;
+        if (napi_typeof(env, args[4], &vt) == napi_ok && vt == napi_string) {
+            size_t len = 0;
+            if (napi_get_value_string_utf8(env, args[4], nullptr, 0, &len) == napi_ok && len > 0) {
+                std::vector<char> tmp(len + 1, '\0');
+                size_t copied = 0;
+                if (napi_get_value_string_utf8(env, args[4], tmp.data(), len + 1, &copied) == napi_ok) {
+                    pin.assign(tmp.data(), copied);
+                }
+            }
+        }
+    }
+    bool ok = remotedeck::GetGlobalScreenShare().Start(port, width, height, fps, pin);
     napi_value out = nullptr;
     napi_get_boolean(env, ok, &out);
     return out;

@@ -65,6 +65,25 @@ export class TsnetBridge extends EventEmitter {
     });
     this.proc = proc;
 
+    proc.on('error', (err) => {
+      if (this.proc === proc) {
+        this.proc = null;
+        try { this.rl?.close(); } catch {}
+        this.rl = null;
+        this.#rejectPendingTunnels(err || new Error('tsnet process error'));
+        this.status = {
+          ...this.status,
+          enabled: false,
+          state: 'Error',
+          lastError: err?.message || 'tsnet spawn failed',
+          tailscaleIp: '',
+          authUrl: '',
+          peers: [],
+        };
+        this.emit('status', this.getStatus());
+      }
+    });
+
     const rl = readline.createInterface({ input: proc.stdout });
     this.rl = rl;
     rl.on('line', (line) => {
@@ -106,6 +125,7 @@ export class TsnetBridge extends EventEmitter {
         this.proc = null;
         this.rl?.close();
         this.rl = null;
+        this.#rejectPendingTunnels(new Error('tsnet process exited'));
         this.status = {
           ...this.status,
           enabled: false,
@@ -121,6 +141,14 @@ export class TsnetBridge extends EventEmitter {
     return true;
   }
 
+  #rejectPendingTunnels(err) {
+    for (const [reqId, entry] of this.pendingTunnels.entries()) {
+      clearTimeout(entry.timer);
+      this.pendingTunnels.delete(reqId);
+      entry.reject(err);
+    }
+  }
+
   #sendCmd(obj) {
     if (!this.proc?.stdin?.writable) return false;
     try {
@@ -131,7 +159,7 @@ export class TsnetBridge extends EventEmitter {
     }
   }
 
-  start({ stateDir, hostname, authKey = '', forwardPort = 9601 }) {
+  start({ stateDir, hostname, authKey = '', forwardPort = 9601, targetPort = 0 }) {
     if (!this.#ensureProcess()) return false;
     this.status = {
       ...this.status,
@@ -146,6 +174,7 @@ export class TsnetBridge extends EventEmitter {
       hostname,
       authKey,
       forwardPort,
+      targetPort: targetPort || forwardPort,
     });
   }
 
@@ -180,6 +209,7 @@ export class TsnetBridge extends EventEmitter {
   }
 
   stop() {
+    this.#rejectPendingTunnels(new Error('tsnet stopped'));
     if (this.proc) {
       this.#sendCmd({ op: 'stop' });
       try {

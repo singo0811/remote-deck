@@ -465,6 +465,17 @@ export function RemoteCanvas({
     transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', x, y, deltaY });
   };
 
+  const handleWheelRef = useRef(handleWheel);
+  handleWheelRef.current = handleWheel;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onNativeWheel = (ev) => handleWheelRef.current?.(ev);
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onNativeWheel);
+  }, []);
+
   // Desktop keyboard handler
   const handleKeyDown = (e) => {
     if (!canControl) return;
@@ -492,6 +503,18 @@ export function RemoteCanvas({
 
   useEffect(() => () => {
     clearLongTimer();
+    if (roiTimerRef.current) {
+      window.clearTimeout(roiTimerRef.current);
+      roiTimerRef.current = 0;
+    }
+    if (wheelTimerRef.current) {
+      window.clearTimeout(wheelTimerRef.current);
+      wheelTimerRef.current = 0;
+    }
+    if (momentumTimerRef.current) {
+      window.clearTimeout(momentumTimerRef.current);
+      momentumTimerRef.current = 0;
+    }
     if (moveFlushTimerRef.current) {
       window.clearTimeout(moveFlushTimerRef.current);
       moveFlushTimerRef.current = 0;
@@ -904,7 +927,24 @@ export function RemoteCanvas({
     PageUp: 0x21,
     PageDown: 0x22,
     Insert: 0x2d,
+    PrintScreen: 0x2c,
+    Pause: 0x13,
+    CapsLock: 0x14,
+    ContextMenu: 0x5d,
+    F1: 0x70,
+    F2: 0x71,
+    F3: 0x72,
+    F4: 0x73,
+    F5: 0x74,
+    F6: 0x75,
+    F7: 0x76,
+    F8: 0x77,
+    F9: 0x78,
+    F10: 0x79,
+    F11: 0x7a,
+    F12: 0x7b,
   };
+  const STANDALONE_MODIFIERS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
 
   const focusIme = (announce = true) => {
     const el = imeRef.current;
@@ -939,11 +979,23 @@ export function RemoteCanvas({
   const handleImeKeyDown = (e) => {
     if (!canControl) return;
     if (e.isComposing || composingRef.current || e.keyCode === 229) return;
+    if (STANDALONE_MODIFIERS.has(e.key)) {
+      const vk = eventToVk(e);
+      if (vk && !e.repeat) {
+        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code: e.code });
+      }
+      return;
+    }
     const hasMod = e.ctrlKey || e.altKey || e.metaKey;
     const specialVk = SPECIAL_KEY_VK[e.key];
     if (specialVk && !hasMod) {
       e.preventDefault();
-      transport?.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: specialVk });
+      transport?.sendJson({
+        type: MSG.INPUT_KEY,
+        action: 'tap',
+        vk: specialVk,
+        mods: { shift: Boolean(e.shiftKey) },
+      });
       return;
     }
     if (hasMod) {
@@ -953,6 +1005,14 @@ export function RemoteCanvas({
       sendHotkey(vk, { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey });
     }
     // Plain printable keys fall through to the `input` event (IME-safe).
+  };
+
+  const handleImeKeyUp = (e) => {
+    if (!canControl || !STANDALONE_MODIFIERS.has(e.key)) return;
+    const vk = eventToVk(e);
+    if (vk) {
+      transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code: e.code });
+    }
   };
 
   const sendTextToHost = (e) => {
@@ -1018,6 +1078,7 @@ export function RemoteCanvas({
           if (!composingRef.current) flushImeText();
         }}
         onKeyDown={handleImeKeyDown}
+        onKeyUp={handleImeKeyUp}
         onBlur={() => {
           composingRef.current = false;
           setDirectKeyboard(false);
@@ -1101,7 +1162,6 @@ export function RemoteCanvas({
             onMouseMove={handleMouseMove}
             onMouseDown={handleMouseDown}
             onMouseUp={handleMouseUp}
-            onWheel={handleWheel}
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
           />

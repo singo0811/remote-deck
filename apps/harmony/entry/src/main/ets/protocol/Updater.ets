@@ -4,7 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER } from './Protocol';
 
-export const CURRENT_VERSION: string = '1.2.12';
+export const CURRENT_VERSION: string = '1.2.13';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
 
 const HOT_CONFIG_PREFS = 'remotedeck_hot_config';
@@ -138,9 +138,14 @@ export async function getCachedDefaultServer(ctx: common.UIAbilityContext): Prom
   return srv.length > 0 ? srv : DEFAULT_SERVER;
 }
 
+function safeHttpsUrl(raw: string | undefined, fallback: string): string {
+  const s = (raw ?? '').trim().replace(/\/+$/, '');
+  return s.startsWith('https://') ? s : fallback;
+}
+
 function toHotConfig(manifest: HotManifestPayload | null | undefined, versionFallback: string): HotConfig | null {
   if (!manifest) return null;
-  const server = (manifest.defaultServer ?? DEFAULT_SERVER).trim().replace(/\/+$/, '') || DEFAULT_SERVER;
+  const server = safeHttpsUrl(manifest.defaultServer, DEFAULT_SERVER);
   return {
     version: (manifest.version ?? versionFallback).trim().replace(/^v/i, ''),
     defaultServer: server,
@@ -279,15 +284,16 @@ export async function checkHarmonyUpdate(
       if (hotCfg && ctx) {
         await saveHotConfig(ctx, hotCfg);
       }
-      const pageUrl = parsed.downloadPageUrl ?? '';
-      const releaseUrl = pageUrl.length > 0 ? pageUrl : (parsed.releaseUrl ?? fallbackReleaseUrl);
+      const pageUrl = safeHttpsUrl(parsed.downloadPageUrl, '');
+      const releaseUrl = pageUrl.length > 0 ? pageUrl : safeHttpsUrl(parsed.releaseUrl, fallbackReleaseUrl);
+      const downloadUrl = safeHttpsUrl(parsed.harmony?.url, releaseUrl);
       return {
         ok: true,
         currentVersion: current,
         latestVersion: latest,
         hasUpdate: compareSemver(latest, current) > 0,
         releaseUrl,
-        downloadUrl: parsed.harmony?.url ?? releaseUrl,
+        downloadUrl,
         assetName: parsed.harmony?.name ?? '',
         assetSize: parsed.harmony?.size ?? 0,
         notes: parsed.notes ?? '',
@@ -363,9 +369,10 @@ export async function checkHarmonyUpdate(
         }
       }
       let hotCfg: HotConfig | null = null;
-      if (hotAsset?.browser_download_url) {
+      const hotUrl = safeHttpsUrl(hotAsset?.browser_download_url, '');
+      if (hotUrl.length > 0) {
         try {
-          const hmRaw = await fetchJsonText(hotAsset.browser_download_url, 'application/json', 8000);
+          const hmRaw = await fetchJsonText(hotUrl, 'application/json', 8000);
           hotCfg = toHotConfig(JSON.parse(hmRaw) as HotManifestPayload, latest);
           if (hotCfg && ctx) {
             await saveHotConfig(ctx, hotCfg);
@@ -374,14 +381,14 @@ export async function checkHarmonyUpdate(
           // Best-effort hot-config sync
         }
       }
-      const releaseUrl = parsed.html_url ?? fallbackReleaseUrl;
+      const releaseUrl = safeHttpsUrl(parsed.html_url, fallbackReleaseUrl);
       return {
         ok: true,
         currentVersion: current,
         latestVersion: latest,
         hasUpdate: compareSemver(latest, current) > 0,
         releaseUrl,
-        downloadUrl: hapAsset?.browser_download_url ?? releaseUrl,
+        downloadUrl: safeHttpsUrl(hapAsset?.browser_download_url, releaseUrl),
         assetName: hapAsset?.name ?? '',
         assetSize: hapAsset?.size ?? 0,
         notes: parsed.body ?? '',

@@ -157,6 +157,7 @@ export class H264Player {
     const width = Number(meta?.width) || 0;
     const height = Number(meta?.height) || 0;
     const isKey = Boolean(meta?.key);
+    if (meta?.codecData && !isKey) return false;
     const streamCodec = meta?.codec === 'hevc' ? 'hevc' : 'h264';
     if (isKey && width > 0 && height > 0) {
       const codecStr = streamCodec === 'hevc'

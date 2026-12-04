@@ -31,6 +31,51 @@ export function findHdcBinary() {
   return exe;
 }
 
+function assertSafeCliToken(val, label = 'parameter') {
+  const s = String(val || '').trim();
+  if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return s;
+}
+
+export function validatePhoneTarget(host, port = 9603, { allowLoopbackAnyPort = true } = {}) {
+  const raw = String(host || '').trim();
+  if (!raw || /[\s/\\]/.test(raw)) {
+    throw new Error('无效的手机投屏地址');
+  }
+  const cleanHost = raw.replace(/^\[|\]$/g, '');
+  const p = Number(port) || 0;
+  if (!Number.isInteger(p) || p < 1 || p > 65535) {
+    throw new Error('无效的手机投屏端口');
+  }
+  const isLoopback = cleanHost === '127.0.0.1' || cleanHost === '::1' || cleanHost === 'localhost';
+  if (isLoopback) {
+    if (!allowLoopbackAnyPort && ![9603, 9604, 19603].includes(p)) {
+      throw new Error('仅允许连接手机投屏端口 (9603/9604/19603)');
+    }
+    return { host: cleanHost === 'localhost' ? '127.0.0.1' : cleanHost, port: p };
+  }
+  const m = cleanHost.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+      const isPrivate =
+        a === 10 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127);
+      if (isPrivate) {
+        if (![9603, 9604, 19603].includes(p)) {
+          throw new Error('仅允许连接手机投屏端口 (9603/9604/19603)');
+        }
+        return { host: cleanHost, port: p };
+      }
+    }
+  }
+  throw new Error('仅允许连接局域网或组网内网 IP 的手机投屏服务');
+}
+
 function findDevecocliRunner() {
   const candidates = [];
   if (process.env.DEVECO_CLI_JS) candidates.push(process.env.DEVECO_CLI_JS);
@@ -38,12 +83,17 @@ function findDevecocliRunner() {
     if (process.env.APPDATA) {
       candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deveco', 'deveco-cli', 'dist', 'cli.js'));
     }
+    for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+      if (existsSync(path.join(dir, 'devecocli.cmd')) || existsSync(path.join(dir, 'devecocli'))) {
+        candidates.push(path.join(dir, 'node_modules', '@deveco', 'deveco-cli', 'dist', 'cli.js'));
+      }
+    }
     candidates.push('D:\\Tools\\npm-global\\node_modules\\@deveco\\deveco-cli\\dist\\cli.js');
   }
   for (const p of candidates) {
-    if (p && existsSync(p)) return { cmd: process.execPath, prefixArgs: [p] };
+    if (p && existsSync(p)) return { cmd: process.execPath, prefixArgs: [p], isCmd: false };
   }
-  return { cmd: process.platform === 'win32' ? 'devecocli.cmd' : 'devecocli', prefixArgs: [] };
+  return { cmd: 'devecocli', prefixArgs: [], isCmd: process.platform === 'win32' };
 }
 
 export function parseJpegDimensions(buf) {
@@ -147,7 +197,7 @@ export async function listConnectedPhones() {
 export async function connectWirelessPhone(target) {
   const clean = String(target || '').trim();
   if (!clean) throw new Error('target address (ip:port) is required');
-  if (!/^[a-zA-Z0-9.:[\]-]+$/.test(clean)) {
+  if (clean.startsWith('-') || !/^[a-zA-Z0-9.:[\]-]+$/.test(clean)) {
     throw new Error('invalid wireless target address');
   }
   const out = await runHdc(['tconn', clean], 6000);
@@ -158,8 +208,7 @@ export async function connectWirelessPhone(target) {
 }
 
 export async function capturePhoneFrame(serial) {
-  const cleanSerial = String(serial || '').trim();
-  if (!cleanSerial) throw new Error('device serial is required');
+  const cleanSerial = assertSafeCliToken(serial, 'device serial');
   if (inflightFrames.has(cleanSerial)) {
     return inflightFrames.get(cleanSerial);
   }
@@ -193,8 +242,7 @@ export async function capturePhoneFrame(serial) {
 }
 
 export async function sendPhoneInput(serial, msg = {}) {
-  const cleanSerial = String(serial || '').trim();
-  if (!cleanSerial) throw new Error('device serial is required');
+  const cleanSerial = assertSafeCliToken(serial, 'device serial');
   const action = String(msg.action || 'tap');
 
   if (action === 'tap' || action === 'click' || action === 'doubleclick' || action === 'longclick') {
@@ -225,10 +273,17 @@ export async function sendPhoneInput(serial, msg = {}) {
   if (action === 'text') {
     const text = String(msg.text || '');
     if (!text) return { ok: true, action: 'text', length: 0 };
-    const { cmd, prefixArgs } = findDevecocliRunner();
+    if (/[\r\n\0]/.test(text) || text.startsWith('-')) {
+      throw new Error('文本内容包含非法控制字符或以 - 开头');
+    }
+    const { cmd, prefixArgs, isCmd } = findDevecocliRunner();
+    if (isCmd && /[&|<>^%"]/.test(text)) {
+      throw new Error('当前环境缺少 devecocli Node 入口，暂不支持特殊命令符号');
+    }
     await execFileAsync(cmd, [...prefixArgs, 'ui', 'text', text, '--device', cleanSerial], {
       timeout: 15000,
       windowsHide: true,
+      shell: isCmd,
     });
     return { ok: true, action: 'text', length: text.length };
   }
@@ -287,25 +342,31 @@ async function resolvePhoneShareTarget(serial, explicitHost, defaultPort = 9603)
   const hostSpec = String(explicitHost || '').trim();
   if (hostSpec) {
     const m = hostSpec.match(/^\[?([^\]]+)\]?:(\d+)$/);
-    if (m) return { host: m[1], port: Number(m[2]) || defaultPort };
-    return { host: hostSpec, port: defaultPort };
+    if (m) return validatePhoneTarget(m[1], Number(m[2]) || defaultPort);
+    return validatePhoneTarget(hostSpec, defaultPort);
   }
   const cleanSerial = String(serial || '').trim();
+  if (cleanSerial) assertSafeCliToken(cleanSerial, 'device serial');
   const ipMatch = cleanSerial.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/);
   if (ipMatch) {
-    return { host: ipMatch[1], port: defaultPort };
+    return validatePhoneTarget(ipMatch[1], defaultPort);
   }
   if (cleanSerial) {
     try {
-      await runHdc(['-t', cleanSerial, 'fport', 'tcp:19603', `tcp:${defaultPort}`], 3000);
-      return { host: '127.0.0.1', port: 19603 };
+      await runHdc(['-t', cleanSerial, 'fport', 'tcp:19603', 'tcp:9604'], 3000);
+      return { host: '127.0.0.1', port: 19603, viaUsbLoopback: true };
     } catch {
-      // Fall through to wlan0 IP probe if fport failed
+      try {
+        await runHdc(['-t', cleanSerial, 'fport', 'tcp:19603', `tcp:${defaultPort}`], 3000);
+        return { host: '127.0.0.1', port: 19603, viaUsbLoopback: false };
+      } catch {
+        // Fall through to wlan0 IP probe if fport failed
+      }
     }
     try {
       const ipOut = await runHdc(['-t', cleanSerial, 'shell', 'ip -4 addr show wlan0'], 2500);
       const m = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
-      if (m) return { host: m[1], port: defaultPort };
+      if (m) return validatePhoneTarget(m[1], defaultPort);
     } catch {
       // Ignore
     }
@@ -341,7 +402,7 @@ export function classifyPhoneStreamError(err) {
   return { waiting: false, code: 'stream_error', message: cleaned };
 }
 
-export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, onPacket, onError, onClose }) {
+export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, phonePin = '', onPacket, onError, onClose }) {
   const target = await resolvePhoneShareTarget(serial, host, port);
   if (!target) {
     const err = new Error('请在手机端开启投屏共享，或在高级选项中填写手机地址');
@@ -358,6 +419,7 @@ export async function connectPhoneH264Stream({ serial = '', host = '', port = 96
     let connected = false;
     let settled = false;
     let closed = false;
+    let checkedAuthHeader = false;
     const sock = net.createConnection({ host: target.host, port: target.port, noDelay: true });
 
     const closeHandle = () => {
@@ -386,14 +448,42 @@ export async function connectPhoneH264Stream({ serial = '', host = '', port = 96
     sock.on('connect', () => {
       connected = true;
       sock.setTimeout(0);
+      const cleanPin = String(phonePin || '').trim();
+      const shouldSendAuth = Boolean(cleanPin) || (!target.viaUsbLoopback && target.host !== '127.0.0.1' && target.host !== '::1');
+      if (shouldSendAuth) {
+        try {
+          sock.write(`RDPH1 ${cleanPin}\n`);
+        } catch {}
+      }
       if (!settled) {
         settled = true;
-        resolve({ target, close: closeHandle });
+        resolve({ target: { host: target.host, port: target.port }, close: closeHandle });
       }
     });
 
     sock.on('data', (chunk) => {
       try {
+        if (!checkedAuthHeader) {
+          state.buf = Buffer.concat([state.buf, Buffer.from(chunk)]);
+          if (state.buf.subarray(0, 8).toString('utf8') === 'RDPH_ERR') {
+            const nlIdx = state.buf.indexOf(10);
+            if (nlIdx < 0 && state.buf.length < 128) return;
+            const authErr = new Error('手机投屏需要验证访问密码，请在高级选项中填写手机端显示的访问密码');
+            authErr.phoneStatus = {
+              waiting: false,
+              code: 'phone_auth_required',
+              message: authErr.message,
+            };
+            if (!closed) onError?.(authErr);
+            sock.destroy();
+            return;
+          }
+          if (state.buf.length < 4 && 'RDPH_ERR'.startsWith(state.buf.toString('utf8'))) {
+            return;
+          }
+          checkedAuthHeader = true;
+          chunk = null;
+        }
         const pkts = decodePhoneStreamPackets(state, chunk);
         for (const pkt of pkts) {
           onPacket?.(pkt);

@@ -84,6 +84,7 @@ export class RemoteControllerClient extends EventEmitter {
     this.mode = deviceId && mode !== 'direct' ? 'relay' : mode;
     this.ws = null;
     this.authInfo = null;
+    this.connectPromise = null;
     this.reqSeq = 1;
     this.pendingFs = new Map();
     this.pendingClipboard = [];
@@ -97,9 +98,10 @@ export class RemoteControllerClient extends EventEmitter {
 
   async connect(timeoutMs = 10000) {
     if (this.connected) return this.authInfo;
+    if (this.connectPromise) return await this.connectPromise;
     this.disconnect();
 
-    return new Promise((resolve, reject) => {
+    this.connectPromise = new Promise((resolve, reject) => {
       let settled = false;
       const ws = new WebSocket(this.url);
       ws.binaryType = 'arraybuffer';
@@ -213,6 +215,12 @@ export class RemoteControllerClient extends EventEmitter {
         }
       });
     });
+
+    try {
+      return await this.connectPromise;
+    } finally {
+      this.connectPromise = null;
+    }
   }
 
   sendJson(obj) {
@@ -339,11 +347,16 @@ export class RemoteControllerClient extends EventEmitter {
   async getClipboard(timeoutMs = 5000) {
     await this.connect();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('读取剪贴板超时')), timeoutMs);
-      this.pendingClipboard.push({
+      const entry = {
         resolve: (d) => { clearTimeout(timer); resolve(d); },
         reject: (e) => { clearTimeout(timer); reject(e); },
-      });
+      };
+      const timer = setTimeout(() => {
+        const idx = this.pendingClipboard.indexOf(entry);
+        if (idx >= 0) this.pendingClipboard.splice(idx, 1);
+        reject(new Error('读取剪贴板超时'));
+      }, timeoutMs);
+      this.pendingClipboard.push(entry);
       this.sendJson({ type: MSG.CLIPBOARD_GET });
     });
   }
@@ -371,16 +384,28 @@ export class RemoteControllerClient extends EventEmitter {
 
   async execCommand(command, { shell = 'powershell', timeoutMs = 8000 } = {}) {
     await this.connect();
-    const id = `mcp-pty-${Date.now()}-${this.reqSeq++}`;
+    const seq = this.reqSeq++;
+    const id = `mcp-pty-${Date.now()}-${seq}`;
     let output = '';
-    const marker = `__RD_DONE_${this.reqSeq}__`;
+    const marker = `__RD_DONE_${seq}__`;
+    const sentinelCmd =
+      shell === 'powershell' || shell === 'pwsh'
+        ? `${command}; Write-Output ('__RD_' + 'DONE_${seq}__')\r\n`
+        : shell === 'cmd'
+          ? `${command} & echo __RD_^DONE_${seq}__\r\n`
+          : `${command}; printf '%s%s\\n' '__RD_' 'DONE_${seq}__'\r\n`;
     return new Promise((resolve) => {
+      let finished = false;
       let quietTimer = null;
       const done = () => {
+        if (finished) return;
+        finished = true;
         clearTimeout(hardTimer);
         clearTimeout(quietTimer);
+        clearTimeout(sendTimer);
         this.off('pty_output', onOut);
         this.off(MSG.PTY_EXIT, onExit);
+        this.off('close', done);
         try {
           this.sendJson({ type: MSG.PTY_CLOSE, id });
         } catch {}
@@ -400,10 +425,11 @@ export class RemoteControllerClient extends EventEmitter {
       const hardTimer = setTimeout(done, timeoutMs);
       this.on('pty_output', onOut);
       this.on(MSG.PTY_EXIT, onExit);
+      this.on('close', done);
       this.sendJson({ type: MSG.PTY_OPEN, id, cols: 120, rows: 30, shell });
-      setTimeout(() => {
+      const sendTimer = setTimeout(() => {
         try {
-          this.sendJson({ type: MSG.PTY_INPUT, id, data: `${command}; Write-Output "${marker}"\r\n` });
+          this.sendJson({ type: MSG.PTY_INPUT, id, data: sentinelCmd });
         } catch {
           done();
         }
@@ -412,6 +438,12 @@ export class RemoteControllerClient extends EventEmitter {
   }
 
   disconnect() {
+    for (const [, p] of this.pendingFs) p.reject(new Error('Connection closed'));
+    this.pendingFs.clear();
+    for (const cb of this.pendingClipboard) cb.reject(new Error('Connection closed'));
+    this.pendingClipboard = [];
+    for (const fw of this.frameWaiters) fw.reject(new Error('Connection closed'));
+    this.frameWaiters = [];
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;

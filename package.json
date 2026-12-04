@@ -1,6 +1,6 @@
 {
   "name": "remote-deck",
-  "version": "1.2.12",
+  "version": "1.2.13",
   "private": true,
   "type": "module",
   "description": "RemoteDeck: LAN + WAN remote desktop, terminal & file workspace with adaptive PC/Tablet/Phone UI.",

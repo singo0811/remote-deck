@@ -12,9 +12,12 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <sstream>
+#include <sys/time.h>
 #include <thread>
 #include <vector>
 
@@ -29,26 +32,57 @@
 namespace remotedeck {
 namespace {
 
+struct ClientConn {
+    int fd = -1;
+    bool isUsb = false;
+};
+
+int64_t NowMs() {
+    struct timeval tv{};
+    ::gettimeofday(&tv, nullptr);
+    return static_cast<int64_t>(tv.tv_sec) * 1000 + static_cast<int64_t>(tv.tv_usec) / 1000;
+}
+
+bool PinEquals(const std::string& a, const std::string& b) {
+    const size_t maxLen = std::max(a.size(), b.size());
+    unsigned char diff = a.size() == b.size() ? 0 : 1;
+    for (size_t i = 0; i < maxLen; i++) {
+        const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
+        const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0;
+}
+
 struct ShareImpl {
     std::mutex apiMu;
     std::mutex netMu;
+    std::mutex sendMu;
+    std::condition_variable sendCv;
 
     int listenFd = -1;
-    std::vector<int> clientFds;
+    int usbListenFd = -1;
+    std::vector<ClientConn> clients;
     std::vector<uint8_t> spsPps;
+    std::string pin;
+
+    std::deque<std::vector<uint8_t>> sendQueue;
+    size_t sendQueueBytes = 0;
 
     OH_AVCodec* encoder = nullptr;
     OHNativeWindow* encWindow = nullptr;
     OH_AVScreenCapture* capture = nullptr;
 
     std::thread acceptThread;
-    uint64_t generation = 0;
+    std::thread senderThread;
+    std::atomic<uint64_t> generation{0};
 
     std::atomic<bool> running{false};
     std::atomic<bool> capturing{false};
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> inPrivateScene{false};
     std::atomic<bool> keyFrameRequested{false};
+    std::atomic<bool> hasClients{false};
     std::atomic<uint64_t> frameCount{0};
     std::atomic<uint64_t> bytesSent{0};
 
@@ -63,6 +97,25 @@ struct ShareImpl {
 ShareImpl& S() {
     static ShareImpl inst;
     return inst;
+}
+
+void EnqueuePacket(ShareImpl& st, std::vector<uint8_t>&& pkt) {
+    std::lock_guard<std::mutex> lk(st.sendMu);
+    if (!st.running.load() || st.stopRequested.load() || !st.hasClients.load()) {
+        return;
+    }
+    while (!st.sendQueue.empty() &&
+           (st.sendQueue.size() >= 120 || st.sendQueueBytes + pkt.size() > 4 * 1024 * 1024)) {
+        const std::vector<uint8_t>& front = st.sendQueue.front();
+        if (front.size() > 4 && (front[4] == 0x00 || front[4] == 0x01)) {
+            st.keyFrameRequested.store(true);
+        }
+        st.sendQueueBytes = st.sendQueueBytes >= front.size() ? (st.sendQueueBytes - front.size()) : 0;
+        st.sendQueue.pop_front();
+    }
+    st.sendQueueBytes += pkt.size();
+    st.sendQueue.push_back(std::move(pkt));
+    st.sendCv.notify_one();
 }
 
 std::vector<uint8_t> FramePacket(uint8_t flags, uint16_t w, uint16_t h, int64_t ptsUs,
@@ -107,7 +160,7 @@ bool SendAllNonFatal(int fd, const uint8_t* data, size_t len) {
 void OnCaptureStateBridge(OH_AVScreenCapture* /*capture*/, OH_AVScreenCaptureStateCode stateCode, void* userData) {
     auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     ShareImpl& st = S();
-    if (st.generation != gen) return;
+    if (st.generation.load() != gen) return;
     switch (stateCode) {
         case OH_SCREEN_CAPTURE_STATE_STARTED:
             st.capturing.store(true);
@@ -164,7 +217,7 @@ void OnCaptureStateBridge(OH_AVScreenCapture* /*capture*/, OH_AVScreenCaptureSta
 void OnCaptureErrorBridge(OH_AVScreenCapture* /*capture*/, int32_t errorCode, void* userData) {
     auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     ShareImpl& st = S();
-    if (st.generation != gen) return;
+    if (st.generation.load() != gen) return;
     st.capturing.store(false);
     st.stopRequested.store(true);
     std::lock_guard<std::mutex> lk(st.netMu);
@@ -235,7 +288,8 @@ void OnCaptureDataBridge(OH_AVScreenCapture* /*capture*/, OH_AVBuffer* buffer,
     if (bufferType != OH_SCREEN_CAPTURE_BUFFERTYPE_AUDIO_INNER || buffer == nullptr) return;
     auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     ShareImpl& st = S();
-    if (!st.running.load() || st.generation != gen) return;
+    if (!st.running.load() || st.generation.load() != gen) return;
+    if (!st.hasClients.load()) return;
 
     OH_AVCodecBufferAttr attr{};
     if (OH_AVBuffer_GetBufferAttr(buffer, &attr) != AV_ERR_OK || attr.size < 8) return;
@@ -267,19 +321,8 @@ void OnCaptureDataBridge(OH_AVScreenCapture* /*capture*/, OH_AVBuffer* buffer,
         adpcm.size()
     );
 
-    std::lock_guard<std::mutex> lk(st.netMu);
-    if (st.clientFds.empty()) return;
-    std::vector<int> alive;
-    alive.reserve(st.clientFds.size());
-    for (int fd : st.clientFds) {
-        if (SendAllNonFatal(fd, pkt.data(), pkt.size())) {
-            alive.push_back(fd);
-            st.bytesSent.fetch_add(pkt.size());
-        } else {
-            ::close(fd);
-        }
-    }
-    st.clientFds.swap(alive);
+    if (!st.hasClients.load()) return;
+    EnqueuePacket(st, std::move(pkt));
 }
 
 std::string JsonEscape(const std::string& src) {
@@ -307,8 +350,9 @@ ScreenShareServer::~ScreenShareServer() {
 void ScreenShareServer::OnEncoderError(OH_AVCodec* /*codec*/, int32_t errorCode, void* userData) {
     auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     ShareImpl& st = S();
-    if (st.generation != gen) return;
+    if (st.generation.load() != gen) return;
     st.stopRequested.store(true);
+    st.sendCv.notify_all();
     std::lock_guard<std::mutex> lk(st.netMu);
     st.state = "error";
     st.lastError = "video encoder error " + std::to_string(errorCode);
@@ -318,7 +362,7 @@ void ScreenShareServer::OnEncoderStreamChanged(OH_AVCodec* /*codec*/, OH_AVForma
     if (format == nullptr) return;
     auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     ShareImpl& st = S();
-    if (st.generation != gen) return;
+    if (st.generation.load() != gen) return;
     int32_t nw = 0;
     int32_t nh = 0;
     OH_AVFormat_GetIntValue(format, OH_MD_KEY_WIDTH, &nw);
@@ -336,7 +380,7 @@ void ScreenShareServer::OnEncoderNeedInput(OH_AVCodec* /*codec*/, uint32_t /*ind
 void ScreenShareServer::OnEncoderNewOutput(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* buffer, void* userData) {
     auto gen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
     ShareImpl& st = S();
-    if (codec == nullptr || buffer == nullptr || !st.running.load() || st.generation != gen) {
+    if (codec == nullptr || buffer == nullptr || !st.running.load() || st.generation.load() != gen) {
         if (codec != nullptr) {
             OH_VideoEncoder_FreeOutputBuffer(codec, index);
         }
@@ -397,28 +441,17 @@ void ScreenShareServer::OnCaptureError(OH_AVScreenCapture* capture, int32_t erro
 
 void ScreenShareServer::BroadcastPacket(uint8_t flags, int64_t ptsUs, const uint8_t* data, size_t size) {
     ShareImpl& st = S();
-    std::vector<uint8_t> pkt = FramePacket(
-        flags,
-        static_cast<uint16_t>(st.width),
-        static_cast<uint16_t>(st.height),
-        ptsUs,
-        data,
-        size
-    );
-
-    std::lock_guard<std::mutex> lk(st.netMu);
-    if (st.clientFds.empty()) return;
-    std::vector<int> alive;
-    alive.reserve(st.clientFds.size());
-    for (int fd : st.clientFds) {
-        if (SendAllNonFatal(fd, pkt.data(), pkt.size())) {
-            alive.push_back(fd);
-            st.bytesSent.fetch_add(pkt.size());
-        } else {
-            ::close(fd);
-        }
+    if (!st.hasClients.load()) return;
+    uint16_t w = 0;
+    uint16_t h = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.netMu);
+        if (st.clients.empty()) return;
+        w = static_cast<uint16_t>(st.width);
+        h = static_cast<uint16_t>(st.height);
     }
-    st.clientFds.swap(alive);
+    std::vector<uint8_t> pkt = FramePacket(flags, w, h, ptsUs, data, size);
+    EnqueuePacket(st, std::move(pkt));
 }
 
 void ScreenShareServer::RequestKeyFrame() {
@@ -433,35 +466,88 @@ void ScreenShareServer::RequestKeyFrame() {
     }
 }
 
+void ScreenShareServer::SenderLoop(uint64_t expectedGen) {
+    ShareImpl& st = S();
+    while (true) {
+        std::vector<uint8_t> pkt;
+        {
+            std::unique_lock<std::mutex> lk(st.sendMu);
+            st.sendCv.wait(lk, [&st, expectedGen]() {
+                return !st.sendQueue.empty() ||
+                       !st.running.load() ||
+                       st.stopRequested.load() ||
+                       st.generation.load() != expectedGen;
+            });
+            if (!st.running.load() || st.stopRequested.load() || st.generation.load() != expectedGen) {
+                break;
+            }
+            if (st.sendQueue.empty()) continue;
+            pkt = std::move(st.sendQueue.front());
+            st.sendQueueBytes = st.sendQueueBytes >= pkt.size() ? (st.sendQueueBytes - pkt.size()) : 0;
+            st.sendQueue.pop_front();
+        }
+
+        std::vector<int> targetFds;
+        {
+            std::lock_guard<std::mutex> nlk(st.netMu);
+            targetFds.reserve(st.clients.size());
+            for (const ClientConn& c : st.clients) {
+                targetFds.push_back(c.fd);
+            }
+        }
+        if (targetFds.empty()) continue;
+
+        std::vector<int> deadFds;
+        for (int fd : targetFds) {
+            if (SendAllNonFatal(fd, pkt.data(), pkt.size())) {
+                st.bytesSent.fetch_add(pkt.size());
+            } else {
+                deadFds.push_back(fd);
+            }
+        }
+        if (!deadFds.empty()) {
+            std::lock_guard<std::mutex> nlk(st.netMu);
+            std::vector<ClientConn> alive;
+            alive.reserve(st.clients.size());
+            for (const ClientConn& c : st.clients) {
+                bool dead = false;
+                for (int dfd : deadFds) {
+                    if (c.fd == dfd) {
+                        dead = true;
+                        break;
+                    }
+                }
+                if (dead) {
+                    ::close(c.fd);
+                } else {
+                    alive.push_back(c);
+                }
+            }
+            st.clients.swap(alive);
+            st.hasClients.store(!st.clients.empty());
+        }
+    }
+}
+
 void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
     ShareImpl& st = S();
-    while (st.running.load() && !st.stopRequested.load() && st.generation == expectedGen) {
-        if (st.keyFrameRequested.exchange(false)) {
-            RequestKeyFrame();
-        }
-        int lfd = st.listenFd;
-        if (lfd < 0) break;
+    struct PendingClient {
+        int fd = -1;
+        int64_t deadlineMs = 0;
+        std::string buf;
+    };
+    std::vector<PendingClient> pending;
 
-        struct pollfd pfd{};
-        pfd.fd = lfd;
-        pfd.events = POLLIN;
-        int rc = ::poll(&pfd, 1, 100);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (rc == 0 || (pfd.revents & POLLIN) == 0) {
-            continue;
-        }
+    const int lfd = st.listenFd;
+    const int ufd = st.usbListenFd;
 
-        struct sockaddr_in peer{};
-        socklen_t peerLen = sizeof(peer);
-        int cfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&peer), &peerLen);
-        if (cfd < 0) {
-            continue;
-        }
+    auto promoteClient = [&](int cfd, bool isUsb) {
         int one = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct timeval sndTv{};
+        sndTv.tv_sec = 0;
+        sndTv.tv_usec = 250000;
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
 
         std::vector<uint8_t> initPkt;
         {
@@ -476,17 +562,161 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
                     st.spsPps.size()
                 );
             }
-            st.clientFds.push_back(cfd);
         }
         if (!initPkt.empty()) {
-            (void)SendAllNonFatal(cfd, initPkt.data(), initPkt.size());
+            if (!SendAllNonFatal(cfd, initPkt.data(), initPkt.size())) {
+                ::close(cfd);
+                return;
+            }
+            st.bytesSent.fetch_add(initPkt.size());
+        }
+        {
+            std::lock_guard<std::mutex> lk(st.netMu);
+            if (!st.running.load() || st.stopRequested.load() || st.generation.load() != expectedGen) {
+                ::close(cfd);
+                return;
+            }
+            st.clients.push_back(ClientConn{ cfd, isUsb });
+            st.hasClients.store(true);
         }
         RequestKeyFrame();
+    };
+
+    while (st.running.load() && !st.stopRequested.load() && st.generation.load() == expectedGen) {
+        if (st.keyFrameRequested.exchange(false)) {
+            RequestKeyFrame();
+        }
+        if (lfd < 0) break;
+
+        std::vector<struct pollfd> pfds;
+        pfds.reserve(2 + pending.size());
+        struct pollfd lpfd{};
+        lpfd.fd = lfd;
+        lpfd.events = POLLIN;
+        pfds.push_back(lpfd);
+
+        int usbIdx = -1;
+        if (ufd >= 0) {
+            usbIdx = static_cast<int>(pfds.size());
+            struct pollfd upfd{};
+            upfd.fd = ufd;
+            upfd.events = POLLIN;
+            pfds.push_back(upfd);
+        }
+
+        const int pendingStart = static_cast<int>(pfds.size());
+        for (const PendingClient& p : pending) {
+            struct pollfd ppfd{};
+            ppfd.fd = p.fd;
+            ppfd.events = POLLIN;
+            pfds.push_back(ppfd);
+        }
+
+        int rc = ::poll(pfds.data(), pfds.size(), 50);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!st.running.load() || st.stopRequested.load() || st.generation.load() != expectedGen) {
+            break;
+        }
+
+        if ((pfds[0].revents & POLLIN) != 0) {
+            struct sockaddr_in peer{};
+            socklen_t peerLen = sizeof(peer);
+            int cfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&peer), &peerLen);
+            if (cfd >= 0) {
+                if (pending.size() >= 16) {
+                    ::close(cfd);
+                } else {
+                    pending.push_back(PendingClient{ cfd, NowMs() + 3000, "" });
+                }
+            }
+        }
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+
+        if (usbIdx >= 0 && (pfds[usbIdx].revents & POLLIN) != 0) {
+            struct sockaddr_in peer{};
+            socklen_t peerLen = sizeof(peer);
+            int cfd = ::accept(ufd, reinterpret_cast<struct sockaddr*>(&peer), &peerLen);
+            if (cfd >= 0) {
+                promoteClient(cfd, true);
+            }
+        }
+
+        if (!pending.empty()) {
+            const int64_t now = NowMs();
+            std::vector<PendingClient> nextPending;
+            nextPending.reserve(pending.size());
+            for (size_t i = 0; i < pending.size(); i++) {
+                PendingClient& p = pending[i];
+                const short rev = (pendingStart + static_cast<int>(i) < static_cast<int>(pfds.size()))
+                    ? pfds[pendingStart + i].revents
+                    : 0;
+                bool done = false;
+                if ((rev & (POLLIN | POLLERR | POLLHUP)) != 0) {
+                    char tmp[160];
+                    ssize_t n = ::recv(p.fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+                    if (n == 0) {
+                        ::close(p.fd);
+                        done = true;
+                    } else if (n < 0) {
+                        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            ::close(p.fd);
+                            done = true;
+                        }
+                    } else {
+                        p.buf.append(tmp, static_cast<size_t>(n));
+                        if (p.buf.size() > 128) {
+                            ::close(p.fd);
+                            done = true;
+                        } else {
+                            const size_t nl = p.buf.find('\n');
+                            if (nl != std::string::npos) {
+                                std::string line = p.buf.substr(0, nl);
+                                if (!line.empty() && line.back() == '\r') {
+                                    line.pop_back();
+                                }
+                                std::string expectedPin;
+                                {
+                                    std::lock_guard<std::mutex> lk(st.netMu);
+                                    expectedPin = st.pin;
+                                }
+                                const bool ok =
+                                    (line.rfind("RDPH1 ", 0) == 0 && PinEquals(line.substr(6), expectedPin)) ||
+                                    (expectedPin.empty() && line == "RDPH1");
+                                if (ok) {
+                                    promoteClient(p.fd, false);
+                                } else {
+                                    ::close(p.fd);
+                                }
+                                done = true;
+                            }
+                        }
+                    }
+                }
+                if (!done) {
+                    if (now >= p.deadlineMs) {
+                        ::close(p.fd);
+                    } else {
+                        nextPending.push_back(std::move(p));
+                    }
+                }
+            }
+            pending.swap(nextPending);
+        }
     }
 
-    if (st.stopRequested.load() && st.running.load() && st.generation == expectedGen) {
+    for (const PendingClient& p : pending) {
+        if (p.fd >= 0) ::close(p.fd);
+    }
+
+    if (st.stopRequested.load() && st.running.load() && st.generation.load() == expectedGen) {
+        st.sendCv.notify_all();
         std::lock_guard<std::mutex> lk(st.apiMu);
-        if (st.generation == expectedGen) {
+        if (st.generation.load() == expectedGen) {
             st.running.store(false);
             st.capturing.store(false);
             ReleaseHardwareLocked();
@@ -495,13 +725,12 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
     }
 }
 
-bool ScreenShareServer::Start(int32_t port, int32_t width, int32_t height, int32_t fps) {
+bool ScreenShareServer::Start(int32_t port, int32_t width, int32_t height, int32_t fps, const std::string& pin) {
     Stop();
     ShareImpl& st = S();
     std::lock_guard<std::mutex> lk(st.apiMu);
 
-    st.generation += 1;
-    const uint64_t gen = st.generation;
+    const uint64_t gen = st.generation.fetch_add(1) + 1;
 
     int32_t w = std::max(128, std::min(1920, width));
     int32_t h = std::max(128, std::min(2560, height));
@@ -518,11 +747,18 @@ bool ScreenShareServer::Start(int32_t port, int32_t width, int32_t height, int32
     st.bytesSent.store(0);
     st.stopRequested.store(false);
     st.capturing.store(false);
+    st.hasClients.store(false);
     {
         std::lock_guard<std::mutex> nlk(st.netMu);
         st.spsPps.clear();
+        st.pin = pin;
         st.state = "starting";
         st.lastError.clear();
+    }
+    {
+        std::lock_guard<std::mutex> slk(st.sendMu);
+        st.sendQueue.clear();
+        st.sendQueueBytes = 0;
     }
 
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -546,6 +782,21 @@ bool ScreenShareServer::Start(int32_t port, int32_t width, int32_t height, int32
         return false;
     }
     st.listenFd = lfd;
+
+    int ufd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (ufd >= 0) {
+        int uReuse = 1;
+        ::setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &uReuse, sizeof(uReuse));
+        struct sockaddr_in uaddr{};
+        uaddr.sin_family = AF_INET;
+        uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        uaddr.sin_port = htons(static_cast<uint16_t>(targetPort + 1));
+        if (::bind(ufd, reinterpret_cast<struct sockaddr*>(&uaddr), sizeof(uaddr)) == 0 && ::listen(ufd, 4) == 0) {
+            st.usbListenFd = ufd;
+        } else {
+            ::close(ufd);
+        }
+    }
 
     OH_AVCodec* enc = OH_VideoEncoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
     if (enc == nullptr) {
@@ -696,6 +947,7 @@ bool ScreenShareServer::Start(int32_t port, int32_t width, int32_t height, int32
         return false;
     }
 
+    st.senderThread = std::thread([this, gen]() { SenderLoop(gen); });
     st.acceptThread = std::thread([this, gen]() { AcceptLoop(gen); });
     return true;
 }
@@ -720,16 +972,30 @@ void ScreenShareServer::ReleaseHardwareLocked() {
         ::close(st.listenFd);
         st.listenFd = -1;
     }
+    if (st.usbListenFd >= 0) {
+        ::close(st.usbListenFd);
+        st.usbListenFd = -1;
+    }
 }
 
 void ScreenShareServer::CloseAllClientsLocked() {
     ShareImpl& st = S();
-    std::lock_guard<std::mutex> nlk(st.netMu);
-    for (int fd : st.clientFds) {
-        ::close(fd);
+    st.hasClients.store(false);
+    {
+        std::lock_guard<std::mutex> nlk(st.netMu);
+        for (const ClientConn& c : st.clients) {
+            if (c.fd >= 0) {
+                ::close(c.fd);
+            }
+        }
+        st.clients.clear();
+        st.spsPps.clear();
     }
-    st.clientFds.clear();
-    st.spsPps.clear();
+    {
+        std::lock_guard<std::mutex> slk(st.sendMu);
+        st.sendQueue.clear();
+        st.sendQueueBytes = 0;
+    }
 }
 
 bool ScreenShareServer::Resize(int32_t width, int32_t height) {
@@ -754,24 +1020,34 @@ bool ScreenShareServer::Resize(int32_t width, int32_t height) {
 
 void ScreenShareServer::Stop() {
     ShareImpl& st = S();
-    std::thread toJoin;
+    std::thread toJoinAccept;
+    std::thread toJoinSender;
     {
         std::lock_guard<std::mutex> lk(st.apiMu);
-        st.generation += 1;
+        st.generation.fetch_add(1);
         st.running.store(false);
         st.capturing.store(false);
         st.stopRequested.store(true);
+        st.hasClients.store(false);
         if (st.listenFd >= 0) {
             ::shutdown(st.listenFd, SHUT_RDWR);
-            ::close(st.listenFd);
-            st.listenFd = -1;
+        }
+        if (st.usbListenFd >= 0) {
+            ::shutdown(st.usbListenFd, SHUT_RDWR);
         }
         if (st.acceptThread.joinable()) {
-            toJoin = std::move(st.acceptThread);
+            toJoinAccept = std::move(st.acceptThread);
+        }
+        if (st.senderThread.joinable()) {
+            toJoinSender = std::move(st.senderThread);
         }
     }
-    if (toJoin.joinable() && toJoin.get_id() != std::this_thread::get_id()) {
-        toJoin.join();
+    st.sendCv.notify_all();
+    if (toJoinAccept.joinable() && toJoinAccept.get_id() != std::this_thread::get_id()) {
+        toJoinAccept.join();
+    }
+    if (toJoinSender.joinable() && toJoinSender.get_id() != std::this_thread::get_id()) {
+        toJoinSender.join();
     }
     std::lock_guard<std::mutex> lk(st.apiMu);
     ReleaseHardwareLocked();
@@ -793,9 +1069,10 @@ std::string ScreenShareServer::GetStatusJson() {
         << ",\"width\":" << st.width
         << ",\"height\":" << st.height
         << ",\"fps\":" << st.fps
-        << ",\"clients\":" << st.clientFds.size()
+        << ",\"clients\":" << st.clients.size()
         << ",\"frames\":" << st.frameCount.load()
         << ",\"bytesSent\":" << st.bytesSent.load()
+        << ",\"pin\":\"" << JsonEscape(st.pin) << "\""
         << ",\"lastError\":\"" << JsonEscape(st.lastError) << "\"}";
     return oss.str();
 }

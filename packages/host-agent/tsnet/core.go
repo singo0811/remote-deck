@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/client/local"
@@ -78,8 +79,9 @@ type StatusSnapshot struct {
 }
 
 type tunnelEntry struct {
-	ln   net.Listener
-	port int
+	ln       net.Listener
+	port     int
+	lastUsed atomic.Int64
 }
 
 type Manager struct {
@@ -89,13 +91,15 @@ type Manager struct {
 	enabled     bool
 	stateDir    string
 	hostname    string
+	lastAuthKey string
 	forwardPort int
+	targetPort  int
 	state       string
 	tailscaleIP string
 	authURL     string
 	lastError   string
 	peers       []PeerInfo
-	tunnels     map[string]tunnelEntry
+	tunnels     map[string]*tunnelEntry
 	recentLogs  []string
 	onChange    func(StatusSnapshot)
 }
@@ -134,7 +138,7 @@ func NewManager(onChange func(StatusSnapshot)) *Manager {
 	return &Manager{
 		state:    "Stopped",
 		peers:    []PeerInfo{},
-		tunnels:  make(map[string]tunnelEntry),
+		tunnels:  make(map[string]*tunnelEntry),
 		onChange: onChange,
 	}
 }
@@ -169,8 +173,16 @@ func (m *Manager) emitChange() {
 }
 
 func (m *Manager) Start(stateDir, hostname, authKey string, forwardPort int) error {
+	return m.StartWithPorts(stateDir, hostname, authKey, forwardPort, forwardPort)
+}
+
+func (m *Manager) StartWithPorts(stateDir, hostname, authKey string, listenPort, targetPort int) error {
+	if targetPort <= 0 {
+		targetPort = listenPort
+	}
+	cleanKey := strings.TrimSpace(authKey)
 	m.mu.Lock()
-	if m.srv != nil && m.enabled && m.stateDir == stateDir && m.hostname == hostname && m.forwardPort == forwardPort {
+	if m.srv != nil && m.enabled && m.stateDir == stateDir && m.hostname == hostname && m.forwardPort == listenPort && m.targetPort == targetPort && (cleanKey == "" || m.lastAuthKey == cleanKey) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -197,7 +209,9 @@ func (m *Manager) Start(stateDir, hostname, authKey string, forwardPort int) err
 	m.enabled = true
 	m.stateDir = stateDir
 	m.hostname = hostname
-	m.forwardPort = forwardPort
+	m.lastAuthKey = cleanKey
+	m.forwardPort = listenPort
+	m.targetPort = targetPort
 	m.state = "Starting"
 	m.tailscaleIP = ""
 	m.authURL = ""
@@ -207,7 +221,7 @@ func (m *Manager) Start(stateDir, hostname, authKey string, forwardPort int) err
 	srv := &tsnet.Server{
 		Dir:      stateDir,
 		Hostname: hostname,
-		AuthKey:  strings.TrimSpace(authKey),
+		AuthKey:  cleanKey,
 		UserLogf: func(format string, args ...any) {
 			msg := fmt.Sprintf(format, args...)
 			m.appendLog("user", msg)
@@ -233,7 +247,7 @@ func (m *Manager) Start(stateDir, hostname, authKey string, forwardPort int) err
 	m.mu.Unlock()
 	m.emitChange()
 
-	go m.runLifecycle(ctx, srv, forwardPort)
+	go m.runLifecycle(ctx, srv, listenPort, targetPort)
 	return nil
 }
 
@@ -271,7 +285,7 @@ func ensureSandboxDirs(stateDir string) {
 	}
 }
 
-func (m *Manager) runLifecycle(ctx context.Context, srv *tsnet.Server, forwardPort int) {
+func (m *Manager) runLifecycle(ctx context.Context, srv *tsnet.Server, listenPort, targetPort int) {
 	defer func() {
 		if r := recover(); r != nil {
 			m.mu.Lock()
@@ -351,8 +365,8 @@ func (m *Manager) runLifecycle(ctx context.Context, srv *tsnet.Server, forwardPo
 		}
 	}()
 
-	if forwardPort > 0 {
-		go m.runForwarder(ctx, srv, forwardPort)
+	if listenPort > 0 && targetPort > 0 {
+		go m.runForwarder(ctx, srv, listenPort, targetPort)
 	}
 
 	ticker := time.NewTicker(4 * time.Second)
@@ -478,12 +492,12 @@ func peersEqual(a, b []PeerInfo) bool {
 	return true
 }
 
-func (m *Manager) runForwarder(ctx context.Context, srv *tsnet.Server, targetPort int) {
-	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", targetPort))
+func (m *Manager) runForwarder(ctx context.Context, srv *tsnet.Server, listenPort, targetPort int) {
+	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", listenPort))
 	if err != nil {
 		m.mu.Lock()
 		if m.srv == srv {
-			m.lastError = fmt.Sprintf("listen :%d: %v", targetPort, err)
+			m.lastError = fmt.Sprintf("listen :%d: %v", listenPort, err)
 		}
 		m.mu.Unlock()
 		m.emitChange()
@@ -525,6 +539,7 @@ func (m *Manager) OpenTunnel(targetIP string, targetPort int) (int, error) {
 	}
 	key := net.JoinHostPort(targetIP, strconv.Itoa(targetPort))
 	if existing, ok := m.tunnels[key]; ok {
+		existing.lastUsed.Store(time.Now().Unix())
 		m.mu.Unlock()
 		return existing.port, nil
 	}
@@ -548,11 +563,39 @@ func (m *Manager) OpenTunnel(targetIP string, targetPort int) (int, error) {
 		return 0, errors.New("tsnet closed")
 	}
 	if existing, ok := m.tunnels[key]; ok {
+		existing.lastUsed.Store(time.Now().Unix())
 		m.mu.Unlock()
 		_ = ln.Close()
 		return existing.port, nil
 	}
-	m.tunnels[key] = tunnelEntry{ln: ln, port: port}
+	if len(m.tunnels) >= 16 {
+		nowSec := time.Now().Unix()
+		for k, e := range m.tunnels {
+			if nowSec-e.lastUsed.Load() > 600 {
+				_ = e.ln.Close()
+				delete(m.tunnels, k)
+			}
+		}
+		for len(m.tunnels) >= 16 {
+			var oldestKey string
+			var oldestTs int64 = 1<<62 - 1
+			for k, e := range m.tunnels {
+				ts := e.lastUsed.Load()
+				if ts < oldestTs {
+					oldestTs = ts
+					oldestKey = k
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			_ = m.tunnels[oldestKey].ln.Close()
+			delete(m.tunnels, oldestKey)
+		}
+	}
+	entry := &tunnelEntry{ln: ln, port: port}
+	entry.lastUsed.Store(time.Now().Unix())
+	m.tunnels[key] = entry
 	m.mu.Unlock()
 
 	go func() {
@@ -562,6 +605,7 @@ func (m *Manager) OpenTunnel(targetIP string, targetPort int) (int, error) {
 			if err != nil {
 				return
 			}
+			entry.lastUsed.Store(time.Now().Unix())
 			go func(c net.Conn) {
 				defer c.Close()
 				dctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -635,9 +679,15 @@ func proxyBiDir(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
 		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = dst.Close()
+		}
 		done <- struct{}{}
 	}
 	go cp(a, b)
 	go cp(b, a)
+	<-done
 	<-done
 }

@@ -110,7 +110,7 @@ test('v1.2.12 web bundle updates SW cache version, Tailscale logout UI, password
   const css = await fs.readFile(path.join(distDir, 'app.css'), 'utf8');
   const sw = await fs.readFile(path.join(distDir, 'sw.js'), 'utf8');
 
-  assert.ok(sw.includes('remotedeck-shell-v2'), 'dist/sw.js must bump cache name to remotedeck-shell-v2');
+  assert.ok(sw.includes('remotedeck-shell-v5'), 'dist/sw.js must bump cache name to remotedeck-shell-v5');
   assert.match(sw, /script|\.js/i, 'dist/sw.js must handle script/JS assets');
   assert.match(sw, /style|\.css/i, 'dist/sw.js must handle style/CSS assets');
   assert.equal(js.includes("'1.2.2'") || js.includes('"1.2.2"'), false, 'dist/app.js must not hardcode stale 1.2.2 version');
@@ -118,4 +118,16 @@ test('v1.2.12 web bundle updates SW cache version, Tailscale logout UI, password
   assert.ok(css.includes('.form-two-col'), 'dist/app.css must include .form-two-col');
   assert.ok(css.includes('.tab-pills'), 'dist/app.css must include .tab-pills');
   assert.match(css, /\.device-actions\s*\{[^}]*flex-wrap:\s*wrap/, 'dist/app.css must allow .device-actions to wrap');
+});
+
+test('v1.2.13 web bundle hardens SW query caching and PhoneMirrorPane phoneDims/phonePin', async () => {
+  const js = await fs.readFile(path.join(distDir, 'app.js'), 'utf8');
+  const decodedJs = js.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const sw = await fs.readFile(path.join(distDir, 'sw.js'), 'utf8');
+
+  assert.ok(sw.includes('remotedeck-shell-v5'), 'dist/sw.js must use remotedeck-shell-v5');
+  assert.ok(sw.includes('!url.search'), 'dist/sw.js must skip caching responses with query parameters');
+  assert.ok(decodedJs.includes('phonePin'), 'dist/app.js must support phonePin wireless mirroring auth');
+  assert.ok(decodedJs.includes('无线投屏访问密码'), 'dist/app.js must display wireless phonePin input prompt');
+  assert.ok(decodedJs.includes('width') && decodedJs.includes('height'), 'dist/app.js must track phone dimensions');
 });

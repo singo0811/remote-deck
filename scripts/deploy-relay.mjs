@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSafeReleaseTag } from '../packages/shared/src/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -23,6 +24,7 @@ function parseArgs(argv) {
     appDir: process.env.RELAY_APP_DIR || '/opt/remotedeck-relay',
     domain: process.env.RELAY_DOMAIN || '',
     service: process.env.RELAY_SERVICE || 'remotedeck-relay',
+    healthPort: Number(process.env.RELAY_HEALTH_PORT || 19600),
     skipCode: false,
     skipAssets: false,
   };
@@ -33,6 +35,7 @@ function parseArgs(argv) {
     else if (a === '--key' && argv[i + 1]) opts.key = argv[++i];
     else if (a === '--app-dir' && argv[i + 1]) opts.appDir = argv[++i];
     else if (a === '--domain' && argv[i + 1]) opts.domain = argv[++i];
+    else if (a === '--health-port' && argv[i + 1]) opts.healthPort = Number(argv[++i]) || 19600;
     else if (a === '--skip-code') opts.skipCode = true;
     else if (a === '--skip-assets') opts.skipAssets = true;
   }
@@ -45,6 +48,10 @@ function buildSshBaseArgs(opts) {
     args.push('-i', opts.key);
   }
   return args;
+}
+
+function shQuote(val) {
+  return `'${String(val || '').replace(/'/g, `'\\''`)}'`;
 }
 
 function sleepSync(ms) {
@@ -130,7 +137,10 @@ async function main() {
         throw new Error('hot-manifest.json missing version');
       }
       tag = `v${version}`;
-      const candidateAssets = [
+      if (!isSafeReleaseTag(tag)) {
+        throw new Error(`Invalid release tag: ${tag}`);
+      }
+      const requiredAssets = [
         'hot-manifest.json',
         'SHA256SUMS.txt',
         manifest.windowsExeAsset,
@@ -138,11 +148,12 @@ async function main() {
         manifest.harmonyAsset,
       ].filter(Boolean);
 
-      for (const name of candidateAssets) {
+      for (const name of requiredAssets) {
         const rel = path.posix.join('dist/installers', String(name));
-        if (existsSync(path.join(repoRoot, rel))) {
-          uploadRels.push(rel);
+        if (!existsSync(path.join(repoRoot, rel))) {
+          throw new Error(`Declared release asset missing in dist/installers: ${name}`);
         }
+        uploadRels.push(rel);
       }
       if (uploadRels.length === 0) {
         throw new Error('No release assets found in dist/installers to sync.');
@@ -150,17 +161,25 @@ async function main() {
       remoteReleaseDir = `${appDir}/data/releases/${tag}`;
     }
 
+    const qApp = shQuote(opts.appDir);
+    const qService = shQuote(opts.service);
+    const qTar = shQuote(`/tmp/${remoteTarName}`);
+    const qRelDir = shQuote(remoteReleaseDir);
+    const healthPort = Number.isInteger(opts.healthPort) && opts.healthPort > 0 && opts.healthPort <= 65535
+      ? opts.healthPort
+      : 19600;
+
     if (!opts.skipAssets) {
       const prepDirs = [
-        `"${appDir}/data/releases"`,
-        `"${remoteReleaseDir}"`,
+        shQuote(`${opts.appDir}/data/releases`),
+        qRelDir,
       ];
       if (!opts.skipCode) {
         prepDirs.push(
-          `"${appDir}/packages/relay-server/src"`,
-          `"${appDir}/packages/shared/src"`,
-          `"${appDir}/node_modules/@remote-deck/shared/src"`,
-          `"${appDir}/apps/web/dist"`,
+          shQuote(`${opts.appDir}/packages/relay-server/src`),
+          shQuote(`${opts.appDir}/packages/shared/src`),
+          shQuote(`${opts.appDir}/node_modules/@remote-deck/shared/src`),
+          shQuote(`${opts.appDir}/apps/web/dist`),
         );
       }
       runTool(
@@ -190,21 +209,21 @@ async function main() {
     const finalCmds = [];
     if (!opts.skipCode) {
       finalCmds.push(
-        `install -d -m 0755 "${appDir}/packages/relay-server/src" "${appDir}/packages/shared/src" "${appDir}/node_modules/@remote-deck/shared/src" "${appDir}/apps/web/dist"`,
-        `tar -xzf "/tmp/${remoteTarName}" -C "${appDir}"`,
-        `rm -f "/tmp/${remoteTarName}"`,
-        `cp -a "${appDir}/packages/shared/." "${appDir}/node_modules/@remote-deck/shared/"`,
-        `systemctl restart "${opts.service}"`,
+        `install -d -m 0755 ${shQuote(`${opts.appDir}/packages/relay-server/src`)} ${shQuote(`${opts.appDir}/packages/shared/src`)} ${shQuote(`${opts.appDir}/node_modules/@remote-deck/shared/src`)} ${shQuote(`${opts.appDir}/apps/web/dist`)}`,
+        `tar -xzf ${qTar} -C ${qApp}`,
+        `rm -f ${qTar}`,
+        `if [ ! -L ${shQuote(`${opts.appDir}/node_modules/@remote-deck/shared`)} ]; then cp -a ${shQuote(`${opts.appDir}/packages/shared/.`)} ${shQuote(`${opts.appDir}/node_modules/@remote-deck/shared/`)}; fi`,
+        `systemctl restart ${qService}`,
         'sleep 2',
-        `systemctl is-active "${opts.service}"`,
-        'curl -fsS "http://127.0.0.1:19600/api/health"',
+        `systemctl is-active ${qService}`,
+        `curl -fsS ${shQuote(`http://127.0.0.1:${healthPort}/api/health`)}`,
       );
     }
     if (!opts.skipAssets) {
       finalCmds.push(
-        `cp -f "${remoteReleaseDir}/hot-manifest.json" "${appDir}/data/releases/hot-manifest.json"`,
-        `chmod 644 "${remoteReleaseDir}"/* "${appDir}/data/releases/hot-manifest.json"`,
-        `curl -fsS "http://127.0.0.1:19600/api/updates/latest" | head -c 500`,
+        `cp -f ${shQuote(`${remoteReleaseDir}/hot-manifest.json`)} ${shQuote(`${opts.appDir}/data/releases/hot-manifest.json`)}`,
+        `chmod 644 ${qRelDir}/* ${shQuote(`${opts.appDir}/data/releases/hot-manifest.json`)}`,
+        `curl -fsS ${shQuote(`http://127.0.0.1:${healthPort}/api/updates/latest`)} | head -c 500`,
       );
     }
 

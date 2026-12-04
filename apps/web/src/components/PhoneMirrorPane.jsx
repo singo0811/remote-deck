@@ -56,7 +56,12 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const [phoneDims, setPhoneDims] = useState({ width: 1320, height: 2120 });
   const [videoDims, setVideoDims] = useState({ width: 0, height: 0 });
   const [debouncedDirectHost, setDebouncedDirectHost] = useState(directHost);
-  const [frameUrl, setFrameUrl] = useState('');
+  const [phonePin, setPhonePin] = useState('');
+  const [debouncedPhonePin, setDebouncedPhonePin] = useState('');
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedPhonePin(phonePin.trim()), 350);
+    return () => window.clearTimeout(t);
+  }, [phonePin]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
 
@@ -343,6 +348,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         serial: selectedSerial,
         host: debouncedDirectHost.trim(),
         port: 9603,
+        phonePin: debouncedPhonePin,
       }).then((res) => {
         if (disposed || destroyedRef.current) return;
         if (res?.ok) {
@@ -375,6 +381,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     const qs = new URLSearchParams();
     if (selectedSerial) qs.set('serial', selectedSerial);
     if (debouncedDirectHost.trim()) qs.set('host', debouncedDirectHost.trim());
+    if (debouncedPhonePin) qs.set('phonePin', debouncedPhonePin);
     const wsUrl = `${proto}//${window.location.host}/ws/phone-stream?${qs.toString()}`;
 
     const ws = new WebSocket(wsUrl);
@@ -565,8 +572,11 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-    const targetW = videoDims.width > 0 ? videoDims.width : phoneDims.width;
-    const targetH = videoDims.height > 0 ? videoDims.height : phoneDims.height;
+    const videoLandscape = videoDims.width > 0 && videoDims.height > 0 ? videoDims.width > videoDims.height : null;
+    const phoneLandscape = phoneDims.width > phoneDims.height;
+    const swapped = videoLandscape !== null && videoLandscape !== phoneLandscape;
+    const targetW = swapped ? phoneDims.height : phoneDims.width;
+    const targetH = swapped ? phoneDims.width : phoneDims.height;
     return {
       x: Math.round(nx * targetW),
       y: Math.round(ny * targetH),
@@ -678,6 +688,15 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
               value={directHost}
               onChange={(e) => setDirectHost(e.target.value)}
               placeholder="自动或手动填写"
+            />
+          </label>
+          <label className="rd-inline-field">
+            <span>投屏密码</span>
+            <input
+              type="password"
+              value={phonePin}
+              onChange={(e) => setPhonePin(e.target.value)}
+              placeholder="无线投屏访问密码（手机端显示）"
             />
           </label>
           <form className="rd-inline-field" onSubmit={handleConnectWireless}>

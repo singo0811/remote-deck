@@ -65,8 +65,14 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     writeDirty = false;
     await fs.mkdir(dir, { recursive: true });
     const tmp = `${file}.tmp-${process.pid}-${++saveSeq}`;
-    await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
-    await fs.rename(tmp, file);
+    try {
+      await fs.writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(tmp, file);
+    } catch (err) {
+      writeDirty = true;
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   function flush() {
@@ -256,7 +262,12 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       if (!username || !id) return { ok: false, error: '未登录' };
       const user = state.users[username];
       user.devices = Array.isArray(user.devices) ? user.devices : [];
-      if (!user.devices.includes(id)) user.devices.push(id);
+      if (!user.devices.includes(id)) {
+        if (user.devices.length >= 64) {
+          return { ok: false, error: '绑定设备数量已达上限' };
+        }
+        user.devices.push(id);
+      }
       scheduleSave();
       return { ok: true, user: publicUser(user) };
     },
@@ -283,7 +294,12 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
         return { ok: true, ignored: true, user: publicUser(user) };
       }
       user.devices = Array.isArray(user.devices) ? user.devices : [];
-      if (!user.devices.includes(id)) user.devices.push(id);
+      if (!user.devices.includes(id)) {
+        if (user.devices.length >= 64) {
+          return { ok: false, error: '绑定设备数量已达上限' };
+        }
+        user.devices.push(id);
+      }
       user.deviceMeta = user.deviceMeta || {};
       const prev = user.deviceMeta[id] || {};
       user.deviceMeta[id] = {

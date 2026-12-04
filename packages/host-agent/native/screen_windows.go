@@ -256,31 +256,48 @@ func listDisplays() ([]displayInfo, error) {
 	return listDisplaysFresh()
 }
 
-func listDisplaysRaw() ([]displayInfo, error) {
-	var displays []displayInfo
-	cb := syscall.NewCallback(func(hMonitor uintptr, hdcMonitor uintptr, lprcMonitor *rect, dwData uintptr) uintptr {
-		var mi monitorInfoExW
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		ret, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&mi)))
-		if ret != 0 {
-			name := syscall.UTF16ToString(mi.SzDevice[:])
-			if name == "" {
-				name = fmt.Sprintf("Display %d", len(displays)+1)
-			}
-			displays = append(displays, displayInfo{
-				ID:      len(displays),
-				Name:    name,
-				Left:    int(mi.RcMonitor.Left),
-				Top:     int(mi.RcMonitor.Top),
-				Width:   int(mi.RcMonitor.Right - mi.RcMonitor.Left),
-				Height:  int(mi.RcMonitor.Bottom - mi.RcMonitor.Top),
-				Primary: (mi.DwFlags & monitorinfoPrimary) != 0,
-			})
-		}
-		return 1
-	})
+var (
+	enumDisplaysMu   sync.Mutex
+	enumDisplaysOnce sync.Once
+	enumDisplaysCb   uintptr
+	enumDisplaysBuf  []displayInfo
+)
 
-	ret, _, err := procEnumDisplayMonitors.Call(0, 0, cb, 0)
+func initEnumDisplaysCallback() {
+	enumDisplaysOnce.Do(func() {
+		enumDisplaysCb = syscall.NewCallback(func(hMonitor uintptr, hdcMonitor uintptr, lprcMonitor *rect, dwData uintptr) uintptr {
+			var mi monitorInfoExW
+			mi.CbSize = uint32(unsafe.Sizeof(mi))
+			ret, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&mi)))
+			if ret != 0 {
+				name := syscall.UTF16ToString(mi.SzDevice[:])
+				if name == "" {
+					name = fmt.Sprintf("Display %d", len(enumDisplaysBuf)+1)
+				}
+				enumDisplaysBuf = append(enumDisplaysBuf, displayInfo{
+					ID:      len(enumDisplaysBuf),
+					Name:    name,
+					Left:    int(mi.RcMonitor.Left),
+					Top:     int(mi.RcMonitor.Top),
+					Width:   int(mi.RcMonitor.Right - mi.RcMonitor.Left),
+					Height:  int(mi.RcMonitor.Bottom - mi.RcMonitor.Top),
+					Primary: (mi.DwFlags & monitorinfoPrimary) != 0,
+				})
+			}
+			return 1
+		})
+	})
+}
+
+func listDisplaysRaw() ([]displayInfo, error) {
+	initEnumDisplaysCallback()
+	enumDisplaysMu.Lock()
+	enumDisplaysBuf = nil
+	ret, _, err := procEnumDisplayMonitors.Call(0, 0, enumDisplaysCb, 0)
+	displays := make([]displayInfo, len(enumDisplaysBuf))
+	copy(displays, enumDisplaysBuf)
+	enumDisplaysBuf = nil
+	enumDisplaysMu.Unlock()
 	if ret == 0 && len(displays) == 0 {
 		return nil, fmt.Errorf("EnumDisplayMonitors failed: %v", err)
 	}

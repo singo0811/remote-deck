@@ -93,8 +93,8 @@ export struct ConnectPane {
     return this.onlineDevices.filter((d) => !this.acctDevices.some((a) => a.deviceId === d.deviceId));
   }
 
-  private async toggleFav(deviceId: string): Promise<void> {
-    const next = await RecentStore.getInstance().toggleFavorite(deviceId);
+  private async toggleFav(deviceId: string, serverUrl: string = ''): Promise<void> {
+    const next = await RecentStore.getInstance().toggleFavorite(deviceId, serverUrl);
     this.onRecentUpdated(next);
   }
 
@@ -110,6 +110,7 @@ export struct ConnectPane {
       this.editNote,
       tagArr,
       this.editMac,
+      this.editTarget.serverUrl,
     );
     this.onRecentUpdated(next);
     this.editTarget = null;
@@ -296,6 +297,10 @@ export struct ConnectPane {
 
 
   private openExternalUrl(url: string): void {
+    if (!url.startsWith('https://')) {
+      this.copyUrlToClipboard(url, '链接');
+      return;
+    }
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
@@ -384,7 +389,7 @@ export struct ConnectPane {
       return;
     }
     this.promptDevice = dev;
-    this.promptPin = this.pin;
+    this.promptPin = '';
   }
 
   private quickRemoteRecent(item: RecentDeviceItem, targetTab: string = 'screen'): void {
@@ -419,7 +424,7 @@ export struct ConnectPane {
       lanEndpoints: item.lanEndpoints || [],
       tunnelUrl: item.tunnelUrl || '',
     };
-    this.promptPin = this.pin;
+    this.promptPin = '';
   }
 
   private async handleScanQr(): Promise<void> {
@@ -671,7 +676,9 @@ export struct ConnectPane {
 
       if (this.phoneShareStatus.running) {
         Text(
-          `端口 ${this.phoneShareStatus.port}  ${this.phoneShareStatus.width}x${this.phoneShareStatus.height}` +
+          `端口 ${this.phoneShareStatus.port}` +
+          `${(this.phoneShareStatus.pin || this.myPin).length > 0 ? `  无线密码 ${this.phoneShareStatus.pin || this.myPin}` : ''}` +
+          `  ${this.phoneShareStatus.width}x${this.phoneShareStatus.height}` +
           `  已编码 ${this.phoneShareStatus.frames} 帧  连接 ${this.phoneShareStatus.clients} 台`
         )
           .fontSize(11)
@@ -869,7 +876,7 @@ export struct ConnectPane {
                     .fontSize(16)
                     .fontColor(item.favorite ? '#F59E0B' : this.t().textDim)
                     .padding({ left: 6, right: 6 })
-                    .onClick(() => { void this.toggleFav(item.deviceId); })
+                    .onClick(() => { void this.toggleFav(item.deviceId, item.serverUrl); })
 
                   Button('编辑')
                     .height(28)

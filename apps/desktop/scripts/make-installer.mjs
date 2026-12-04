@@ -33,6 +33,7 @@ await fs.mkdir(payloadDir, { recursive: true });
 await fs.cp(srcDir, payloadDir, { recursive: true });
 
 const installCmd = `@echo off
+chcp 65001 >nul
 setlocal EnableExtensions
 title RemoteDeck ${version} 安装
 set "SRC=%~dp0payload"
@@ -113,14 +114,25 @@ exit /b 0
 :retire
 rem Best effort: move the directory aside, then try to delete it in the
 rem background. If a file is not ours we simply leave the backup behind.
-move "%~1" "%~1.retired" >nul 2>&1
-if exist "%~1" (
-  start "" /min cmd /c "timeout /t 1 >nul & rd /s /q \\"%~1\\""
+set "TARGET=%~1"
+set "BACKUP=%OLD%"
+if not defined BACKUP set "BACKUP=%TARGET%.old-%RANDOM%%RANDOM%"
+move "%TARGET%" "%BACKUP%" >nul 2>&1
+if exist "%BACKUP%" (
+  start "" /min cmd /c "timeout /t 1 >nul & rd /s /q \"%BACKUP%\""
+)
+if exist "%TARGET%" (
+  set "RETIRED=%TARGET%.retired-%RANDOM%"
+  move "%TARGET%" "%RETIRED%" >nul 2>&1
+  if exist "%RETIRED%" (
+    start "" /min cmd /c "timeout /t 1 >nul & rd /s /q \"%RETIRED%\""
+  )
 )
 exit /b 0
 `;
 
 const uninstallCmd = `@echo off
+chcp 65001 >nul
 setlocal EnableExtensions
 title RemoteDeck 卸载
 set "DEST=%~dp0"

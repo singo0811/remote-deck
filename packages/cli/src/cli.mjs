@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { MSG, collectLocalAddresses } from '@remote-deck/shared';
+import { DEFAULT_RELAY_URL, MSG, collectLocalAddresses } from '@remote-deck/shared';
 import { RemoteControllerClient } from '@remote-deck/mcp-server/src/client.mjs';
 import { detectRendererPreference, renderJpegToAnsi, renderJpegToKitty } from './renderer.mjs';
 
@@ -59,7 +59,9 @@ function runDoctor(jsonMode) {
     binaries: {
       nativeHelper: existsSync(nativeBin),
       tsnetHelper: existsSync(tsnetBin),
-      cloudflared: existsSync(cloudflaredCached) || existsSync(path.join(binDir, 'cloudflared.exe')),
+      cloudflared:
+        existsSync(cloudflaredCached) ||
+        existsSync(path.join(binDir, process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')),
     },
     endpoints: endpoints.map((e) => ({ iface: e.iface, ip: e.ip, family: e.family, kind: e.kind, virtual: e.virtual })),
   };
@@ -80,12 +82,52 @@ function runDoctor(jsonMode) {
 }
 
 function promptPinHidden() {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question('请输入访问配对码 (PIN): ', (ans) => {
-      rl.close();
-      resolve(ans.trim().toUpperCase());
+  if (!process.stdin.isTTY) {
+    return new Promise((resolve) => {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      rl.question('请输入访问配对码 (PIN): ', (ans) => {
+        rl.close();
+        resolve(ans.trim());
+      });
     });
+  }
+  return new Promise((resolve) => {
+    process.stdout.write('请输入访问配对码 (PIN): ');
+    let buf = '';
+    const wasRaw = Boolean(process.stdin.isRaw);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    const onData = (chunk) => {
+      const s = chunk.toString('utf8');
+      for (const ch of s) {
+        if (ch === '\r' || ch === '\n') {
+          process.stdin.off('data', onData);
+          try { process.stdin.setRawMode(wasRaw); } catch {}
+          process.stdout.write('\n');
+          resolve(buf.trim());
+          return;
+        }
+        if (ch === '\x03') {
+          process.stdin.off('data', onData);
+          try { process.stdin.setRawMode(false); } catch {}
+          process.stdout.write('\n');
+          process.exit(130);
+          return;
+        }
+        if (ch === '\x7f' || ch === '\b') {
+          if (buf.length > 0) {
+            buf = buf.slice(0, -1);
+            process.stdout.write('\b \b');
+          }
+          continue;
+        }
+        if (ch >= ' ') {
+          buf += ch;
+          process.stdout.write('*');
+        }
+      }
+    };
+    process.stdin.on('data', onData);
   });
 }
 
@@ -101,11 +143,31 @@ async function runCliConnect(opts) {
   }
   const isAddr = opts.target.includes('.') || opts.target.includes(':') || opts.target.startsWith('http') || opts.target.startsWith('ws');
   const client = new RemoteControllerClient({
-    url: isAddr ? opts.target : (opts.relay || 'ws://127.0.0.1:9601/ws'),
+    url: isAddr ? opts.target : (opts.relay || DEFAULT_RELAY_URL),
     deviceId: isAddr ? '' : opts.target.toUpperCase(),
     mode: isAddr ? 'direct' : 'relay',
     pin,
   });
+
+  let cleanedUp = false;
+  const restoreTty = () => {
+    try {
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    } catch {}
+  };
+  function cleanup() {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    restoreTty();
+    process.stdout.write('\x1b[0m\n');
+    client.disconnect();
+    process.exit(0);
+  }
+
+  client.on('close', cleanup);
+  process.on('exit', restoreTty);
+  process.on('SIGINT', cleanup);
+  process.on('SIGTERM', cleanup);
 
   const auth = await client.connect(12000);
   const renderer = opts.renderer === 'auto' ? detectRendererPreference() : opts.renderer;
@@ -119,9 +181,14 @@ async function runCliConnect(opts) {
     lastJpeg = jpegBuf;
     const cols = process.stdout.columns || 100;
     const rows = Math.max(12, (process.stdout.rows || 30) - 2);
-    const rendered = renderer === 'kitty'
-      ? renderJpegToKitty(jpegBuf)
-      : renderJpegToAnsi(jpegBuf, cols, rows, { zoom, panX, panY });
+    let rendered;
+    try {
+      rendered = renderer === 'kitty'
+        ? renderJpegToKitty(jpegBuf)
+        : renderJpegToAnsi(jpegBuf, cols, rows, { zoom, panX, panY });
+    } catch {
+      return;
+    }
     const statusBar = `\x1b[7m RemoteDeck CLI | ${auth.deviceName || auth.deviceId} | ${controlEnabled ? '控制模式 (Ctrl+] 暂停)' : '只读模式 (c 开启控制)'} | 缩放 ${zoom.toFixed(1)}x (+/-) | q 退出 \x1b[0m`;
     process.stdout.write(`\x1b[2J\x1b[H${rendered.text}\n${statusBar}`);
   };
@@ -185,16 +252,7 @@ async function runCliConnect(opts) {
     });
   }
 
-  function cleanup() {
-    try {
-      if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    } catch {}
-    process.stdout.write('\x1b[0m\n');
-    client.disconnect();
-    process.exit(0);
-  }
-
-  process.on('SIGINT', cleanup);
+  process.stdout.write('');
 }
 
 const opts = parseCliArgs(process.argv.slice(2));

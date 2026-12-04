@@ -8,7 +8,7 @@ export const videoInit: (surfaceId: string, width: number, height: number, isHev
 export const videoPush: (data: ArrayBuffer, ptsUs: number, isKey: boolean, width: number, height: number, isHevc?: boolean) => number;
 export const videoReset: () => void;
 export const videoDestroy: () => void;
-export const shareStart: (port: number, width: number, height: number, fps: number) => boolean;
+export const shareStart: (port: number, width: number, height: number, fps: number, pin?: string) => boolean;
 export const shareStop: () => void;
 export const shareStatus: () => string;
 export const shareKeyFrame: () => void;

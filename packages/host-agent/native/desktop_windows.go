@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"unsafe"
 )
@@ -45,8 +46,10 @@ func attachInputDesktop() func() {
 		return nil
 	}
 
+	runtime.LockOSThread()
 	hDesk, _, _ := procOpenInputDesktop.Call(0, 0, desktopAllAccess)
 	if hDesk == 0 {
+		runtime.UnlockOSThread()
 		return nil
 	}
 
@@ -55,6 +58,7 @@ func attachInputDesktop() func() {
 
 	if r, _, _ := procSetThreadDesktop.Call(hDesk); r == 0 {
 		procCloseDesktop.Call(hDesk)
+		runtime.UnlockOSThread()
 		return nil
 	}
 
@@ -63,6 +67,7 @@ func attachInputDesktop() func() {
 			procSetThreadDesktop.Call(prev)
 		}
 		procCloseDesktop.Call(hDesk)
+		runtime.UnlockOSThread()
 	}
 }
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'remotedeck-shell-v2';
+const CACHE_NAME = 'remotedeck-shell-v5';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -41,7 +41,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(event.request)
         .then((res) => {
-          if (res && res.ok && res.status === 200) {
+          if (res && res.ok && res.status === 200 && !url.search) {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put(event.request, copy)).catch(() => {});
           }

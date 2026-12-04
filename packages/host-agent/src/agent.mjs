@@ -1,5 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
+import crypto from 'node:crypto';
+import net from 'node:net';
 import dgram from 'node:dgram';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
@@ -7,7 +9,6 @@ import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { Resolver } from 'node:dns/promises';
 import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } from 'werift';
 import {
   FRAME_KIND,
@@ -40,6 +41,7 @@ import {
   connectWirelessPhone,
   listConnectedPhones,
   sendPhoneInput,
+  validatePhoneTarget,
 } from './phone-bridge.mjs';
 import { NativeBridge } from './native-bridge.mjs';
 import { FileService } from './file-service.mjs';
@@ -71,6 +73,7 @@ class WorkerCaptureBridge {
     this.failed = null;
     this.worker = null;
     this.ready = false;
+    this.videoListeners = new Set();
     try {
       const url = new URL('./capture-worker.mjs', import.meta.url);
       this.worker = new Worker(url, { type: 'module', workerData: { binaryPath } });
@@ -78,6 +81,13 @@ class WorkerCaptureBridge {
         if (!msg) return;
         if (msg.type === 'ready') {
           this.ready = true;
+          return;
+        }
+        if (msg.type === 'video_packet') {
+          const buf = msg.data ? Buffer.from(msg.data) : Buffer.alloc(0);
+          for (const cb of this.videoListeners) {
+            try { cb({ meta: msg.meta, data: buf }); } catch {}
+          }
           return;
         }
         if (msg.type === 'frame' || msg.type === 'error') {
@@ -147,7 +157,16 @@ class WorkerCaptureBridge {
     } catch {}
   }
 
+  onVideoPacket(cb) {
+    if (typeof cb === 'function') this.videoListeners.add(cb);
+    return () => this.videoListeners.delete(cb);
+  }
+
   dispose() {
+    this.videoListeners.clear();
+    try {
+      this.worker?.postMessage({ type: 'dispose' });
+    } catch {}
     try {
       this.worker?.terminate();
     } catch {}
@@ -166,19 +185,6 @@ const MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB backpressure limit
  */
 const VIDEO_LATENCY_BUDGET_BYTES = 768 * 1024;
 const VIDEO_RELAY_LATENCY_BUDGET_BYTES = 384 * 1024;
-
-/**
- * DNS lookup that always answers with one pinned address. Newer Node asks for
- * the `all` form (an array of {address, family}), so both shapes are handled.
- */
-function makePinnedLookup(ip) {
-  return (hostname, options, callback) => {
-    const cb = typeof options === 'function' ? options : callback;
-    const wantAll = options && typeof options === 'object' && options.all;
-    if (wantAll) cb(null, [{ address: ip, family: 4 }]);
-    else cb(null, ip, 4);
-  };
-}
 
 /** Read a small JSON request body. */
 function readJsonBody(req, maxBytes = 1024 * 1024) {
@@ -543,6 +549,10 @@ export class HostAgent {
     this.tsnetEnabled = Boolean(options.tsnetEnabled);
     this.tsnetAuthKey = options.tsnetAuthKey || '';
     this.tsnetStateDir = options.tsnetStateDir || (this.configPath ? path.join(path.dirname(this.configPath), 'tsnet-state') : path.join(os.tmpdir(), 'remotedeck-tsnet'));
+    this.controlToken = String(options.controlToken || '').trim();
+    this.tsnetIngressServer = null;
+    this.tsnetIngressPort = 0;
+    this.tsnetIngressPromise = null;
     this.tsnet = new TsnetBridge();
     this.tsnetStatus = this.tsnet.getStatus();
     this.tsnet.on('status', (st) => {
@@ -644,7 +654,7 @@ export class HostAgent {
       }
     });
 
-    this.native.on('video_packet', ({ meta, data }) => {
+    const handleVideoPacket = ({ meta, data }) => {
       const sess = this.videoOwner;
       if (!sess?.transport.isOpen() || !data?.length) return;
       if (this.videoCapture && (this.videoCapture.stop || this.videoCapture.session !== sess)) return;
@@ -668,7 +678,12 @@ export class HostAgent {
       } else if (sess.transport.getBufferedAmount() <= VIDEO_LATENCY_BUDGET_BYTES || key) {
         sess.transport.sendBinary(envelope);
       }
-    });
+    };
+    if (this.captureBridge !== this.native && typeof this.captureBridge.onVideoPacket === 'function') {
+      this.captureBridge.onVideoPacket(handleVideoPacket);
+    } else {
+      this.native.on('video_packet', handleVideoPacket);
+    }
 
     this.native.on('clipboard_changed', ({ text, imageBase64 }) => {      if (this.clipboardWatchers.size === 0) return;
       if (!text && !imageBase64) return;
@@ -803,6 +818,34 @@ export class HostAgent {
     return sendWakeOnLan(mac, broadcast, port);
   }
 
+  #ensureTsnetIngress() {
+    if (this.tsnetIngressPort > 0) {
+      return Promise.resolve(this.tsnetIngressPort);
+    }
+    if (this.tsnetIngressPromise) {
+      return this.tsnetIngressPromise;
+    }
+    this.tsnetIngressPromise = new Promise((resolve) => {
+      const srv = net.createServer((sock) => {
+        sock.on('error', () => {});
+        if (!this.httpServer) {
+          try { sock.destroy(); } catch {}
+          return;
+        }
+        sock.__rdViaTsnet = true;
+        this.httpServer.emit('connection', sock);
+      });
+      srv.on('error', () => {});
+      this.tsnetIngressServer = srv;
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        this.tsnetIngressPort = typeof addr === 'object' && addr ? addr.port : 0;
+        resolve(this.tsnetIngressPort);
+      });
+    });
+    return this.tsnetIngressPromise;
+  }
+
   setTsnetConfig({ enabled, authKey } = {}) {
     if (typeof enabled === 'boolean') {
       this.tsnetEnabled = enabled;
@@ -815,11 +858,18 @@ export class HostAgent {
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
         .replace(/^-+|-+$/g, '') || 'remotedeck';
-      this.tsnet.start({
-        stateDir: this.tsnetStateDir,
-        hostname: `remotedeck-${safeName}`.slice(0, 48),
-        authKey: this.tsnetAuthKey,
-        forwardPort: this.lanPort,
+      const hostname = `remotedeck-${safeName}`.slice(0, 48);
+      const auth = this.tsnetAuthKey;
+      const listenPort = this.lanPort;
+      void this.#ensureTsnetIngress().then((ingressPort) => {
+        if (!this.tsnetEnabled || this.stopped || !ingressPort) return;
+        this.tsnet.start({
+          stateDir: this.tsnetStateDir,
+          hostname,
+          authKey: auth,
+          forwardPort: listenPort,
+          targetPort: ingressPort,
+        });
       });
     } else {
       this.tsnet.stop();
@@ -891,9 +941,13 @@ export class HostAgent {
           preferOpus = false;
         }
       }
-      this.native.startAudio?.({ lowBandwidth, preferOpus });
+      try {
+        this.native.startAudio?.({ lowBandwidth, preferOpus });
+      } catch {}
     } else {
-      this.native.stopAudio?.();
+      try {
+        this.native.stopAudio?.();
+      } catch {}
     }
   }
 
@@ -987,10 +1041,15 @@ export class HostAgent {
     this.relayUrl = cleanUrl;
     this.relaySecret = cleanSecret;
     clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     clearTimeout(this.relayHedgeTimer);
+    this.relayHedgeTimer = null;
     clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.relayBackoffMs = 0;
     if (!this.relayUrl) {
       clearInterval(this.relayWatchdog);
+      this.relayWatchdog = null;
     }
     this.relayConnected = false;
     for (const sock of this.relaySockets || []) {
@@ -1005,8 +1064,24 @@ export class HostAgent {
     }
     if (this.relayUrl && !this.stopped) {
       this.#connectRelay();
+      this.#ensureRelayWatchdog();
     }
     this.#notifyStatus();
+  }
+
+  #ensureRelayWatchdog() {
+    if (this.relayWatchdog) return;
+    this.relayWatchdog = setInterval(() => {
+      if (this.stopped || !this.relayUrl || this.relayConnected) return;
+      if (this.reconnectTimer) return;
+      const age = Date.now() - (this.relayAttemptAt || 0);
+      if (this.relaySockets && this.relaySockets.size > 0 && age < 8000) return;
+      if (age < 3000) return;
+      try { this.relayWs?.terminate?.(); } catch {}
+      this.relayWs = null;
+      this.#connectRelay();
+    }, 5000);
+    this.relayWatchdog.unref?.();
   }
 
   setWebDistDir(dir) {
@@ -1066,23 +1141,7 @@ export class HostAgent {
     }
     if (this.relayUrl) {
       this.#connectRelay();
-      // A silent socket failure (proxy drop, idle timeout) would otherwise leave
-      // the machine missing from the relay forever: nothing re-arms it.
-      clearInterval(this.relayWatchdog);
-      this.relayWatchdog = setInterval(() => {
-        if (this.stopped || !this.relayUrl || this.relayConnected) return;
-        if (this.reconnectTimer) return;
-        const age = Date.now() - (this.relayAttemptAt || 0);
-        // Only step in when attempts have gone quiet: a fresh attempt (or its
-        // hedge) still deserves its handshake window.
-        if (this.relaySockets && this.relaySockets.size > 0 && age < 8000) return;
-        if (age < 3000) return;
-        try { this.relayWs?.terminate?.(); } catch {}
-        this.relayWs = null;
-        this.#connectRelay();
-      }, 5000);
-      // Never keep the process (or a test runner) alive just for this timer.
-      this.relayWatchdog.unref?.();
+      this.#ensureRelayWatchdog();
     }
 
     this.#notifyStatus();
@@ -1104,14 +1163,19 @@ export class HostAgent {
   async stop() {
     this.stopped = true;
     clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     clearTimeout(this.relayHedgeTimer);
+    this.relayHedgeTimer = null;
     clearInterval(this.relayWatchdog);
+    this.relayWatchdog = null;
+    this.relayBackoffMs = 0;
     for (const sock of this.relaySockets || []) {
       try { sock.terminate?.(); } catch {}
     }
     if (this.relaySockets) this.relaySockets.clear();
     this.relayConnected = false;
     clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
 
     for (const sess of [...this.sessions]) {
       sess.close();
@@ -1138,6 +1202,12 @@ export class HostAgent {
     }
 
     this.tsnet.stop();
+    if (this.tsnetIngressServer) {
+      await new Promise((resolve) => this.tsnetIngressServer.close(() => resolve()));
+      this.tsnetIngressServer = null;
+      this.tsnetIngressPort = 0;
+      this.tsnetIngressPromise = null;
+    }
 
     if (this.udpSocket) {
       await new Promise((resolve) => this.udpSocket.close(() => resolve()));
@@ -1160,6 +1230,9 @@ export class HostAgent {
     this.clipboardWatchActive = false;
     this.videoOwner = null;
     this.captureBridge.stopVideo?.();
+    if (this.captureBridge !== this.native) {
+      this.captureBridge.dispose?.();
+    }
     void this.native.setClipboardWatch?.(false);
     if (this.privacyEnabled) {
       this.privacyEnabled = false;
@@ -1223,6 +1296,8 @@ export class HostAgent {
   }
 
   async #startLanServer() {
+    const isLoopbackHostHeader = (req) =>
+      /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(String(req.headers.host || '').trim());
     const hasProxyHeaders = (req) =>
       Boolean(
         req.headers['cf-ray'] ||
@@ -1231,9 +1306,10 @@ export class HostAgent {
           req.headers['forwarded'],
       );
     const isDirectLoopback = (req) => {
+      if (req.socket?.__rdViaTsnet) return false;
       const remoteIp = req.socket?.remoteAddress || '';
       const loopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-      return loopback && !hasProxyHeaders(req);
+      return loopback && !hasProxyHeaders(req) && isLoopbackHostHeader(req);
     };
     const isSameOriginBrowser = (req) => {
       const origin = req.headers.origin;
@@ -1244,21 +1320,64 @@ export class HostAgent {
         return false;
       }
     };
+    const sha256Equal = (a, b) => {
+      const h1 = crypto.createHash('sha256').update(String(a ?? '')).digest();
+      const h2 = crypto.createHash('sha256').update(String(b ?? '')).digest();
+      return crypto.timingSafeEqual(h1, h2);
+    };
+    const hasValidControlToken = (req) => {
+      if (!this.controlToken) return true;
+      const got = String(req.headers['x-remotedeck-control-token'] || '').trim();
+      if (!got) return false;
+      return sha256Equal(got, this.controlToken);
+    };
     const isJsonContentType = (req) =>
       /^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || '').trim());
+    const getHttpClientKey = (req) => {
+      const remoteIp = req.socket?.remoteAddress || 'unknown';
+      const loopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+      if (loopback && req.headers['cf-ray']) {
+        const fwd = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        if (fwd) return `http:${fwd}`;
+      }
+      return `http:${remoteIp}`;
+    };
     const isValidHttpPin = (candidate) => {
       if (!this.pin && !this.permanentPin) return true;
       const clean = String(candidate || '').trim();
+      if (!clean) return false;
       const upper = clean.toUpperCase();
       const tempOk =
         (this.passwordMode === 'temp' || this.passwordMode === 'both') &&
         Boolean(this.pin) &&
-        upper === this.pin.toUpperCase();
+        sha256Equal(upper, this.pin.toUpperCase());
       const permOk =
         (this.passwordMode === 'permanent' || this.passwordMode === 'both') &&
         Boolean(this.permanentPin) &&
-        (clean === this.permanentPin || upper === this.permanentPin.toUpperCase());
+        (sha256Equal(clean, this.permanentPin) || sha256Equal(upper, this.permanentPin.toUpperCase()));
       return tempOk || permOk;
+    };
+    const checkHttpPinAttempt = (req, candidate) => {
+      const now = Date.now();
+      const key = getHttpClientKey(req);
+      const lockRec = this.authFailures.get(key);
+      if (lockRec && lockRec.lockedUntil > now) {
+        return { ok: false, locked: true, retryAfterMs: lockRec.lockedUntil - now };
+      }
+      if (isValidHttpPin(candidate)) {
+        this.authFailures.delete(key);
+        return { ok: true, locked: false };
+      }
+      const windowMs = Math.max(this.authLockoutMs * 2, 120_000);
+      const prev = lockRec && (now - lockRec.lastFailAt < windowMs) ? lockRec : { count: 0, lastFailAt: now, lockedUntil: 0 };
+      prev.count += 1;
+      prev.lastFailAt = now;
+      if (prev.count >= this.maxAuthFailures) {
+        prev.lockedUntil = now + this.authLockoutMs;
+        prev.count = 0;
+      }
+      this.authFailures.set(key, prev);
+      return { ok: false, locked: prev.lockedUntil > now, retryAfterMs: Math.max(0, prev.lockedUntil - now) };
     };
 
     this.httpServer = http.createServer(async (req, res) => {
@@ -1268,7 +1387,7 @@ export class HostAgent {
           res.setHeader('access-control-allow-origin', req.headers.origin);
           res.setHeader('vary', 'Origin');
           res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
-          res.setHeader('access-control-allow-headers', 'Content-Type, X-RemoteDeck-Pin');
+          res.setHeader('access-control-allow-headers', 'Content-Type, X-RemoteDeck-Pin, X-RemoteDeck-Control-Token');
         }
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
@@ -1278,13 +1397,20 @@ export class HostAgent {
         const url = new URL(req.url || '/', 'http://localhost');
         const directLoopback = isDirectLoopback(req);
         const allowPrivileged = () => {
-          if (directLoopback && sameOrigin) return true;
-          return isValidHttpPin(req.headers['x-remotedeck-pin']);
+          if (directLoopback && sameOrigin) return { ok: true };
+          const resCheck = checkHttpPinAttempt(req, req.headers['x-remotedeck-pin']);
+          return resCheck;
         };
-        const forbid = () => {
+        const forbidOrLocked = (check) => {
+          if (check?.locked) {
+            res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, code: 'auth_locked', error: '密码错误次数过多，请稍后再试' }));
+            return;
+          }
           res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
         };
+        const forbid = () => forbidOrLocked({ locked: false });
         if (url.pathname === '/api/info' || url.pathname === '/api/health') {
           const baseInfo = {
             ok: true,
@@ -1304,7 +1430,9 @@ export class HostAgent {
             hasPermanentPin: Boolean(this.permanentPin),
             mac: this.mac || '',
           };
-          const payload = directLoopback && sameOrigin ? { ...this.getHostStatus(), ...baseInfo, pin: this.pin } : baseInfo;
+          const payload = directLoopback && sameOrigin && hasValidControlToken(req)
+            ? { ...this.getHostStatus(), ...baseInfo, pin: this.pin }
+            : baseInfo;
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(payload));
           return;
@@ -1312,7 +1440,7 @@ export class HostAgent {
         // Control plane for a second, window-only instance on the same machine:
         // it has no agent of its own, so it drives the host that owns the port.
         if (url.pathname.startsWith('/api/host/') && req.method === 'POST') {
-          if (!directLoopback || !sameOrigin || !isJsonContentType(req)) return forbid();
+          if (!directLoopback || !sameOrigin || !hasValidControlToken(req) || !isJsonContentType(req)) return forbid();
           let body = {};
           try {
             body = await readJsonBody(req, 64 * 1024);
@@ -1479,14 +1607,16 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones' && req.method === 'GET') {
-          if (!allowPrivileged()) { forbid(); return; }
+          const auth = allowPrivileged();
+          if (!auth.ok) { forbidOrLocked(auth); return; }
           const devices = await listConnectedPhones();
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, devices }));
           return;
         }
         if (url.pathname === '/api/phones/frame' && req.method === 'GET') {
-          if (!allowPrivileged()) { forbid(); return; }
+          const auth = allowPrivileged();
+          if (!auth.ok) { forbidOrLocked(auth); return; }
           try {
             const serial = url.searchParams.get('serial') || '';
             const frame = await capturePhoneFrame(serial);
@@ -1504,7 +1634,8 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones/connect' && req.method === 'POST') {
-          if (!allowPrivileged() || !isJsonContentType(req)) { forbid(); return; }
+          const auth = allowPrivileged();
+          if (!auth.ok || !isJsonContentType(req)) { forbidOrLocked(auth); return; }
           let body = {};
           try {
             body = await readJsonBody(req, 64 * 1024);
@@ -1526,7 +1657,8 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones/input' && req.method === 'POST') {
-          if (!allowPrivileged() || !isJsonContentType(req)) { forbid(); return; }
+          const auth = allowPrivileged();
+          if (!auth.ok || !isJsonContentType(req)) { forbidOrLocked(auth); return; }
           let body = {};
           try {
             body = await readJsonBody(req, 64 * 1024);
@@ -1570,9 +1702,12 @@ export class HostAgent {
       if (url.pathname === '/ws/phone-stream') {
         const directLoopback = isDirectLoopback(req) && isSameOriginBrowser(req);
         const qPin = String(url.searchParams.get('pin') || '').trim();
-        if (!directLoopback && !isValidHttpPin(qPin)) {
-          socket.destroy();
-          return;
+        if (!directLoopback) {
+          const pinCheck = checkHttpPinAttempt(req, qPin);
+          if (!pinCheck.ok) {
+            socket.destroy();
+            return;
+          }
         }
         this.wss.handleUpgrade(req, socket, head, (ws) => {
           void this.#attachPhoneStreamWs(ws, url.searchParams);
@@ -1584,10 +1719,14 @@ export class HostAgent {
         return;
       }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
-        const ip = socket.remoteAddress;
+        const ip = socket.remoteAddress || '';
         const localProxy = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-        const channel = localProxy && req.headers['cf-ray'] ? 'tunnel' : 'lan';
-        this.#attachSession(wrapWsTransport(ws, channel), ws);
+        const viaTunnel = localProxy && Boolean(req.headers['cf-ray']);
+        const channel = socket.__rdViaTsnet ? 'tailscale' : (viaTunnel ? 'tunnel' : 'lan');
+        const realIp = viaTunnel
+          ? (String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim() || ip)
+          : ip;
+        this.#attachSession(wrapWsTransport(ws, channel, realIp), ws);
       });
     });
 
@@ -1711,96 +1850,6 @@ export class HostAgent {
   }
 
 
-  /**
-   * Some local VPN/DNS setups answer with a fake address (198.18.0.0/15) for
-   * every hostname and expect a proxy to handle it. Raw TLS then hangs forever.
-   * Resolve the relay through public resolvers and pin the real address.
-   */
-  async #prepareRelayLookup() {
-    const host = (() => {
-      try {
-        return new URL(normalizeRelayWsUrl(this.relayUrl)).hostname;
-      } catch {
-        return '';
-      }
-    })();
-    if (!host || /^[\d.]+$/.test(host) || host.includes(':')) {
-      this.relayLookup = null;
-      return;
-    }
-    if (this.relayLookup && this.relayLookupHost === host && Date.now() - (this.relayLookupAt || 0) < 600000) {
-      return;
-    }
-
-    // A local VPN/TUN in fake-IP mode answers *every* DNS query (even to public
-    // resolvers) with 198.18.x.x and relies on its proxy; raw TLS to that address
-    // simply hangs. Ask DNS over HTTPS by IP so the real address comes back.
-    const dodgy = (ip) => /^198\.(1[89]|2[0-9])\./.test(ip);
-    const doh = [
-      { ip: '223.5.5.5', path: (n) => `/resolve?name=${n}&type=A`, servername: 'dns.alidns.com' },
-      { ip: '1.1.1.1', path: (n) => `/dns-query?name=${n}&type=A`, servername: 'cloudflare-dns.com' },
-    ];
-
-    for (const entry of doh) {
-      try {
-        const ip = await new Promise((resolve, reject) => {
-          const req = https.get(
-            {
-              host: entry.ip,
-              port: 443,
-              path: entry.path(host),
-              headers: { accept: 'application/dns-json' },
-              // Certificate name differs from the IP we dial; the relay itself is
-              // still verified end-to-end right after this lookup.
-              servername: entry.servername,
-              rejectUnauthorized: false,
-              timeout: 4000,
-            },
-            (res) => {
-              let raw = '';
-              res.on('data', (c) => { raw += c; });
-              res.on('end', () => {
-                try {
-                  const body = JSON.parse(raw);
-                  const answer = (body.Answer || []).find((a) => a.type === 1 && a.data);
-                  resolve(answer ? answer.data : '');
-                } catch (err) {
-                  reject(err);
-                }
-              });
-            },
-          );
-          req.on('error', reject);
-          req.on('timeout', () => { req.destroy(new Error('doh timeout')); });
-        });
-        if (ip && !dodgy(ip)) {
-          this.relayLookup = makePinnedLookup(ip);
-          this.relayLookupHost = host;
-          this.relayLookupAt = Date.now();
-          this.relayResolvedIp = ip;
-          return;
-        }
-      } catch {}
-    }
-
-    for (const server of ['223.5.5.5', '119.29.29.29', '1.1.1.1']) {
-      try {
-        const resolver = new Resolver({ timeout: 2000, tries: 1 });
-        resolver.setServers([server]);
-        const addrs = await resolver.resolve4(host);
-        const real = addrs.find((ip) => !dodgy(ip));
-        if (real) {
-          this.relayLookup = makePinnedLookup(real);
-          this.relayLookupHost = host;
-          this.relayLookupAt = Date.now();
-          this.relayResolvedIp = real;
-          return;
-        }
-      } catch {}
-    }
-    this.relayLookup = null;
-  }
-
   #openRelaySocket(role) {
     if (this.stopped || !this.relayUrl) return;
     this.relayAttemptAt = Date.now();
@@ -1896,7 +1945,7 @@ export class HostAgent {
       }
 
       if (msg.type === MSG.CONTROLLER_CONNECT && msg.sessionId) {
-        this.#handleRelaySessionRequest(msg.sessionId, msg.iceServers || this.iceServers);
+        this.#handleRelaySessionRequest(msg.sessionId, msg.iceServers || this.iceServers, msg.controllerIp || '');
         return;
       }
 
@@ -1980,7 +2029,7 @@ export class HostAgent {
     }
   }
 
-  #handleRelaySessionRequest(sessionId, iceServers) {
+  #handleRelaySessionRequest(sessionId, iceServers, controllerIp = '') {
     // 1. Prepare WebRTC PeerConnection for P2P upgrade first so sessionWs open can coordinate cleanly
     const entry = this.#prepareRtcPeer(sessionId, iceServers);
 
@@ -2007,7 +2056,7 @@ export class HostAgent {
       ...(secure && this.relayAgent ? { agent: this.relayAgent } : {}),
     });
     sessionWs.on('open', () => {
-      const session = this.#attachSession(wrapWsTransport(sessionWs, 'relay'), sessionWs, {
+      const session = this.#attachSession(wrapWsTransport(sessionWs, 'relay', controllerIp), sessionWs, {
         onAuthenticated: () => {
           if (entry?.rtcAuthed) {
             session.markSuperseded?.();
@@ -2142,7 +2191,7 @@ export class HostAgent {
   #attachSession(transport, ws, opts = {}) {
     const session = this.#createSessionController(transport, opts);
     ws.on('message', (data, isBinary) => {
-      session.handleIncoming(data, isBinary);
+      session.handleIncoming(data, isBinary).catch(() => {});
     });
     ws.on('close', () => session.dispose());
     ws.on('error', () => session.dispose());
@@ -2187,7 +2236,7 @@ export class HostAgent {
     dc.onmessage = (ev) => {
       const raw = ev.data;
       if (typeof raw === 'string') {
-        session.handleIncoming(raw, false);
+        session.handleIncoming(raw, false).catch(() => {});
         return;
       }
       const bytes = raw instanceof Uint8Array
@@ -2199,10 +2248,10 @@ export class HostAgent {
             : null;
       if (bytes && bytes.byteLength >= 1 && bytes[0] === DC_CHUNK_KIND) {
         const assembled = dcAssembler.push(bytes);
-        if (assembled) session.handleIncoming(assembled, true);
+        if (assembled) session.handleIncoming(assembled, true).catch(() => {});
         return;
       }
-      session.handleIncoming(raw, true);
+      session.handleIncoming(raw, true).catch(() => {});
     };
     const onDcEnd = () => {
       session.dispose();
@@ -2360,7 +2409,7 @@ export class HostAgent {
         this.#syncAudioStream();
         for (const ptyId of ownedPtys) {
           this.ptyOwners.delete(ptyId);
-          this.native.closePty(ptyId);
+          try { this.native.closePty(ptyId); } catch {}
         }
         ownedPtys.clear();
 
@@ -2389,8 +2438,14 @@ export class HostAgent {
           try {
             const env = decodeBinaryEnvelope(data);
             if (env.kind === FRAME_KIND.FILE_UP) {
-              const { transferId, done } = env.meta || {};
+              const { transferId, done, cancel } = env.meta || {};
               if (!transferId) return;
+              if (cancel) {
+                ownedUploads.delete(transferId);
+                await this.files.abortUpload(transferId);
+                session.sendJson({ type: MSG.FS_RESULT, op: 'upload_cancelled', transferId, ok: true });
+                return;
+              }
               if (env.payload.byteLength > 0) {
                 await this.files.appendUploadChunk(transferId, env.payload);
               }
@@ -3279,36 +3334,42 @@ export class HostAgent {
         }
         case MSG.INPUT_KEY: {
           if (!this.permissions.control) return;
-          this.native.injectKey({
-            action: msg.action || 'tap',
-            vk: Number(msg.vk || 0),
-            code: msg.code || '',
-            mods: msg.mods || {
-              ctrl: Boolean(msg.ctrl),
-              alt: Boolean(msg.alt),
-              shift: Boolean(msg.shift),
-              meta: Boolean(msg.meta),
-            },
-          });
+          try {
+            this.native.injectKey({
+              action: msg.action || 'tap',
+              vk: Number(msg.vk || 0),
+              code: msg.code || '',
+              mods: msg.mods || {
+                ctrl: Boolean(msg.ctrl),
+                alt: Boolean(msg.alt),
+                shift: Boolean(msg.shift),
+                meta: Boolean(msg.meta),
+              },
+            });
+          } catch {}
           return;
         }
         case MSG.INPUT_TEXT: {
           if (!this.permissions.control) return;
-          this.native.injectText(msg.text || '');
+          try {
+            this.native.injectText(msg.text || '');
+          } catch {}
           return;
         }
         case MSG.INPUT_HOTKEY: {
           if (!this.permissions.control) return;
-          this.native.injectKey({
-            action: 'tap',
-            vk: Number(msg.vk || 0),
-            mods: msg.mods || {
-              ctrl: Boolean(msg.ctrl),
-              alt: Boolean(msg.alt),
-              shift: Boolean(msg.shift),
-              meta: Boolean(msg.meta),
-            },
-          });
+          try {
+            this.native.injectKey({
+              action: 'tap',
+              vk: Number(msg.vk || 0),
+              mods: msg.mods || {
+                ctrl: Boolean(msg.ctrl),
+                alt: Boolean(msg.alt),
+                shift: Boolean(msg.shift),
+                meta: Boolean(msg.meta),
+              },
+            });
+          } catch {}
           return;
         }
 
@@ -3357,30 +3418,41 @@ export class HostAgent {
           if (!this.permissions.terminal || !msg.id) return;
           ownedPtys.add(msg.id);
           this.ptyOwners.set(msg.id, session);
-          this.native.openPty({
-            id: msg.id,
-            cols: msg.cols || 100,
-            rows: msg.rows || 30,
-            shell: msg.shell || 'powershell',
-            cwd: msg.cwd || '',
-          });
+          try {
+            this.native.openPty({
+              id: msg.id,
+              cols: msg.cols || 100,
+              rows: msg.rows || 30,
+              shell: msg.shell || 'powershell',
+              cwd: msg.cwd || '',
+            });
+          } catch {
+            ownedPtys.delete(msg.id);
+            this.ptyOwners.delete(msg.id);
+          }
           return;
         }
         case MSG.PTY_INPUT: {
           if (!this.permissions.terminal || !msg.id || !ownedPtys.has(msg.id)) return;
-          this.native.writePty(msg.id, msg.data || '');
+          try {
+            this.native.writePty(msg.id, msg.data || '');
+          } catch {}
           return;
         }
         case MSG.PTY_RESIZE: {
           if (!this.permissions.terminal || !msg.id || !ownedPtys.has(msg.id)) return;
-          this.native.resizePty(msg.id, msg.cols || 100, msg.rows || 30);
+          try {
+            this.native.resizePty(msg.id, msg.cols || 100, msg.rows || 30);
+          } catch {}
           return;
         }
         case MSG.PTY_CLOSE: {
           if (!msg.id || !ownedPtys.has(msg.id)) return;
           ownedPtys.delete(msg.id);
           this.ptyOwners.delete(msg.id);
-          this.native.closePty(msg.id);
+          try {
+            this.native.closePty(msg.id);
+          } catch {}
           return;
         }
 
@@ -3535,20 +3607,29 @@ export class HostAgent {
           try {
             let host = String(msg.host || '').trim();
             let port = Number(msg.port) || 9603;
-            const hp = host.match(/^\[?([^\]]+)\]?:(\d+)$/);
-            const rawIp = hp ? hp[1] : host;
-            const rawPort = hp ? Number(hp[2]) || port : port;
-            const isTsV4 = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(rawIp);
-            if (isTsV4 && this.tsnet?.getStatus?.().enabled) {
-              try {
-                port = await this.tsnet.openTunnel(rawIp, rawPort);
-                host = '127.0.0.1';
-              } catch {}
+            if (host) {
+              if (!this.permissions.control) {
+                throw new Error('需要远程控制权限才能指定手机投屏目标地址');
+              }
+              const hp = host.match(/^\[?([^\]]+)\]?:(\d+)$/);
+              const rawIp = hp ? hp[1] : host;
+              const rawPort = hp ? Number(hp[2]) || port : port;
+              const validated = validatePhoneTarget(rawIp, rawPort, { allowLoopbackAnyPort: false });
+              host = validated.host;
+              port = validated.port;
+              const isTsV4 = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(host);
+              if (isTsV4 && this.tsnet?.getStatus?.().enabled) {
+                try {
+                  port = await this.tsnet.openTunnel(host, port);
+                  host = '127.0.0.1';
+                } catch {}
+              }
             }
             const handle = await connectPhoneH264Stream({
               serial: msg.serial || '',
               host,
               port,
+              phonePin: String(msg.phonePin || ''),
               onPacket: (pkt) => {
                 if (!transport.isOpen() || session.phoneStream !== handle) return;
                 if (pkt.audio) {
@@ -3625,6 +3706,7 @@ export class HostAgent {
 
   async #attachPhoneStreamWs(ws, params) {
     const serial = params.get('serial') || '';
+    const phonePin = String(params.get('phonePin') || '');
     let host = (params.get('host') || '').trim();
     let port = Number(params.get('port')) || 9603;
 
@@ -3646,9 +3728,19 @@ export class HostAgent {
       const hp = host.match(/^\[?([^\]]+)\]?:(\d+)$/);
       const rawIp = hp ? hp[1] : host;
       const rawPort = hp ? Number(hp[2]) || port : port;
-      if (isTailscaleV4(rawIp) && this.tsnet?.getStatus?.().enabled) {
+      let validated;
+      try {
+        validated = validatePhoneTarget(rawIp, rawPort, { allowLoopbackAnyPort: false });
+      } catch (err) {
+        sendJsonSafe({ type: 'phone_error', code: 'invalid_target', waiting: false, error: err?.message || '无效的手机地址' });
+        try { ws.close(); } catch {}
+        return;
+      }
+      host = validated.host;
+      port = validated.port;
+      if (isTailscaleV4(host) && this.tsnet?.getStatus?.().enabled) {
         try {
-          const tunPort = await this.tsnet.openTunnel(rawIp, rawPort);
+          const tunPort = await this.tsnet.openTunnel(host, port);
           host = '127.0.0.1';
           port = tunPort;
         } catch {
@@ -3673,6 +3765,7 @@ export class HostAgent {
         serial,
         host,
         port,
+        phonePin,
         onPacket: (pkt) => {
           if (closed || ws.readyState !== WebSocket.OPEN) return;
           if (pkt.audio) {

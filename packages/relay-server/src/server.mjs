@@ -78,6 +78,12 @@ function checkRateLimit(bucketMap, key, limit, windowMs = 60_000) {
       }
       if (bucketMap.size <= 3072) break;
     }
+    if (bucketMap.size > 4096) {
+      for (const k of bucketMap.keys()) {
+        bucketMap.delete(k);
+        if (bucketMap.size <= 3072) break;
+      }
+    }
   }
   return true;
 }
@@ -101,7 +107,17 @@ export function createRelayServer(options = {}) {
   const corsOrigin = options.corsOrigin ?? '*';
   const publicDevices = Boolean(options.publicDevices);
   const webDistDir = options.webDistDir ? path.resolve(options.webDistDir) : null;
-  const iceServers = buildIceServers(options.iceServers);
+  let cachedIceServers = buildIceServers(options.iceServers);
+  let cachedIceAt = Date.now();
+  const hasDynamicTurn = !options.iceServers && Boolean(process.env.TURN_SECRET);
+  const iceRefreshMs = Math.min(12 * 3600 * 1000, Math.max(60_000, (Number(process.env.TURN_TTL || 86400) * 500)));
+  const getIceServers = () => {
+    if (hasDynamicTurn && Date.now() - cachedIceAt >= iceRefreshMs) {
+      cachedIceServers = buildIceServers(options.iceServers);
+      cachedIceAt = Date.now();
+    }
+    return cachedIceServers;
+  };
   const startedAt = Date.now();
   const githubRepo = String(options.githubRepo ?? process.env.GITHUB_REPO ?? DEFAULT_GITHUB_REPO);
   const customGithubApiBase = Boolean(options.githubApiBase);
@@ -126,14 +142,17 @@ export function createRelayServer(options = {}) {
   const serverAbort = new AbortController();
 
   function resolveRequestOrigin(req) {
-    const rawProto = String(req.headers['x-forwarded-proto'] || '')
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
+    const configuredOrigin = String(options.publicOrigin ?? process.env.PUBLIC_ORIGIN ?? '').trim().replace(/\/+$/, '');
+    if (configuredOrigin) return configuredOrigin;
+    const remote = String(req?.socket?.remoteAddress || '');
+    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    const rawProto = isLoopback
+      ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
+      : '';
     const proto = rawProto === 'http' || rawProto === 'https'
       ? rawProto
       : (req.socket?.encrypted ? 'https' : 'http');
-    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    const rawHost = String((isLoopback && req.headers['x-forwarded-host']) || req.headers.host || '')
       .split(',')[0]
       .trim();
     if (!rawHost || !/^[A-Za-z0-9.:_-]+$/.test(rawHost)) return '';
@@ -645,10 +664,19 @@ export function createRelayServer(options = {}) {
         const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         written += buf.length;
         if (fh) {
-          await fh.write(buf);
-          // Commit cache file before flushing the final Content-Length byte to the client.
-          if (upLen > 0 && written === upLen) {
-            await commitCacheFile();
+          try {
+            await fh.write(buf);
+            // Commit cache file before flushing the final Content-Length byte to the client.
+            if (upLen > 0 && written === upLen) {
+              await commitCacheFile();
+            }
+          } catch {
+            const deadFh = fh;
+            const deadTmp = tmpPath;
+            fh = null;
+            tmpPath = '';
+            await deadFh.close().catch(() => {});
+            if (deadTmp) await fs.rm(deadTmp, { force: true }).catch(() => {});
           }
         }
         if (!res.write(buf)) {
@@ -740,10 +768,15 @@ export function createRelayServer(options = {}) {
   const sessions = new Map(); // sessionId -> { sessionId, deviceId, controllerWs, agentSessionWs, relayReady, pendingFrames, pendingBytes }
   const wechatStates = new Map(); // oauth state -> expiry timestamp
   const rateLimits = {
-    login: new Map(),
+    loginIp: new Map(),
+    loginUser: new Map(),
     register: new Map(),
     emailCode: new Map(),
     emailVerify: new Map(),
+    wechatStart: new Map(),
+    deviceUpsert: new Map(),
+    bind: new Map(),
+    devicesList: new Map(),
     wsConnect: new Map(),
   };
 
@@ -882,10 +915,14 @@ export function createRelayServer(options = {}) {
           return;
         }
         if (action === 'login' && req.method === 'POST') {
+          if (!checkRateLimit(rateLimits.loginIp, clientIp, 60)) {
+            json(429, { ok: false, error: '登录尝试过于频繁，请稍后再试' });
+            return;
+          }
           const body = await readBody();
           if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
           const uname = String(body.username || '').trim().toLowerCase();
-          if (!checkRateLimit(rateLimits.login, `${clientIp}:${uname}`, 20) || !checkRateLimit(rateLimits.login, clientIp, 60)) {
+          if (!checkRateLimit(rateLimits.loginUser, `${clientIp}:${uname}`, 20)) {
             json(429, { ok: false, error: '登录尝试过于频繁，请稍后再试' });
             return;
           }
@@ -924,6 +961,10 @@ export function createRelayServer(options = {}) {
           return;
         }
         if (action === 'wechat/start' && req.method === 'GET') {
+          if (!checkRateLimit(rateLimits.wechatStart, clientIp, 20)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
           const appId = process.env.WECHAT_APP_ID || '';
           if (!appId) { json(503, { ok: false, error: '微信登录未配置' }); return; }
           const now = Date.now();
@@ -980,13 +1021,21 @@ export function createRelayServer(options = {}) {
           return;
         }
         if (action === 'device' && req.method === 'POST') {
+          if (!checkRateLimit(rateLimits.deviceUpsert, clientIp, 60)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
           const body = await readBody();
           if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
           const result = accounts.upsertDevice(token, body);
-          json(result.ok ? 200 : 401, result);
+          json(result.ok ? 200 : (result.error === '未登录' ? 401 : 400), result);
           return;
         }
         if (action === 'devices' && req.method === 'GET') {
+          if (!checkRateLimit(rateLimits.devicesList, clientIp, 120)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
           const result = accounts.listDevices(token, (id) => {
             const dev = devices.get(id);
             if (!dev) return false;
@@ -1005,10 +1054,14 @@ export function createRelayServer(options = {}) {
           return;
         }
         if (action === 'bind' && req.method === 'POST') {
+          if (!checkRateLimit(rateLimits.bind, clientIp, 30)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
           const body = await readBody();
           if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
           const result = accounts.bindDevice(token, body.deviceId);
-          json(result.ok ? 200 : 401, result);
+          json(result.ok ? 200 : (result.error === '未登录' ? 401 : 400), result);
           return;
         }
         if (action === 'unbind' && req.method === 'POST') {
@@ -1024,7 +1077,7 @@ export function createRelayServer(options = {}) {
 
       if (url.pathname === '/api/ice-servers') {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ iceServers }));
+        res.end(JSON.stringify({ iceServers: getIceServers() }));
         return;
       }
 
@@ -1070,6 +1123,11 @@ export function createRelayServer(options = {}) {
       }
 
       if (url.pathname === '/api/devices') {
+        if (!checkRateLimit(rateLimits.devicesList, clientIp, 120)) {
+          res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: '请求过于频繁，请稍后再试' }));
+          return;
+        }
         const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
         const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
         const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
@@ -1095,8 +1153,8 @@ export function createRelayServer(options = {}) {
             platform: d.platform,
             capabilities: d.capabilities,
             displays: d.displays,
-            lanEndpoints: d.lanEndpoints,
-            tunnelUrl: d.tunnelUrl || null,
+            lanEndpoints: hasSecretAccess || publicDevices ? d.lanEndpoints : [],
+            tunnelUrl: hasSecretAccess || publicDevices ? (d.tunnelUrl || null) : null,
             online: d.controlWs.readyState === WebSocket.OPEN,
             lastSeenAt: d.lastSeenAt,
           }));
@@ -1275,7 +1333,7 @@ export function createRelayServer(options = {}) {
           ws.close(4001, 'invalid relay secret');
           return;
         }
-        const deviceId = String(msg.deviceId || '').trim();
+        const deviceId = String(msg.deviceId || '').trim().toUpperCase();
         if (!deviceId) {
           sendJson(ws, { type: MSG.ERROR, code: 'missing_device_id', error: 'deviceId is required' });
           return;
@@ -1303,11 +1361,12 @@ export function createRelayServer(options = {}) {
           lastSeenAt: Date.now(),
         });
 
+        const currentIceServers = getIceServers();
         sendJson(ws, {
           type: MSG.AGENT_REGISTERED,
           deviceId,
           sessionBindSecret,
-          iceServers,
+          iceServers: currentIceServers,
         });
         return;
       }
@@ -1370,6 +1429,7 @@ export function createRelayServer(options = {}) {
           pendingBytes: 0,
         });
 
+        const currentIceServers = getIceServers();
         sendJson(ws, {
           type: MSG.ROUTE_CANDIDATES,
           sessionId,
@@ -1379,14 +1439,15 @@ export function createRelayServer(options = {}) {
           displays: dev.displays,
           lanEndpoints: dev.lanEndpoints,
           tunnelUrl: dev.tunnelUrl || null,
-          iceServers,
+          iceServers: currentIceServers,
           relayAvailable: true,
         });
 
         sendJson(dev.controlWs, {
           type: MSG.CONTROLLER_CONNECT,
           sessionId,
-          iceServers,
+          iceServers: currentIceServers,
+          controllerIp: clientIp,
         });
       }
     });

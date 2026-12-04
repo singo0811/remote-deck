@@ -6,6 +6,17 @@ export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
 
 const isLoopbackUrl = (u) => /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(String(u || ''));
 
+const isHostAgentOrigin = () => {
+  if (typeof window === 'undefined') return true;
+  const { hostname, port } = window.location;
+  if (!hostname) return true;
+  if (isLoopbackUrl(hostname)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) return true;
+  if (/\.trycloudflare\.com$/i.test(hostname)) return true;
+  if (String(port) === '9601') return true;
+  return false;
+};
+
 /** Relay address configured at runtime (desktop relays its setting to the page). */
 export function setAccountApiBase(url) {
   try {
@@ -17,8 +28,8 @@ export function setAccountApiBase(url) {
 
 /**
  * Account calls must reach the relay, which owns /api/auth. When opened on a
- * relay origin, reuse that origin; when running inside the desktop local UI or
- * loopback, fall back to the built-in default relay server.
+ * relay origin, reuse that origin; when running inside the desktop local UI,
+ * loopback, LAN IP, or Cloudflare tunnel, fall back to the built-in default relay server.
  */
 export function accountApiBase() {
   if (typeof window === 'undefined') return DEFAULT_RELAY_URL;
@@ -27,7 +38,7 @@ export function accountApiBase() {
     if (configured && !isLoopbackUrl(configured)) return configured;
   } catch {}
   const origin = String(window.location.origin || '').trim().replace(/\/+$/, '');
-  if (origin && /^https?:\/\//i.test(origin) && !isLoopbackUrl(origin)) return origin;
+  if (origin && /^https?:\/\//i.test(origin) && !isHostAgentOrigin()) return origin;
   return DEFAULT_RELAY_URL;
 }
 

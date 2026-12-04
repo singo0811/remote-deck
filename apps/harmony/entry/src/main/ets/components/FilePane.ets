@@ -6,7 +6,6 @@ import {
   FrameKind,
   MsgType,
   OutMetaFileUp,
-  OutMsgFsUploadEnd,
   OutMsgFsUploadStart,
   formatBytes,
 } from '../protocol/Protocol';
@@ -20,7 +19,7 @@ export struct FilePane {
   @Prop parentPath: string = '';
   @Prop items: FileItem[] = [];
   @Prop loading: boolean = false;
-  @Prop editingPath: string = '';
+  @Prop @Watch('onEditingPathChange') editingPath: string = '';
   @Prop @Watch('onEditingContentChange') editingContent: string = '';
   @Prop editingTruncated: boolean = false;
   @Prop isDark: boolean = false;
@@ -41,17 +40,20 @@ export struct FilePane {
     return this.selectedPaths.indexOf(path) >= 0;
   }
 
-  private toggleSelected(path: string): void {
+  private setSelected(path: string, checked: boolean): void {
     const next: string[] = [];
-    let removed = false;
+    let found = false;
     for (let i = 0; i < this.selectedPaths.length; i++) {
       if (this.selectedPaths[i] === path) {
-        removed = true;
+        found = true;
+        if (checked) {
+          next.push(path);
+        }
       } else {
         next.push(this.selectedPaths[i]);
       }
     }
-    if (!removed) {
+    if (checked && !found) {
       next.push(path);
     }
     this.selectedPaths = next;
@@ -71,6 +73,10 @@ export struct FilePane {
     this.draftText = this.editingContent;
   }
 
+  onEditingPathChange(): void {
+    this.draftText = this.editingPath.length > 0 ? this.editingContent : '';
+  }
+
   onEditingContentChange(): void {
     this.draftText = this.editingContent;
   }
@@ -81,6 +87,9 @@ export struct FilePane {
 
   private async pickAndUpload(): Promise<void> {
     if (!this.client || !this.currentPath) return;
+    let f: fileIo.File | null = null;
+    let acked = false;
+    const transferId = `up-${Date.now()}`;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
@@ -90,21 +99,29 @@ export struct FilePane {
       const uri = uris[0];
       const slashIdx = uri.lastIndexOf('/');
       const rawName = slashIdx >= 0 ? uri.slice(slashIdx + 1) : 'upload.bin';
-      const fileName = decodeURIComponent(rawName);
-      const f = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      let fileName = rawName;
+      try {
+        fileName = decodeURIComponent(rawName);
+      } catch {
+        fileName = rawName;
+      }
+      f = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
       const st = fileIo.statSync(f.fd);
       const total = st.size;
-      const transferId = `up-${Date.now()}`;
+      const reqId = `us-${Date.now()}`;
 
       const startMsg: OutMsgFsUploadStart = {
         type: MsgType.FS_UPLOAD_START,
-        reqId: `us-${Date.now()}`,
+        reqId,
         transferId,
         dirPath: this.currentPath,
         fileName,
         total,
       };
+      const ackPromise = this.client.waitForUploadAck(transferId, reqId, 5000);
       this.client.sendJson(startMsg);
+      await ackPromise;
+      acked = true;
 
       const chunkSize = 64 * 1024;
       const buf = new ArrayBuffer(chunkSize);
@@ -112,25 +129,36 @@ export struct FilePane {
       this.uploadPct = 0;
       while (offset < total || total === 0) {
         const readLen = total === 0 ? 0 : fileIo.readSync(f.fd, buf, { offset, length: chunkSize });
+        if (total > 0 && readLen <= 0) {
+          throw new Error('读取本地文件提前结束');
+        }
         offset += readLen;
-        const done = offset >= total;
+        const done = total === 0 || offset >= total;
         const slice = new Uint8Array(buf.slice(0, readLen));
         const meta: OutMetaFileUp = { transferId, done };
-        this.client.sendBinary(FrameKind.FILE_UP, meta, slice);
+        const sent = this.client.sendBinary(FrameKind.FILE_UP, meta, slice);
+        if (!sent) {
+          throw new Error('上传数据发送失败');
+        }
         this.uploadPct = total > 0 ? Math.round((offset / total) * 100) : 100;
         if (done) break;
       }
-      fileIo.closeSync(f);
-      const endMsg: OutMsgFsUploadEnd = {
-        type: MsgType.FS_UPLOAD_END,
-        reqId: `ue-${Date.now()}`,
-        transferId,
-      };
-      this.client.sendJson(endMsg);
       this.uploadPct = -1;
     } catch {
+      if (acked) {
+        const cancelMeta: OutMetaFileUp = { transferId, done: false, cancel: true };
+        this.client?.sendBinary(FrameKind.FILE_UP, cancelMeta, new Uint8Array(0));
+      }
       this.uploadPct = -1;
       this.onToast('选择或上传文件失败');
+    } finally {
+      if (f !== null) {
+        try {
+          fileIo.closeSync(f);
+        } catch {
+          // Ignore close error
+        }
+      }
     }
   }
 
@@ -325,8 +353,8 @@ export struct FilePane {
                     .selectedColor('#3B82F6')
                     .width(22)
                     .height(22)
-                    .onChange(() => {
-                      this.toggleSelected(item.path);
+                    .onChange((checked: boolean) => {
+                      this.setSelected(item.path, checked);
                     })
 
                   Text(item.isDir ? '目录' : '文件')

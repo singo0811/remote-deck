@@ -10,6 +10,14 @@ const execFileAsync = promisify(execFile);
  * Resolve the installed @deveco/deveco-cli Node entrypoint when available so
  * arguments (including non-ASCII UI text) pass directly via execFile without cmd.exe.
  */
+function assertSafeCliToken(val, label = 'parameter') {
+  const s = String(val || '').trim();
+  if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return s;
+}
+
 export function resolveDevecocliRunner() {
   const candidates = [];
   if (process.env.DEVECO_CLI_JS) {
@@ -27,15 +35,15 @@ export function resolveDevecocliRunner() {
   }
   for (const file of candidates) {
     if (file && existsSync(file)) {
-      return { cmd: process.execPath, prefixArgs: [file] };
+      return { cmd: process.execPath, prefixArgs: [file], isCmd: false };
     }
   }
-  return { cmd: 'devecocli', prefixArgs: [] };
+  return { cmd: 'devecocli', prefixArgs: [], isCmd: process.platform === 'win32' };
 }
 
 function appendDevice(args, device) {
   if (device && String(device).trim()) {
-    args.push('--device', String(device).trim());
+    args.push('--device', assertSafeCliToken(device, 'device'));
   }
 }
 
@@ -58,7 +66,7 @@ export function buildDevecocliArgs(action, params = {}) {
       if (params.mode === 'full' || params.mode === 'simplified') {
         args.push('--mode', params.mode);
       }
-      if (params.id) args.push('--id', String(params.id));
+      if (params.id) args.push('--id', assertSafeCliToken(params.id, 'id'));
       if (Number.isFinite(params.window)) args.push('--window', String(params.window));
       if (params.allWindows) args.push('--all-windows');
       appendDevice(args, params.device);
@@ -69,7 +77,7 @@ export function buildDevecocliArgs(action, params = {}) {
       const kind = params.kind === 'doubleclick' || params.kind === 'longclick' ? params.kind : 'click';
       const args = ['ui', kind];
       if (params.id) {
-        args.push('--id', String(params.id));
+        args.push('--id', assertSafeCliToken(params.id, 'id'));
         if (Number.isFinite(params.window)) args.push('--window', String(params.window));
       } else {
         if (!Number.isFinite(params.x) || !Number.isFinite(params.y)) {
@@ -120,7 +128,7 @@ export function buildDevecocliArgs(action, params = {}) {
       }
       const args = ['ui', 'text', params.text];
       if (params.id) {
-        args.push('--id', String(params.id));
+        args.push('--id', assertSafeCliToken(params.id, 'id'));
         if (Number.isFinite(params.window)) args.push('--window', String(params.window));
       } else if (Number.isFinite(params.x) && Number.isFinite(params.y)) {
         args.push(String(Math.round(params.x)), String(Math.round(params.y)));
@@ -147,8 +155,22 @@ export function buildDevecocliArgs(action, params = {}) {
 }
 
 export async function runDevecocli(args, timeoutMs = 20000) {
-  const { cmd, prefixArgs } = resolveDevecocliRunner();
-  const { stdout, stderr } = await execFileAsync(cmd, [...prefixArgs, ...args], {
+  const { cmd, prefixArgs, isCmd } = resolveDevecocliRunner();
+  const fullArgs = [...prefixArgs, ...args];
+  if (isCmd) {
+    for (const a of fullArgs) {
+      if (/[&|<>^%!\r\n"]/.test(String(a))) {
+        throw new Error('Unsafe argument for Windows devecocli command');
+      }
+    }
+    const { stdout, stderr } = await execFileAsync('cmd.exe', ['/d', '/s', '/c', cmd, ...fullArgs], {
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return [stdout, stderr].filter(Boolean).join('\n').trim();
+  }
+  const { stdout, stderr } = await execFileAsync(cmd, fullArgs, {
     timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,

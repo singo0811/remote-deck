@@ -6,7 +6,7 @@ const MAX_ITEMS = 48;
 const MAX_THUMBS = 24;
 
 export function buildDeviceKey(item) {
-  const mode = item?.mode === 'relay' ? 'relay' : 'lan';
+  const mode = item?.mode === 'relay' ? 'relay' : item?.mode === 'auto' ? 'auto' : 'lan';
   const id = String(item?.deviceId || '').trim().toUpperCase();
   const url = String(item?.directUrl || item?.serverUrl || '').trim().replace(/\/+$/, '');
   return id ? `${mode}::${id}` : `${mode}::${url}`;
@@ -22,9 +22,9 @@ function normalizeTags(raw) {
 }
 
 function normalizeRecord(raw = {}) {
-  const mode = raw.mode === 'relay' ? 'relay' : 'lan';
+  const mode = raw.mode === 'relay' ? 'relay' : raw.mode === 'auto' ? 'auto' : raw.mode === 'direct' ? 'direct' : 'lan';
   const deviceId = String(raw.deviceId || '').trim().toUpperCase();
-  const directUrl = String(raw.directUrl || (mode === 'lan' ? raw.serverUrl : '') || '').trim();
+  const directUrl = String(raw.directUrl || (mode === 'direct' ? raw.serverUrl : '') || '').trim();
   const serverUrl = String(raw.serverUrl || '').trim();
   const key = String(raw.key || buildDeviceKey({ mode, deviceId, directUrl, serverUrl }));
   return {
