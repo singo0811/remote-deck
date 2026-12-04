@@ -46,7 +46,8 @@ echo   ----------------------------------------
 echo   安装目录: %DEST%
 echo.
 
-taskkill /IM RemoteDeck.exe /F >nul 2>&1
+taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
+taskkill /IM remote-native.exe /T /F >nul 2>&1
 
 rem A previous install can leave file handles/ACLs behind (the SYSTEM watchdog
 rem may still hold the old copy). Move it aside instead of deleting in place so
@@ -127,9 +128,9 @@ if "%DEST:~-1%"=="\\" set "DEST=%DEST:~0,-1%"
 
 echo.
 echo   正在卸载 RemoteDeck...
-taskkill /IM RemoteDeck.exe /F >nul 2>&1
-taskkill /IM remote-native.exe /F >nul 2>&1
-taskkill /IM remote-deck-svc.exe /F >nul 2>&1
+taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
+taskkill /IM remote-native.exe /T /F >nul 2>&1
+taskkill /IM remote-deck-svc.exe /T /F >nul 2>&1
 
 reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RemoteDeck" /f >nul 2>&1
 

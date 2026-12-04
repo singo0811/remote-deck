@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -267,5 +268,110 @@ func TestOpenAppendedTarZstAndExtractPayload(t *testing.T) {
 	_ = bzw.Close()
 	if err := extractPayloadFromTarZst(bytes.NewReader(badBuf.Bytes()), 1, filepath.Join(tmp, "bad-out"), nil); err == nil {
 		t.Fatalf("expected Tar-Slip path traversal to fail")
+	}
+}
+
+func makeTestStageDir(t *testing.T, base, name string) string {
+	t.Helper()
+	dir := filepath.Join(base, name)
+	nested := filepath.Join(dir, "resources", "app")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "RemoteDeck.exe"), []byte("exe-binary-payload"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "app.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestCommitStageDirRetriesTransientLock(t *testing.T) {
+	tmp := t.TempDir()
+	stageDir := makeTestStageDir(t, tmp, "RemoteDeck.staging-101")
+	destDir := filepath.Join(tmp, "RemoteDeck")
+
+	f, err := os.Open(filepath.Join(stageDir, "RemoteDeck.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneClose := make(chan struct{})
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		_ = f.Close()
+		close(doneClose)
+	}()
+
+	finalDest, cleanupSync, err := commitStageDir(stageDir, destDir, false, 12, 80*time.Millisecond, nil)
+	<-doneClose
+	if err != nil {
+		t.Fatalf("commitStageDir failed on transient lock: %v", err)
+	}
+	if finalDest != destDir {
+		t.Fatalf("unexpected finalDest: got %q want %q", finalDest, destDir)
+	}
+	if cleanupSync {
+		t.Fatalf("expected cleanupSync=false after successful rename")
+	}
+	if b, err := os.ReadFile(filepath.Join(destDir, "RemoteDeck.exe")); err != nil || string(b) != "exe-binary-payload" {
+		t.Fatalf("missing RemoteDeck.exe after retry rename: err=%v got=%q", err, string(b))
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stageDir to be moved away after rename")
+	}
+}
+
+func TestCommitStageDirFallsBackToCopyWhenStageLocked(t *testing.T) {
+	tmp := t.TempDir()
+	stageDir := makeTestStageDir(t, tmp, "RemoteDeck.staging-202")
+	destDir := filepath.Join(tmp, "RemoteDeck")
+
+	f, err := os.Open(filepath.Join(stageDir, "RemoteDeck.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	finalDest, cleanupSync, err := commitStageDir(stageDir, destDir, false, 3, 40*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("commitStageDir failed under persistent rename lock: %v", err)
+	}
+	if finalDest != destDir {
+		t.Fatalf("unexpected finalDest: got %q want %q", finalDest, destDir)
+	}
+	if cleanupSync {
+		t.Fatalf("expected cleanupSync=false when copy succeeded")
+	}
+	if b, err := os.ReadFile(filepath.Join(destDir, "RemoteDeck.exe")); err != nil || string(b) != "exe-binary-payload" {
+		t.Fatalf("missing RemoteDeck.exe after copy fallback: err=%v got=%q", err, string(b))
+	}
+	if b, err := os.ReadFile(filepath.Join(destDir, "resources", "app", "app.js")); err != nil || string(b) != "console.log('ok');" {
+		t.Fatalf("missing nested app.js after copy fallback: err=%v got=%q", err, string(b))
+	}
+}
+
+func TestCommitStageDirFallsBackToAltDirWhenDestBlocked(t *testing.T) {
+	tmp := t.TempDir()
+	stageDir := makeTestStageDir(t, tmp, "RemoteDeck.staging-303")
+	destDir := filepath.Join(tmp, "RemoteDeck")
+	// Make destDir a non-empty directory where RemoteDeck.exe is a directory so both Rename and Copy fail.
+	if err := os.MkdirAll(filepath.Join(destDir, "RemoteDeck.exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	finalDest, cleanupSync, err := commitStageDir(stageDir, destDir, false, 2, 30*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("commitStageDir failed when primary dest blocked: %v", err)
+	}
+	wantAlt := destDir + "-2"
+	if finalDest != wantAlt {
+		t.Fatalf("unexpected fallback finalDest: got %q want %q", finalDest, wantAlt)
+	}
+	if cleanupSync {
+		t.Fatalf("expected cleanupSync=false after fallback move")
+	}
+	if b, err := os.ReadFile(filepath.Join(wantAlt, "RemoteDeck.exe")); err != nil || string(b) != "exe-binary-payload" {
+		t.Fatalf("missing RemoteDeck.exe in altDir: err=%v got=%q", err, string(b))
 	}
 }

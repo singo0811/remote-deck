@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -345,25 +346,173 @@ func waitForPidExit(pid int) {
 	_, _ = syscall.WaitForSingleObject(h, 12000)
 }
 
+func scheduleAsyncRemoveDir(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	cmd := exec.Command(
+		"cmd.exe",
+		"/c",
+		fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & rd /s /q "%s" >nul 2>&1 & if exist "%s" (ping 127.0.0.1 -n 6 >nul & rd /s /q "%s" >nul 2>&1)`, dir, dir, dir),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000,
+	}
+	_ = cmd.Start()
+}
+
 func retireExistingDir(destDir string) bool {
 	if _, err := os.Stat(destDir); os.IsNotExist(err) {
 		return true
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		retired := fmt.Sprintf("%s.old-%d", destDir, time.Now().UnixMilli())
 		if err := os.Rename(destDir, retired); err == nil {
-			cmd := exec.Command("cmd.exe", "/c", fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & rd /s /q "%s"`, retired))
-			cmd.SysProcAttr = &syscall.SysProcAttr{
-				HideWindow:    true,
-				CreationFlags: 0x08000000,
-			}
-			_ = cmd.Start()
+			scheduleAsyncRemoveDir(retired)
 			return true
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 	// Never run os.RemoveAll on a locked directory, which would partially corrupt a running install.
 	return false
+}
+
+func renameDirWithRetry(src, dst string, attempts int, baseDelay time.Duration, onRetry func(attempt int)) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if baseDelay <= 0 {
+		baseDelay = 100 * time.Millisecond
+	}
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			if onRetry != nil {
+				onRetry(attempt)
+			}
+			delay := baseDelay * time.Duration(attempt-1)
+			if delay > 500*time.Millisecond {
+				delay = 500 * time.Millisecond
+			}
+			time.Sleep(delay)
+		}
+		lastErr = os.Rename(src, dst)
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return lastErr
+}
+
+func copyFileWithRetry(src, dst string, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	var lastErr error
+	for attempt := 1; attempt <= 6; attempt++ {
+		if attempt > 1 {
+			delay := 100 * time.Millisecond * time.Duration(attempt-1)
+			if delay > 400*time.Millisecond {
+				delay = 400 * time.Millisecond
+			}
+			time.Sleep(delay)
+		}
+		in, err := os.Open(src)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		lastErr = writeStreamToFile(dst, mode, in)
+		_ = in.Close()
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return lastErr
+}
+
+func copyDirWithRetry(srcDir, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		return copyFileWithRetry(path, target, fileModeForTarget(target))
+	})
+}
+
+func commitStageDir(
+	stageDir, destDir string,
+	extractOnly bool,
+	renameAttempts int,
+	retryDelay time.Duration,
+	report func(pct int, msg string),
+) (string, bool, error) {
+	notify := func(pct int, msg string) {
+		if report != nil {
+			report(pct, msg)
+		}
+	}
+
+	renameErr := renameDirWithRetry(stageDir, destDir, renameAttempts, retryDelay, func(attempt int) {
+		if attempt == 2 {
+			notify(89, "正在等待系统安全扫描完成...")
+		}
+	})
+	if renameErr == nil {
+		return destDir, false, nil
+	}
+
+	writeInstallerLog("Direct stage rename failed (" + renameErr.Error() + "); falling back to file copy into " + destDir)
+	notify(90, "目录重命名受限，正在安全写入安装目录...")
+
+	copyErr := copyDirWithRetry(stageDir, destDir)
+	if copyErr == nil {
+		if _, statErr := os.Stat(filepath.Join(destDir, "RemoteDeck.exe")); statErr == nil {
+			scheduleAsyncRemoveDir(stageDir)
+			return destDir, false, nil
+		} else {
+			copyErr = statErr
+		}
+	}
+
+	lastErr := copyErr
+	if !extractOnly {
+		altDir := pickFallbackDestDir(destDir)
+		writeInstallerLog("Primary dest copy failed (" + copyErr.Error() + "); falling back to alternate dir " + altDir)
+		if altRenameErr := renameDirWithRetry(stageDir, altDir, 4, retryDelay, nil); altRenameErr == nil {
+			return altDir, false, nil
+		}
+		altCopyErr := copyDirWithRetry(stageDir, altDir)
+		if altCopyErr == nil {
+			if _, statErr := os.Stat(filepath.Join(altDir, "RemoteDeck.exe")); statErr == nil {
+				scheduleAsyncRemoveDir(stageDir)
+				return altDir, false, nil
+			} else {
+				altCopyErr = statErr
+			}
+		}
+		lastErr = altCopyErr
+	}
+
+	return "", true, fmt.Errorf(
+		"写入安装目录失败，可能被安全软件（Windows Defender / 360 / 火绒等）拦截或目录无写入权限。建议暂时放行或点击「浏览」改选其他目录（如 D:\\RemoteDeck）后重试。\n\n详细信息: %w",
+		lastErr,
+	)
 }
 
 func pickFallbackDestDir(baseDir string) string {
@@ -578,9 +727,9 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 
 	if !opts.ExtractOnly {
 		report(83, "正在停止旧版本进程...")
-		_ = runHidden("taskkill", "/IM", "RemoteDeck.exe", "/F")
-		_ = runHidden("taskkill", "/IM", "remote-native.exe", "/F")
-		time.Sleep(300 * time.Millisecond)
+		_ = runHidden("taskkill", "/IM", "RemoteDeck.exe", "/T", "/F")
+		_ = runHidden("taskkill", "/IM", "remote-native.exe", "/T", "/F")
+		time.Sleep(500 * time.Millisecond)
 	}
 
 	report(88, "正在安装到目标目录...")
@@ -591,10 +740,12 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 		destDir = pickFallbackDestDir(destDir)
 		writeInstallerLog("Primary destDir locked; using fallback dir " + destDir)
 	}
-	if err := os.Rename(stageDir, destDir); err != nil {
-		return fmt.Errorf("写入安装目录失败: %w", err)
+	finalDest, cleanupStageSync, err := commitStageDir(stageDir, destDir, opts.ExtractOnly, 14, 150*time.Millisecond, report)
+	cleanupStage = cleanupStageSync
+	if err != nil {
+		return err
 	}
-	cleanupStage = false
+	destDir = finalDest
 
 	newExe := filepath.Join(destDir, "RemoteDeck.exe")
 	iconPath := newExe
