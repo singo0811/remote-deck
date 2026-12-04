@@ -233,12 +233,7 @@ export class RemoteControllerClient extends EventEmitter {
   async captureFullFrame({ displayId = 0, scale = 0.85, quality = 82, timeoutMs = 8000 } = {}) {
     await this.connect();
     const waitFrame = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.frameWaiters.findIndex((w) => w.resolve === resolve);
-        if (idx >= 0) this.frameWaiters.splice(idx, 1);
-        reject(new Error('等待屏幕截图超时'));
-      }, timeoutMs);
-      this.frameWaiters.push({
+      const entry = {
         resolve: (frame) => {
           clearTimeout(timer);
           resolve(frame);
@@ -247,7 +242,13 @@ export class RemoteControllerClient extends EventEmitter {
           clearTimeout(timer);
           reject(err);
         },
-      });
+      };
+      const timer = setTimeout(() => {
+        const idx = this.frameWaiters.indexOf(entry);
+        if (idx >= 0) this.frameWaiters.splice(idx, 1);
+        reject(new Error('等待屏幕截图超时'));
+      }, timeoutMs);
+      this.frameWaiters.push(entry);
     });
     this.sendJson({
       type: MSG.SCREEN_START,
@@ -382,21 +383,33 @@ export class RemoteControllerClient extends EventEmitter {
     });
   }
 
-  async execCommand(command, { shell = 'powershell', timeoutMs = 8000 } = {}) {
+  async execCommand(command, { shell, timeoutMs = 8000 } = {}) {
     await this.connect();
+    const effShell = shell || (this.authInfo?.platform === 'win32' || !this.authInfo?.platform ? 'powershell' : 'sh');
     const seq = this.reqSeq++;
     const id = `mcp-pty-${Date.now()}-${seq}`;
     let output = '';
     const marker = `__RD_DONE_${seq}__`;
     const sentinelCmd =
-      shell === 'powershell' || shell === 'pwsh'
+      effShell === 'powershell' || effShell === 'pwsh'
         ? `${command}; Write-Output ('__RD_' + 'DONE_${seq}__')\r\n`
-        : shell === 'cmd'
+        : effShell === 'cmd'
           ? `${command} & echo __RD_^DONE_${seq}__\r\n`
-          : `${command}; printf '%s%s\\n' '__RD_' 'DONE_${seq}__'\r\n`;
+          : `${command}; printf '%s%s\\n' '__RD_' 'DONE_${seq}__'\n`;
     return new Promise((resolve) => {
       let finished = false;
+      let inputSent = false;
       let quietTimer = null;
+      const sendInputOnce = () => {
+        if (finished || inputSent) return;
+        inputSent = true;
+        clearTimeout(sendTimer);
+        try {
+          this.sendJson({ type: MSG.PTY_INPUT, id, data: sentinelCmd });
+        } catch {
+          done();
+        }
+      };
       const done = () => {
         if (finished) return;
         finished = true;
@@ -404,12 +417,16 @@ export class RemoteControllerClient extends EventEmitter {
         clearTimeout(quietTimer);
         clearTimeout(sendTimer);
         this.off('pty_output', onOut);
+        this.off(MSG.PTY_OPENED, onOpened);
         this.off(MSG.PTY_EXIT, onExit);
         this.off('close', done);
         try {
           this.sendJson({ type: MSG.PTY_CLOSE, id });
         } catch {}
         resolve(output);
+      };
+      const onOpened = (ev) => {
+        if (ev.id === id) sendInputOnce();
       };
       const onOut = (ev) => {
         if (ev.id !== id) return;
@@ -424,16 +441,11 @@ export class RemoteControllerClient extends EventEmitter {
       };
       const hardTimer = setTimeout(done, timeoutMs);
       this.on('pty_output', onOut);
+      this.on(MSG.PTY_OPENED, onOpened);
       this.on(MSG.PTY_EXIT, onExit);
       this.on('close', done);
-      this.sendJson({ type: MSG.PTY_OPEN, id, cols: 120, rows: 30, shell });
-      const sendTimer = setTimeout(() => {
-        try {
-          this.sendJson({ type: MSG.PTY_INPUT, id, data: sentinelCmd });
-        } catch {
-          done();
-        }
-      }, 350);
+      this.sendJson({ type: MSG.PTY_OPEN, id, cols: 120, rows: 30, shell: effShell });
+      const sendTimer = setTimeout(sendInputOnce, 1200);
     });
   }
 

@@ -519,7 +519,14 @@ export struct ScreenPane {
    * so panning never leaves trails and never causes flicker.
    */
   private drawFrame(pm: image.PixelMap, meta: ScreenFrameMeta | null): void {
-    const rect = this.getRenderedImageRect();
+    const baseRect = this.getRenderedImageRect();
+    const useRoi = meta !== null && meta.hasRoi === true && (meta.roiW ?? 0) > 0.01 && (meta.roiH ?? 0) > 0.01;
+    const rect: ImageRect = useRoi ? {
+      x: baseRect.x + (meta!.roiX ?? 0) * baseRect.w,
+      y: baseRect.y + (meta!.roiY ?? 0) * baseRect.h,
+      w: (meta!.roiW ?? 1) * baseRect.w,
+      h: (meta!.roiH ?? 1) * baseRect.h,
+    } : baseRect;
     const frameW = meta !== null && meta.width > 0 ? meta.width : rect.w;
     const frameH = meta !== null && meta.height > 0 ? meta.height : rect.h;
     const kx = frameW > 0 ? rect.w / frameW : 1;
@@ -541,7 +548,9 @@ export struct ScreenPane {
     }
     const rectKey = `${rect.x.toFixed(1)},${rect.y.toFixed(1)},${rect.w.toFixed(1)},${rect.h.toFixed(1)}`;
     if (rectKey !== this.lastDrawRectKey) {
-      this.canvasCtx.clearRect(0, 0, this.areaWidth + 4, this.areaHeight + 4);
+      if (!useRoi) {
+        this.canvasCtx.clearRect(0, 0, this.areaWidth + 4, this.areaHeight + 4);
+      }
       this.lastDrawRectKey = rectKey;
     }
     this.hasFullBaseline = true;
@@ -980,6 +989,8 @@ export struct ScreenPane {
                     const bf = this.bufferedVideoFrame;
                     this.bufferedVideoFrame = null;
                     this.handleVideoFrame(bf.data, bf.meta);
+                  } else {
+                    this.client?.requestKeyFrame();
                   }
                 })
                 .onDestroy(() => {

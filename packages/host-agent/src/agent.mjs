@@ -490,20 +490,29 @@ export async function loadOrCreateIdentity(configPath, overrides = {}) {
   const pin = overrides.pin || saved.pin || generatePairingPin(8);
   const deviceName = overrides.deviceName || saved.deviceName || os.hostname();
   const permanentPin = overrides.permanentPin ?? saved.permanentPin ?? '';
+  const agentKey = overrides.agentKey || saved.agentKey || crypto.randomBytes(24).toString('hex');
   const passwordMode = ['both', 'temp', 'permanent'].includes(overrides.passwordMode || saved.passwordMode)
     ? (overrides.passwordMode || saved.passwordMode)
     : 'both';
 
-  if (configPath && (!saved.deviceId || !saved.pin || overrides.persist)) {
-    await fs.mkdir(path.dirname(configPath), { recursive: true });
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({ ...saved, deviceId, pin, deviceName, permanentPin, passwordMode }, null, 2),
-      'utf8',
-    );
+  if (configPath && (!saved.deviceId || !saved.pin || !saved.agentKey || overrides.persist)) {
+    try {
+      await fs.mkdir(path.dirname(configPath), { recursive: true });
+      await fs.writeFile(
+        configPath,
+        JSON.stringify({ ...saved, deviceId, pin, deviceName, permanentPin, passwordMode, agentKey }, null, 2),
+        'utf8',
+      );
+    } catch (err) {
+      if ((err?.code === 'EACCES' || err?.code === 'EPERM') && !overrides.strictPersist) {
+        console.warn(`[remote-deck] identity path not writable (${configPath}): ${err.message}`);
+      } else {
+        throw err;
+      }
+    }
   }
 
-  return { deviceId, pin, deviceName, permanentPin, passwordMode };
+  return { deviceId, pin, deviceName, permanentPin, passwordMode, agentKey };
 }
 
 export class HostAgent {
@@ -514,6 +523,11 @@ export class HostAgent {
     this.relayUrl = options.relayUrl || '';
     this.relaySecret = options.relaySecret || '';
     this.webDistDir = options.webDistDir ? path.resolve(options.webDistDir) : null;
+    this.hotWebAllowedRoots = Array.isArray(options.hotWebAllowedRoots)
+      ? options.hotWebAllowedRoots.filter(Boolean).map((r) => path.resolve(r))
+      : options.hotWebAllowedRoot
+        ? [path.resolve(options.hotWebAllowedRoot)]
+        : null;
     this.configPath = options.configPath || null;
     this.enableQuickTunnel = Boolean(options.quickTunnel);
     this.onStatusChange = options.onStatusChange || null;
@@ -771,6 +785,7 @@ export class HostAgent {
         deviceName: this.deviceName,
         permanentPin: this.permanentPin,
         passwordMode: this.passwordMode,
+        agentKey: this.agentKey,
         persist: true,
       }).catch(() => {});
     }
@@ -789,6 +804,7 @@ export class HostAgent {
         deviceName: this.deviceName,
         permanentPin: this.permanentPin,
         passwordMode: this.passwordMode,
+        agentKey: this.agentKey,
         persist: true,
       }).catch(() => {});
     }
@@ -960,6 +976,7 @@ export class HostAgent {
         deviceName: this.deviceName,
         permanentPin: this.permanentPin,
         passwordMode: this.passwordMode,
+        agentKey: this.agentKey,
         persist: true,
       });
     }
@@ -1109,6 +1126,7 @@ export class HostAgent {
     this.deviceId = identity.deviceId;
     this.pin = identity.pin;
     this.deviceName = identity.deviceName;
+    this.agentKey = identity.agentKey || '';
     this.permanentPin = this.permanentPin || identity.permanentPin || '';
     if (!this.passwordModeExplicit && identity.passwordMode) {
       this.passwordMode = identity.passwordMode;
@@ -1335,12 +1353,12 @@ export class HostAgent {
       /^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || '').trim());
     const getHttpClientKey = (req) => {
       const remoteIp = req.socket?.remoteAddress || 'unknown';
-      const loopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+      const loopback = !req.socket?.__rdViaTsnet && (remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1');
       if (loopback && req.headers['cf-ray']) {
         const fwd = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
         if (fwd) return `http:${fwd}`;
       }
-      return `http:${remoteIp}`;
+      return `http:${req.socket?.__rdViaTsnet ? 'tsnet:' : ''}${remoteIp}`;
     };
     const isValidHttpPin = (candidate) => {
       if (!this.pin && !this.permanentPin) return true;
@@ -1376,6 +1394,18 @@ export class HostAgent {
         prev.lockedUntil = now + this.authLockoutMs;
         prev.count = 0;
       }
+      if (this.authFailures.size > 512) {
+        for (const [k, rec] of this.authFailures) {
+          if (now > rec.lockedUntil && now - rec.lastFailAt >= windowMs) {
+            this.authFailures.delete(k);
+          }
+        }
+        while (this.authFailures.size > 1024) {
+          const oldest = this.authFailures.keys().next().value;
+          if (oldest === undefined) break;
+          this.authFailures.delete(oldest);
+        }
+      }
       this.authFailures.set(key, prev);
       return { ok: false, locked: prev.lockedUntil > now, retryAfterMs: Math.max(0, prev.lockedUntil - now) };
     };
@@ -1396,10 +1426,17 @@ export class HostAgent {
         }
         const url = new URL(req.url || '/', 'http://localhost');
         const directLoopback = isDirectLoopback(req);
-        const allowPrivileged = () => {
-          if (directLoopback && sameOrigin) return { ok: true };
+        const allowPrivileged = ({ permKey = null, requireNoApprovalForRemote = true } = {}) => {
+          if (directLoopback && sameOrigin && hasValidControlToken(req)) return { ok: true };
           const resCheck = checkHttpPinAttempt(req, req.headers['x-remotedeck-pin']);
-          return resCheck;
+          if (!resCheck.ok) return resCheck;
+          if (requireNoApprovalForRemote && this.requireApproval) {
+            return { ok: false, locked: false, error: '主机已开启弹窗确认，请使用远程桌面控制端连接' };
+          }
+          if (permKey && !this.permissions[permKey]) {
+            return { ok: false, locked: false, error: '未授予对应远程控制权限' };
+          }
+          return { ok: true };
         };
         const forbidOrLocked = (check) => {
           if (check?.locked) {
@@ -1408,7 +1445,7 @@ export class HostAgent {
             return;
           }
           res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+          res.end(JSON.stringify({ ok: false, error: check?.error || 'Forbidden' }));
         };
         const forbid = () => forbidOrLocked({ locked: false });
         if (url.pathname === '/api/info' || url.pathname === '/api/health') {
@@ -1546,6 +1583,17 @@ export class HostAgent {
               return;
             }
             const resolvedDir = path.resolve(nextDir);
+            if (Array.isArray(this.hotWebAllowedRoots) && this.hotWebAllowedRoots.length > 0) {
+              const insideAllowed = this.hotWebAllowedRoots.some((root) => {
+                const relRoot = path.relative(root, resolvedDir);
+                return relRoot === '' || (relRoot !== '..' && !relRoot.startsWith(`..${path.sep}`) && !relRoot.startsWith('../') && !path.isAbsolute(relRoot));
+              });
+              if (!insideAllowed) {
+                res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: 'Hot-web path outside allowed directory' }));
+                return;
+              }
+            }
             const stHtml = await fs.stat(path.join(resolvedDir, 'index.html')).catch(() => null);
             const stJs = await fs.stat(path.join(resolvedDir, 'app.js')).catch(() => null);
             if (!stHtml?.isFile() || !stJs?.isFile()) {
@@ -1591,6 +1639,8 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/lan-devices') {
+          const auth = allowPrivileged();
+          if (!auth.ok) { forbidOrLocked(auth); return; }
           const now = Date.now();
           if (now - (this.lastLanScanAt || 0) < 3000) {
             res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
@@ -1607,7 +1657,7 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones' && req.method === 'GET') {
-          const auth = allowPrivileged();
+          const auth = allowPrivileged({ permKey: PERMISSIONS.VIEW });
           if (!auth.ok) { forbidOrLocked(auth); return; }
           const devices = await listConnectedPhones();
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
@@ -1615,7 +1665,7 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones/frame' && req.method === 'GET') {
-          const auth = allowPrivileged();
+          const auth = allowPrivileged({ permKey: PERMISSIONS.VIEW });
           if (!auth.ok) { forbidOrLocked(auth); return; }
           try {
             const serial = url.searchParams.get('serial') || '';
@@ -1634,7 +1684,7 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones/connect' && req.method === 'POST') {
-          const auth = allowPrivileged();
+          const auth = allowPrivileged({ permKey: PERMISSIONS.CONTROL });
           if (!auth.ok || !isJsonContentType(req)) { forbidOrLocked(auth); return; }
           let body = {};
           try {
@@ -1657,7 +1707,7 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/phones/input' && req.method === 'POST') {
-          const auth = allowPrivileged();
+          const auth = allowPrivileged({ permKey: PERMISSIONS.CONTROL });
           if (!auth.ok || !isJsonContentType(req)) { forbidOrLocked(auth); return; }
           let body = {};
           try {
@@ -1700,11 +1750,11 @@ export class HostAgent {
         return;
       }
       if (url.pathname === '/ws/phone-stream') {
-        const directLoopback = isDirectLoopback(req) && isSameOriginBrowser(req);
+        const directLoopback = isDirectLoopback(req) && isSameOriginBrowser(req) && hasValidControlToken(req);
         const qPin = String(url.searchParams.get('pin') || '').trim();
         if (!directLoopback) {
           const pinCheck = checkHttpPinAttempt(req, qPin);
-          if (!pinCheck.ok) {
+          if (!pinCheck.ok || this.requireApproval || !this.permissions.view) {
             socket.destroy();
             return;
           }
@@ -1720,7 +1770,7 @@ export class HostAgent {
       }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         const ip = socket.remoteAddress || '';
-        const localProxy = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+        const localProxy = !socket.__rdViaTsnet && (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1');
         const viaTunnel = localProxy && Boolean(req.headers['cf-ray']);
         const channel = socket.__rdViaTsnet ? 'tailscale' : (viaTunnel ? 'tunnel' : 'lan');
         const realIp = viaTunnel
@@ -1919,6 +1969,7 @@ export class HostAgent {
         lanEndpoints: this.getLanEndpoints(),
         tunnelUrl: this.tunnelUrl,
         relaySecret: this.relaySecret,
+        agentKey: this.agentKey,
       }));
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = setInterval(() => this.#sendHeartbeat(), 15000);
@@ -2439,28 +2490,29 @@ export class HostAgent {
             const env = decodeBinaryEnvelope(data);
             if (env.kind === FRAME_KIND.FILE_UP) {
               const { transferId, done, cancel } = env.meta || {};
-              if (!transferId) return;
+              const tid = String(transferId || '').trim();
+              if (!tid || !ownedUploads.has(tid)) return;
               if (cancel) {
-                ownedUploads.delete(transferId);
-                await this.files.abortUpload(transferId);
-                session.sendJson({ type: MSG.FS_RESULT, op: 'upload_cancelled', transferId, ok: true });
+                ownedUploads.delete(tid);
+                await this.files.abortUpload(tid);
+                session.sendJson({ type: MSG.FS_RESULT, op: 'upload_cancelled', transferId: tid, ok: true });
                 return;
               }
               if (env.payload.byteLength > 0) {
-                await this.files.appendUploadChunk(transferId, env.payload);
+                await this.files.appendUploadChunk(tid, env.payload);
               }
               if (done) {
-                ownedUploads.delete(transferId);
+                ownedUploads.delete(tid);
                 // Always answer with a correlated upload_done so the client can
                 // tell success from a remote write failure (disk full, perms).
                 try {
-                  const res = await this.files.finishUpload(transferId);
-                  session.sendJson({ type: MSG.FS_RESULT, op: 'upload_done', transferId, ok: true, ...res });
+                  const res = await this.files.finishUpload(tid);
+                  session.sendJson({ type: MSG.FS_RESULT, op: 'upload_done', transferId: tid, ok: true, ...res });
                 } catch (err) {
                   session.sendJson({
                     type: MSG.FS_RESULT,
                     op: 'upload_done',
-                    transferId,
+                    transferId: tid,
                     ok: false,
                     error: err?.message || 'finish failed',
                   });
@@ -2543,6 +2595,7 @@ export class HostAgent {
               clearTimeout(authTimer);
               authTimer = null;
               const displays = await this.refreshDisplays();
+              if (!transport.isOpen() || !this.sessions.has(session)) return;
               session.sendJson({
                 type: MSG.AUTH_OK,
                 deviceId: this.deviceId,
@@ -3513,15 +3566,16 @@ export class HostAgent {
                 await this.files.streamDownload(msg.path, transferId, emitFileChunk);
               }
             } else if (msg.type === MSG.FS_UPLOAD_START) {
-              const tid = String(msg.transferId || '');
+              const tid = String(msg.transferId || '').trim();
+              if (!tid) throw new Error('transferId is required');
               const res = await this.files.startUpload({
-                transferId: msg.transferId,
+                transferId: tid,
                 dirPath: msg.dirPath,
                 fileName: msg.fileName,
                 total: msg.total || 0,
                 offset: msg.offset || 0,
               });
-              if (tid) ownedUploads.add(tid);
+              ownedUploads.add(tid);
               // The client correlates on transferId (it sends no reqId here) and
               // needs the resume offset back, otherwise it stalls waiting for an
               // ack that never matches and re-sends bytes from 0.
@@ -3529,15 +3583,17 @@ export class HostAgent {
                 type: MSG.FS_RESULT,
                 reqId: msg.reqId,
                 op: 'upload_ack',
-                transferId: msg.transferId,
+                transferId: tid,
                 ok: true,
                 offset: res.offset || 0,
                 path: res.path,
               });
             } else if (msg.type === MSG.FS_UPLOAD_END) {
-              ownedUploads.delete(String(msg.transferId || ''));
-              const res = await this.files.finishUpload(msg.transferId);
-              session.sendJson({ type: MSG.FS_RESULT, reqId: msg.reqId, op: 'upload_done', transferId: msg.transferId, ...res });
+              const tid = String(msg.transferId || '').trim();
+              if (!tid || !ownedUploads.has(tid)) throw new Error('Unknown or unauthorized upload transferId');
+              ownedUploads.delete(tid);
+              const res = await this.files.finishUpload(tid);
+              session.sendJson({ type: MSG.FS_RESULT, reqId: msg.reqId, op: 'upload_done', transferId: tid, ...res });
             }
           } catch (err) {
             session.sendJson({ type: MSG.FS_ERROR, reqId: msg.reqId, error: err.message });
@@ -3607,6 +3663,7 @@ export class HostAgent {
           try {
             let host = String(msg.host || '').trim();
             let port = Number(msg.port) || 9603;
+            let viaTsnet = false;
             if (host) {
               if (!this.permissions.control) {
                 throw new Error('需要远程控制权限才能指定手机投屏目标地址');
@@ -3622,6 +3679,7 @@ export class HostAgent {
                 try {
                   port = await this.tsnet.openTunnel(host, port);
                   host = '127.0.0.1';
+                  viaTsnet = true;
                 } catch {}
               }
             }
@@ -3630,6 +3688,7 @@ export class HostAgent {
               host,
               port,
               phonePin: String(msg.phonePin || ''),
+              viaTsnet,
               onPacket: (pkt) => {
                 if (!transport.isOpen() || session.phoneStream !== handle) return;
                 if (pkt.audio) {
@@ -3724,6 +3783,7 @@ export class HostAgent {
       return Number(m[1]) === 100 && Number(m[2]) >= 64 && Number(m[2]) <= 127;
     };
 
+    let viaTsnet = false;
     if (host) {
       const hp = host.match(/^\[?([^\]]+)\]?:(\d+)$/);
       const rawIp = hp ? hp[1] : host;
@@ -3743,6 +3803,7 @@ export class HostAgent {
           const tunPort = await this.tsnet.openTunnel(host, port);
           host = '127.0.0.1';
           port = tunPort;
+          viaTsnet = true;
         } catch {
           // Fall back to direct OS dial if tunnel helper wasn't ready
         }
@@ -3766,6 +3827,7 @@ export class HostAgent {
         host,
         port,
         phonePin,
+        viaTsnet,
         onPacket: (pkt) => {
           if (closed || ws.readyState !== WebSocket.OPEN) return;
           if (pkt.audio) {

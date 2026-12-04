@@ -176,28 +176,36 @@ function controlTokenPaths(identityDir = '') {
   const out = [];
   if (identityDir) out.push(path.join(identityDir, 'control-token'));
   try {
-    out.push(path.join(servicePaths().dir, 'control-token'));
+    out.push(path.join(app.getPath('userData'), 'control-token'));
   } catch {}
   try {
-    out.push(path.join(app.getPath('userData'), 'control-token'));
+    out.push(path.join(servicePaths().dir, 'control-token'));
   } catch {}
   return [...new Set(out)];
 }
 
 async function ensureHostControlToken(identityPath) {
   const dir = path.dirname(identityPath);
-  const candidates = controlTokenPaths(dir);
-  for (const p of candidates) {
-    try {
-      const existing = (await fs.readFile(p, 'utf8')).trim();
-      if (existing) {
-        reusedControlToken = existing;
-        return existing;
-      }
-    } catch {}
-  }
+  // Normal user GUI keeps its own control-token inside userData (user-private),
+  // while headless/SYSTEM boot service places one in shared ProgramData so a
+  // later user GUI window can control the running boot-service host via IPC.
+  const primaryPath = isHeadlessInstance
+    ? path.join(dir, 'control-token')
+    : path.join(app.getPath('userData'), 'control-token');
+  const writeTargets = isHeadlessInstance
+    ? [primaryPath, path.join(servicePaths().dir, 'control-token'), path.join(app.getPath('userData'), 'control-token')]
+    : [primaryPath];
+
+  try {
+    const existing = (await fs.readFile(primaryPath, 'utf8')).trim();
+    if (existing) {
+      reusedControlToken = existing;
+      return existing;
+    }
+  } catch {}
+
   const token = crypto.randomBytes(24).toString('hex');
-  for (const target of [path.join(dir, 'control-token'), path.join(app.getPath('userData'), 'control-token')]) {
+  for (const target of [...new Set(writeTargets)]) {
     try {
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -208,18 +216,24 @@ async function ensureHostControlToken(identityPath) {
   return token;
 }
 
-async function readSharedControlToken(forceRefresh = false) {
-  if (reusedControlToken && !forceRefresh) return reusedControlToken;
+async function readSharedControlTokens(forceRefresh = false) {
+  const tokens = [];
+  if (reusedControlToken && !forceRefresh) tokens.push(reusedControlToken);
   for (const p of controlTokenPaths()) {
     try {
       const tok = (await fs.readFile(p, 'utf8')).trim();
-      if (tok) {
-        reusedControlToken = tok;
-        return tok;
-      }
+      if (tok && !tokens.includes(tok)) tokens.push(tok);
     } catch {}
   }
-  return '';
+  if (tokens.length > 0 && !reusedControlToken) {
+    reusedControlToken = tokens[0];
+  }
+  return tokens;
+}
+
+async function readSharedControlToken(forceRefresh = false) {
+  const all = await readSharedControlTokens(forceRefresh);
+  return all[0] || '';
 }
 
 function stopReusedStatusPolling() {
@@ -252,7 +266,7 @@ function currentStatus() {
 async function callReusedHost(action, body = {}) {
   const port = reusedHostStatus?.lanPort || 9601;
   try {
-    let tok = await readSharedControlToken(false);
+    const tokens = await readSharedControlTokens(true);
     const send = async (t) =>
       await fetch(`http://127.0.0.1:${port}/api/host/${action}`, {
         method: 'POST',
@@ -263,10 +277,17 @@ async function callReusedHost(action, body = {}) {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(5000),
       });
-    let res = await send(tok);
-    if (res.status === 403) {
-      tok = await readSharedControlToken(true);
-      if (tok) res = await send(tok);
+    let res = await send(tokens[0] || '');
+    if (res.status === 403 && tokens.length > 0) {
+      for (let i = 0; i < tokens.length; i++) {
+        if (i === 0 && tokens[0]) continue;
+        const candidateRes = await send(tokens[i]);
+        if (candidateRes.status !== 403) {
+          reusedControlToken = tokens[i];
+          res = candidateRes;
+          break;
+        }
+      }
     }
     const payload = await res.json().catch(() => ({}));
     await refreshReusedStatus(port);
@@ -278,27 +299,27 @@ async function callReusedHost(action, body = {}) {
 
 async function refreshReusedStatus(port) {
   try {
-    const tok = await readSharedControlToken(false);
-    const res = await fetch(`http://127.0.0.1:${port}/api/info`, {
-      headers: tok ? { 'x-remotedeck-control-token': tok } : {},
-      signal: AbortSignal.timeout(3000),
-    });
+    const tokens = await readSharedControlTokens(false);
+    const fetchInfo = async (t) =>
+      await fetch(`http://127.0.0.1:${port}/api/info`, {
+        headers: t ? { 'x-remotedeck-control-token': t } : {},
+        signal: AbortSignal.timeout(3000),
+      });
+    let res = await fetchInfo(tokens[0] || '');
     if (!res.ok) return;
-    const info = await res.json();
+    let info = await res.json();
     if (info && info.deviceId) {
-      if (!info.pin && tok) {
-        const freshTok = await readSharedControlToken(true);
-        if (freshTok && freshTok !== tok) {
-          const retry = await fetch(`http://127.0.0.1:${port}/api/info`, {
-            headers: { 'x-remotedeck-control-token': freshTok },
-            signal: AbortSignal.timeout(3000),
-          }).catch(() => null);
+      if (info.pin === undefined) {
+        const freshTokens = await readSharedControlTokens(true);
+        for (const cand of freshTokens) {
+          if (cand === (tokens[0] || '')) continue;
+          const retry = await fetchInfo(cand).catch(() => null);
           if (retry?.ok) {
             const retryInfo = await retry.json().catch(() => null);
-            if (retryInfo?.deviceId) {
-              reusedHostStatus = { ...reusedHostStatus, ...retryInfo, lanPort: port, reusedHost: true };
-              broadcastStatus(reusedHostStatus);
-              return;
+            if (retryInfo?.deviceId && retryInfo.pin !== undefined) {
+              reusedControlToken = cand;
+              info = retryInfo;
+              break;
             }
           }
         }
@@ -365,9 +386,13 @@ const BOOT_TASK = 'RemoteDeckBoot';
 function servicePaths() {
   const base = process.env.ProgramData || path.join(process.env.SystemDrive || 'C:', 'ProgramData');
   const dir = path.join(base, 'RemoteDeck');
+  const serviceDir = path.join(dir, 'service');
   return {
     dir,
-    config: path.join(dir, 'svc-config.json'),
+    serviceDir,
+    config: path.join(serviceDir, 'svc-config.json'),
+    legacyConfig: path.join(dir, 'svc-config.json'),
+    legacyExe: path.join(dir, 'remote-deck-svc.exe'),
     // Side-by-side with RemoteDeck.exe (installed layout).
     exe: path.join(path.dirname(process.execPath), 'remote-deck-svc.exe'),
     // Inside the packaged app: resources/app/node_modules/@remote-deck/host-agent/bin
@@ -379,6 +404,28 @@ function servicePaths() {
     // Repo checkout while developing.
     fallbackExe: path.resolve(__dirname, '../../../packages/host-agent/bin/remote-deck-svc.exe'),
   };
+}
+
+async function canWriteDir(dirPath) {
+  try {
+    await fs.mkdir(dirPath, { recursive: true });
+    const probe = path.join(dirPath, `.rd-write-probe-${process.pid}-${Date.now()}`);
+    await fs.writeFile(probe, 'ok', 'utf8');
+    await fs.rm(probe, { force: true }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isProcessElevated() {
+  if (process.platform !== 'win32') return typeof process.getuid === 'function' && process.getuid() === 0;
+  try {
+    execFileSync('net', ['session'], { stdio: 'ignore', windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function resolveSvcExe() {
@@ -656,32 +703,55 @@ async function writeAutostartTaskXml(exePath) {
 async function loadSettings() {
   const userData = app.getPath('userData');
   const perUser = path.join(userData, 'settings.json');
-  // The boot guardian runs as SYSTEM and therefore has its own %APPDATA%; the
-  // relay settings must be shared or that instance comes up with no relay at all
-  // and never appears in the device list.
   const sharedDir = (() => {
     const base = process.env.ProgramData || path.join(process.env.SystemDrive || 'C:', 'ProgramData');
     return path.join(base, 'RemoteDeck');
   })();
   const shared = path.join(sharedDir, 'settings.json');
+  const sharedWritable = await canWriteDir(sharedDir);
 
-  settingsPath = shared;
-  let loaded = false;
+  let sharedData = null;
+  let sharedMtime = 0;
   try {
-    const raw = await fs.readFile(shared, 'utf8');
-    desktopSettings = { ...desktopSettings, ...JSON.parse(raw) };
-    loaded = true;
+    const st = await fs.stat(shared);
+    sharedData = JSON.parse(await fs.readFile(shared, 'utf8'));
+    sharedMtime = st.mtimeMs || 0;
   } catch {}
 
-  // Migrate the per-user file once so existing installs keep their settings.
-  if (!loaded) {
-    try {
-      const raw = await fs.readFile(perUser, 'utf8');
-      desktopSettings = { ...desktopSettings, ...JSON.parse(raw) };
-    } catch {}
+  let perUserData = null;
+  let perUserMtime = 0;
+  try {
+    const st = await fs.stat(perUser);
+    perUserData = JSON.parse(await fs.readFile(perUser, 'utf8'));
+    perUserMtime = st.mtimeMs || 0;
+  } catch {}
+
+  settingsPath = sharedWritable ? shared : perUser;
+  let loaded = false;
+  let needsPersist = false;
+  if (!sharedWritable) {
+    if (perUserData) {
+      desktopSettings = { ...desktopSettings, ...perUserData };
+      loaded = true;
+    } else if (sharedData) {
+      desktopSettings = { ...desktopSettings, ...sharedData };
+      loaded = true;
+      needsPersist = true;
+    }
+  } else if (perUserData && (!sharedData || perUserMtime > sharedMtime + 50)) {
+    desktopSettings = { ...desktopSettings, ...perUserData };
+    loaded = true;
+    needsPersist = true;
+  } else if (sharedData) {
+    desktopSettings = { ...desktopSettings, ...sharedData };
+    loaded = true;
+  } else if (perUserData) {
+    desktopSettings = { ...desktopSettings, ...perUserData };
+    loaded = true;
+    needsPersist = true;
   }
 
-  let needsPersist = !loaded;
+  if (!loaded) needsPersist = true;
   if (!String(desktopSettings.relayUrl || '').trim()) {
     desktopSettings.relayUrl = DEFAULT_RELAY_URL;
     needsPersist = true;
@@ -902,18 +972,26 @@ async function ensureSharedIdentity(userData) {
   const sharedDir = servicePaths().dir;
   const shared = path.join(sharedDir, 'agent-identity.json');
   const legacy = path.join(userData, 'agent-identity.json');
-  try {
-    await fs.mkdir(sharedDir, { recursive: true });
-    if (!existsSync(shared) && existsSync(legacy)) {
-      // First run after upgrading: migrate the existing identity so the PIN stays valid.
-      await fs.copyFile(legacy, shared);
-    }
-  } catch {
-    // ProgramData not writable (portable run) -> fall back to the per-user path.
-    if (existsSync(legacy)) return legacy;
-    return path.join(userData, 'agent-identity.json');
+  if (await canWriteDir(sharedDir)) {
+    try {
+      if (!existsSync(shared) && existsSync(legacy)) {
+        await fs.copyFile(legacy, shared);
+      }
+      // Verify the shared identity file itself isn't read-only due to legacy v1.2.13 ACLs.
+      if (existsSync(shared)) {
+        const fh = await fs.open(shared, 'r+');
+        await fh.close();
+      }
+      return shared;
+    } catch {}
   }
-  return shared;
+  if (!existsSync(legacy) && existsSync(shared)) {
+    try {
+      await fs.mkdir(userData, { recursive: true });
+      await fs.copyFile(shared, legacy);
+    } catch {}
+  }
+  return legacy;
 }
 
 async function startHostAgent() {
@@ -947,6 +1025,7 @@ async function startHostAgent() {
       permissions: desktopSettings.permissions,
       configPath: identityPath,
       webDistDir,
+      hotWebAllowedRoots: [hotWebBaseDir, bundledWebDistDir],
       onStatusChange: (st) => broadcastStatus(st),
       onChatMessage: (msg) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1412,10 +1491,13 @@ function registerIpc() {
     if (process.platform !== 'win32') return { supported: false };
     const p = servicePaths();
     let mode = 'user';
-    try {
-      const raw = JSON.parse(await fs.readFile(p.config, 'utf8'));
-      if (raw.systemSession) mode = 'system';
-    } catch {}
+    for (const cfgPath of [p.config, p.legacyConfig]) {
+      try {
+        const raw = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+        if (raw.systemSession) mode = 'system';
+        break;
+      } catch {}
+    }
     const running = svcProcessRunning();
     return {
       supported: true,
@@ -1449,7 +1531,7 @@ function registerIpc() {
       2,
     );
     try {
-      const stagedSvcExe = path.join(p.dir, 'remote-deck-svc.exe');
+      const stagedSvcExe = path.join(p.serviceDir, 'remote-deck-svc.exe');
       const sameSvcPath = path.resolve(svcExe).toLowerCase() === path.resolve(stagedSvcExe).toLowerCase();
       const args = `--config "${p.config}"${mode === 'system' ? ' --system-session' : ''}`;
       const xml = bootTaskXml(stagedSvcExe, args);
@@ -1458,57 +1540,58 @@ function registerIpc() {
       await fs.writeFile(xmlPath, Buffer.from(`\ufeff${xml}`, 'utf16le'));
       await fs.writeFile(tempCfgPath, cfgPayload, 'utf8');
       try {
-        let needElevated = needProgramFilesStage;
-        if (!needElevated) {
-          try {
-            await fs.mkdir(p.dir, { recursive: true });
-            await fs.writeFile(p.config, cfgPayload, 'utf8');
-            try { execFileSync('schtasks', ['/End', '/TN', BOOT_TASK], { stdio: 'ignore', windowsHide: true }); } catch {}
-            try { execFileSync('taskkill', ['/IM', 'remote-deck-svc.exe', '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
-            if (!sameSvcPath) {
-              await fs.copyFile(svcExe, stagedSvcExe);
-            }
-            execFileSync('schtasks', ['/Create', '/TN', BOOT_TASK, '/XML', xmlPath, '/F'], {
-              stdio: 'ignore',
-              windowsHide: true,
-            });
-            execFileSync('schtasks', ['/Run', '/TN', BOOT_TASK], { stdio: 'ignore', windowsHide: true });
-          } catch {
-            needElevated = true;
-          }
-        }
-        if (needElevated) {
-          const cmds = [
-            `schtasks /End /TN "${BOOT_TASK}" || ver >nul`,
-            `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
-            `mkdir "${p.dir}" 2>nul || ver >nul`,
-          ];
-          if (needProgramFilesStage && path.resolve(currentAppDir).toLowerCase() !== path.resolve(programFilesAppDir).toLowerCase()) {
-            cmds.push(
-              `mkdir "${programFilesAppDir}" 2>nul || ver >nul`,
-              `(robocopy "${currentAppDir}" "${programFilesAppDir}" /MIR /NFL /NDL /NJH /NJS /NP & if errorlevel 8 (exit /b 1) else (exit /b 0))`,
-            );
-          }
-          if (needProgramFilesStage) {
-            cmds.push(
-              `icacls "${programFilesAppDir}" /setowner "*S-1-5-32-544" /T /C /Q`,
-              `icacls "${programFilesAppDir}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /C /Q`,
-            );
-          }
-          cmds.push(`copy /Y "${tempCfgPath}" "${p.config}"`);
-          if (!sameSvcPath) {
-            cmds.push(`copy /Y "${svcExe}" "${stagedSvcExe}"`);
-          }
+        const cmds = [
+          `schtasks /End /TN "${BOOT_TASK}" || ver >nul`,
+          `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
+          `mkdir "${p.dir}" 2>nul || ver >nul`,
+          `mkdir "${p.serviceDir}" 2>nul || ver >nul`,
+          // Restore normal write access to ProgramData\RemoteDeck (in case v1.2.13 locked it down)
+          // while isolating and locking ProgramData\RemoteDeck\service for LocalSystem integrity.
+          `icacls "${p.dir}" /reset /T /C /Q || ver >nul`,
+          `icacls "${p.dir}" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-11:(OI)(CI)M" /T /C /Q`,
+        ];
+        if (needProgramFilesStage && path.resolve(currentAppDir).toLowerCase() !== path.resolve(programFilesAppDir).toLowerCase()) {
           cmds.push(
-            `icacls "${p.dir}" /setowner "*S-1-5-32-544" /C /Q`,
-            `icacls "${p.dir}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"`,
-            `icacls "${p.config}" /setowner "*S-1-5-32-544" /C /Q`,
-            `icacls "${p.config}" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)"`,
-            `icacls "${stagedSvcExe}" /setowner "*S-1-5-32-544" /C /Q`,
-            `icacls "${stagedSvcExe}" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)"`,
-            `schtasks /Create /TN "${BOOT_TASK}" /XML "${xmlPath}" /F`,
-            `schtasks /Run /TN "${BOOT_TASK}"`,
+            `mkdir "${programFilesAppDir}" 2>nul || ver >nul`,
+            // Run robocopy inside a child cmd shell so exit /b 0 only exits the child, never the outer batch script.
+            `cmd /c "robocopy ""${currentAppDir}"" ""${programFilesAppDir}"" /MIR /NFL /NDL /NJH /NJS /NP & if errorlevel 8 (exit /b 1) else (exit /b 0)"`,
           );
+        }
+        if (needProgramFilesStage) {
+          cmds.push(
+            `icacls "${programFilesAppDir}" /setowner "*S-1-5-32-544" /T /C /Q`,
+            `icacls "${programFilesAppDir}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /C /Q`,
+          );
+        }
+        cmds.push(
+          `del /F /Q "${p.legacyConfig}" 2>nul || ver >nul`,
+          `del /F /Q "${p.legacyExe}" 2>nul || ver >nul`,
+          `copy /Y "${tempCfgPath}" "${p.config}"`,
+        );
+        if (!sameSvcPath) {
+          cmds.push(`copy /Y "${svcExe}" "${stagedSvcExe}"`);
+        }
+        cmds.push(
+          `icacls "${p.serviceDir}" /setowner "*S-1-5-32-544" /T /C /Q`,
+          `icacls "${p.serviceDir}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /C /Q`,
+          `schtasks /Create /TN "${BOOT_TASK}" /XML "${xmlPath}" /F`,
+          `schtasks /Run /TN "${BOOT_TASK}"`,
+        );
+
+        if (isProcessElevated()) {
+          const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const batPath = path.join(app.getPath('temp'), `remotedeck-admin-${stamp}.cmd`);
+          const lines = ['@echo off', 'chcp 65001 >nul'];
+          for (const cmd of cmds) {
+            lines.push(`(${cmd})`, 'if errorlevel 1 exit /b 1');
+          }
+          await fs.writeFile(batPath, `${lines.join('\r\n')}\r\n`, 'utf8');
+          try {
+            execFileSync('cmd.exe', ['/c', batPath], { encoding: 'utf8', windowsHide: true });
+          } finally {
+            await fs.rm(batPath, { force: true }).catch(() => {});
+          }
+        } else {
           await runElevatedBat(cmds);
         }
       } finally {
@@ -1529,21 +1612,24 @@ function registerIpc() {
 
   ipcMain.handle('rd:uninstall-service', async () => {
     if (process.platform !== 'win32') return { ok: false, error: '仅支持 Windows' };
+    const p = servicePaths();
     try {
-      let directOk = true;
-      try {
-        try { execFileSync('schtasks', ['/End', '/TN', BOOT_TASK], { stdio: 'ignore', windowsHide: true }); } catch {}
-        execFileSync('schtasks', ['/Delete', '/TN', BOOT_TASK, '/F'], { stdio: 'ignore', windowsHide: true });
-        try { execFileSync('taskkill', ['/IM', 'remote-deck-svc.exe', '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
-      } catch {
-        directOk = false;
-      }
-      if (!directOk && taskExists(BOOT_TASK)) {
-        await runElevatedBat([
-          `schtasks /End /TN "${BOOT_TASK}" || ver >nul`,
-          `schtasks /Delete /TN "${BOOT_TASK}" /F`,
-          `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
-        ]);
+      const restoreCmds = [
+        `schtasks /End /TN "${BOOT_TASK}" || ver >nul`,
+        `schtasks /Delete /TN "${BOOT_TASK}" /F || ver >nul`,
+        `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
+        `rmdir /S /Q "${p.serviceDir}" 2>nul || ver >nul`,
+        `del /F /Q "${p.legacyConfig}" 2>nul || ver >nul`,
+        `del /F /Q "${p.legacyExe}" 2>nul || ver >nul`,
+        `if exist "${p.dir}" icacls "${p.dir}" /reset /T /C /Q || ver >nul`,
+        `if exist "${p.dir}" icacls "${p.dir}" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-11:(OI)(CI)M" /T /C /Q || ver >nul`,
+      ];
+      if (isProcessElevated()) {
+        for (const c of restoreCmds) {
+          try { execFileSync('cmd.exe', ['/c', c], { stdio: 'ignore', windowsHide: true }); } catch {}
+        }
+      } else {
+        await runElevatedBat(restoreCmds);
       }
       return { ok: true };
     } catch (err) {
@@ -1686,6 +1772,28 @@ if (gotLock) {
       mainWindow.webContents.send('rd:win-maximized', false);
     }
   });
+
+  mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
+    { urls: [`http://127.0.0.1:${status.lanPort}/*`, `http://localhost:${status.lanPort}/*`, `ws://127.0.0.1:${status.lanPort}/*`, `ws://localhost:${status.lanPort}/*`] },
+    (details, callback) => {
+      try {
+        const u = new URL(details.url);
+        const port = currentStatus()?.lanPort || status.lanPort;
+        if (
+          mainWindow &&
+          !mainWindow.isDestroyed() &&
+          details.webContentsId === mainWindow.webContents.id &&
+          (u.hostname === '127.0.0.1' || u.hostname === 'localhost') &&
+          String(u.port || '80') === String(port) &&
+          reusedControlToken
+        ) {
+          callback({ requestHeaders: { ...details.requestHeaders, 'x-remotedeck-control-token': reusedControlToken } });
+          return;
+        }
+      } catch {}
+      callback({ requestHeaders: details.requestHeaders });
+    },
+  );
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     safeOpenExternal(url);

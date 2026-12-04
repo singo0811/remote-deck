@@ -194,6 +194,10 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
 
       if (msg.type === MSG.FS_ERROR) {
         setLoading(false);
+        for (const [tid] of pendingStartsRef.current) {
+          upsertTransfer(tid, { status: 'error', error: msg.error || '远端拒绝上传' });
+        }
+        pendingStartsRef.current.clear();
         onNotify?.(msg.error || '远端文件操作失败');
         continue;
       }
@@ -221,8 +225,13 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
           void pumpChunks(task, msg.offset || 0);
         }
       } else if (msg.op === 'upload_done') {
-        upsertTransfer(msg.transferId, { status: 'done', doneBytes: msg.size || 0 });
-        if (currentPath) openRemoteDir(currentPath);
+        if (msg.ok === false) {
+          upsertTransfer(msg.transferId, { status: 'error', error: msg.error || '远端写入失败' });
+          onNotify?.(msg.error || '上传写入失败');
+        } else {
+          upsertTransfer(msg.transferId, { status: 'done', doneBytes: msg.size || 0 });
+          if (currentPath) openRemoteDir(currentPath);
+        }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

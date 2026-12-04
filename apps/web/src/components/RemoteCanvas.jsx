@@ -945,6 +945,32 @@ export function RemoteCanvas({
     F12: 0x7b,
   };
   const STANDALONE_MODIFIERS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
+  const pressedModsRef = useRef(new Map());
+
+  const releaseAllImeMods = () => {
+    if (pressedModsRef.current.size === 0) return;
+    for (const [vk, code] of pressedModsRef.current) {
+      try {
+        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code });
+      } catch {}
+    }
+    pressedModsRef.current.clear();
+  };
+
+  useEffect(() => {
+    const onWinBlur = () => releaseAllImeMods();
+    window.addEventListener('blur', onWinBlur);
+    return () => {
+      window.removeEventListener('blur', onWinBlur);
+      releaseAllImeMods();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transport]);
+
+  useEffect(() => {
+    if (!canControl) releaseAllImeMods();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canControl]);
 
   const focusIme = (announce = true) => {
     const el = imeRef.current;
@@ -982,6 +1008,7 @@ export function RemoteCanvas({
     if (STANDALONE_MODIFIERS.has(e.key)) {
       const vk = eventToVk(e);
       if (vk && !e.repeat) {
+        pressedModsRef.current.set(vk, e.code || '');
         transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code: e.code });
       }
       return;
@@ -1011,6 +1038,7 @@ export function RemoteCanvas({
     if (!canControl || !STANDALONE_MODIFIERS.has(e.key)) return;
     const vk = eventToVk(e);
     if (vk) {
+      pressedModsRef.current.delete(vk);
       transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code: e.code });
     }
   };
@@ -1082,6 +1110,7 @@ export function RemoteCanvas({
         onBlur={() => {
           composingRef.current = false;
           setDirectKeyboard(false);
+          releaseAllImeMods();
         }}
       />
       <div

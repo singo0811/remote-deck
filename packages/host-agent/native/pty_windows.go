@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -216,12 +218,20 @@ func startConPtySession(id, cmdLine, cwd string, cols, rows int) (*ptySession, e
 	siEx.AttributeList = attrList
 
 	var pi syscall.ProcessInformation
-	cmdPtr, err := syscall.UTF16PtrFromString(cmdLine)
+	quotedCmd := cmdLine
+	if !strings.HasPrefix(quotedCmd, `"`) && strings.ContainsAny(quotedCmd, " \t") {
+		quotedCmd = `"` + quotedCmd + `"`
+	}
+	cmdPtr, err := syscall.UTF16PtrFromString(quotedCmd)
 	if err != nil {
 		procClosePseudoConsole.Call(hpc)
 		syscall.CloseHandle(inWrite)
 		syscall.CloseHandle(outRead)
 		return nil, err
+	}
+	var appPtr *uint16
+	if filepath.IsAbs(cmdLine) {
+		appPtr, _ = syscall.UTF16PtrFromString(cmdLine)
 	}
 	var cwdPtr *uint16
 	if cwd != "" {
@@ -229,7 +239,7 @@ func startConPtySession(id, cmdLine, cwd string, cols, rows int) (*ptySession, e
 	}
 
 	ok, _, err = procCreateProcessW.Call(
-		0,
+		uintptr(unsafe.Pointer(appPtr)),
 		uintptr(unsafe.Pointer(cmdPtr)),
 		0,
 		0,

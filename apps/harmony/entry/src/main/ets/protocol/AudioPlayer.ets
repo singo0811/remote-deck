@@ -264,6 +264,7 @@ export class HarmonyAudioPlayer {
   }
 
   async releaseRenderer(): Promise<void> {
+    this.enabled = false;
     this.playing = false;
     this.queue = [];
     this.queuedBytes = 0;

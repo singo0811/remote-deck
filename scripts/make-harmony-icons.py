@@ -17,9 +17,11 @@ targets = [
 
 for d in targets:
     os.makedirs(d, exist_ok=True)
-    bg.resize((512, 512), Image.LANCZOS).save(os.path.join(d, 'background.png'), 'PNG', optimize=True)
-    fg.resize((512, 512), Image.LANCZOS).save(os.path.join(d, 'foreground.png'), 'PNG', optimize=True)
+    bg.resize((1024, 1024), Image.LANCZOS).save(os.path.join(d, 'background.png'), 'PNG', optimize=True)
+    fg.resize((1024, 1024), Image.LANCZOS).save(os.path.join(d, 'foreground.png'), 'PNG', optimize=True)
     src.resize((256, 256), Image.LANCZOS).save(os.path.join(d, 'startIcon.png'), 'PNG', optimize=True)
-    src.resize((216, 216), Image.LANCZOS).save(os.path.join(d, 'app_icon.png'), 'PNG', optimize=True)
+    legacy_icon = os.path.join(d, 'app_icon.png')
+    if os.path.exists(legacy_icon):
+        os.remove(legacy_icon)
 
 print('harmony icons written')

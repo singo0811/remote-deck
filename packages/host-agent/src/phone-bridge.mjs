@@ -31,9 +31,9 @@ export function findHdcBinary() {
   return exe;
 }
 
-function assertSafeCliToken(val, label = 'parameter') {
+function assertSafeDeviceSerial(val, label = 'device serial') {
   const s = String(val || '').trim();
-  if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) {
+  if (!s || s.startsWith('-') || !/^[a-zA-Z0-9._:[\]-]+$/.test(s)) {
     throw new Error(`Invalid ${label}`);
   }
   return s;
@@ -208,7 +208,7 @@ export async function connectWirelessPhone(target) {
 }
 
 export async function capturePhoneFrame(serial) {
-  const cleanSerial = assertSafeCliToken(serial, 'device serial');
+  const cleanSerial = assertSafeDeviceSerial(serial, 'device serial');
   if (inflightFrames.has(cleanSerial)) {
     return inflightFrames.get(cleanSerial);
   }
@@ -242,7 +242,7 @@ export async function capturePhoneFrame(serial) {
 }
 
 export async function sendPhoneInput(serial, msg = {}) {
-  const cleanSerial = assertSafeCliToken(serial, 'device serial');
+  const cleanSerial = assertSafeDeviceSerial(serial, 'device serial');
   const action = String(msg.action || 'tap');
 
   if (action === 'tap' || action === 'click' || action === 'doubleclick' || action === 'longclick') {
@@ -277,7 +277,7 @@ export async function sendPhoneInput(serial, msg = {}) {
       throw new Error('文本内容包含非法控制字符或以 - 开头');
     }
     const { cmd, prefixArgs, isCmd } = findDevecocliRunner();
-    if (isCmd && /[&|<>^%"]/.test(text)) {
+    if (isCmd && (/[&|<>^%"]/.test(text) || /[&|<>^%"]/.test(cleanSerial))) {
       throw new Error('当前环境缺少 devecocli Node 入口，暂不支持特殊命令符号');
     }
     await execFileAsync(cmd, [...prefixArgs, 'ui', 'text', text, '--device', cleanSerial], {
@@ -346,7 +346,7 @@ async function resolvePhoneShareTarget(serial, explicitHost, defaultPort = 9603)
     return validatePhoneTarget(hostSpec, defaultPort);
   }
   const cleanSerial = String(serial || '').trim();
-  if (cleanSerial) assertSafeCliToken(cleanSerial, 'device serial');
+  if (cleanSerial) assertSafeDeviceSerial(cleanSerial, 'device serial');
   const ipMatch = cleanSerial.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/);
   if (ipMatch) {
     return validatePhoneTarget(ipMatch[1], defaultPort);
@@ -402,7 +402,7 @@ export function classifyPhoneStreamError(err) {
   return { waiting: false, code: 'stream_error', message: cleaned };
 }
 
-export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, phonePin = '', onPacket, onError, onClose }) {
+export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, phonePin = '', viaTsnet = false, onPacket, onError, onClose }) {
   const target = await resolvePhoneShareTarget(serial, host, port);
   if (!target) {
     const err = new Error('请在手机端开启投屏共享，或在高级选项中填写手机地址');
@@ -449,7 +449,7 @@ export async function connectPhoneH264Stream({ serial = '', host = '', port = 96
       connected = true;
       sock.setTimeout(0);
       const cleanPin = String(phonePin || '').trim();
-      const shouldSendAuth = Boolean(cleanPin) || (!target.viaUsbLoopback && target.host !== '127.0.0.1' && target.host !== '::1');
+      const shouldSendAuth = Boolean(cleanPin) || Boolean(viaTsnet) || (!target.viaUsbLoopback && target.host !== '127.0.0.1' && target.host !== '::1');
       if (shouldSendAuth) {
         try {
           sock.write(`RDPH1 ${cleanPin}\n`);
@@ -478,7 +478,7 @@ export async function connectPhoneH264Stream({ serial = '', host = '', port = 96
             sock.destroy();
             return;
           }
-          if (state.buf.length < 4 && 'RDPH_ERR'.startsWith(state.buf.toString('utf8'))) {
+          if (state.buf.length < 8 && 'RDPH_ERR'.startsWith(state.buf.toString('utf8'))) {
             return;
           }
           checkedAuthHeader = true;

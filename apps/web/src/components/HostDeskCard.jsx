@@ -85,7 +85,9 @@ export function useHostDesk(desktopApi) {
             const info = await r.json();
             if (info && info.deviceId) {
               applyHostStatus({ ...info, reusedHost: true });
-              return true;
+              if (!desktopApi || info.pin !== undefined || info.permissions !== undefined) {
+                return true;
+              }
             }
           }
         } catch {}

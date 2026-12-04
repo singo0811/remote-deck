@@ -244,6 +244,13 @@ export interface ScreenFrameMeta {
   dirtyW: number;
   dirtyH: number;
   hasDirty: boolean;
+  hasRoi?: boolean;
+  roiX?: number;
+  roiY?: number;
+  roiW?: number;
+  roiH?: number;
+  fullWidth?: number;
+  fullHeight?: number;
 }
 
 export interface CursorShapeInfo {
@@ -315,6 +322,8 @@ export interface VideoFrameMeta {
   roiY: number;
   roiW: number;
   roiH: number;
+  fullWidth?: number;
+  fullHeight?: number;
   codec?: string;
 }
 

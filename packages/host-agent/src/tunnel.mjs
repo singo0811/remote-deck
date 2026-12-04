@@ -74,7 +74,7 @@ async function downloadCloudflared(destPath) {
     throw new Error('请先通过 brew install cloudflared 安装隧道组件');
   }
   await fs.mkdir(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.tmp`;
+  const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}`;
   let lastErr = null;
   for (const url of candidates) {
     try {
@@ -122,6 +122,8 @@ export class QuickTunnel {
     this.active = false;
     this.state = 'idle';
     this.error = '';
+    this._startSeq = 0;
+    this._downloadPromise = null;
   }
 
   #emitStatus(state, error = '') {
@@ -134,21 +136,27 @@ export class QuickTunnel {
     if (this.active) return;
     this.active = true;
     this.publicUrl = null;
+    const mySeq = ++this._startSeq;
 
     let bin = resolveExistingBinary();
     if (!bin) {
       this.#emitStatus('downloading', '');
       try {
-        bin = await downloadCloudflared(getCachedBinaryPath());
+        if (!this._downloadPromise) {
+          this._downloadPromise = downloadCloudflared(getCachedBinaryPath()).finally(() => {
+            this._downloadPromise = null;
+          });
+        }
+        bin = await this._downloadPromise;
       } catch (err) {
-        if (!this.active) return;
+        if (!this.active || mySeq !== this._startSeq) return;
         this.active = false;
         this.#emitStatus('error', err?.message || '隧道组件准备失败');
         return;
       }
     }
 
-    if (!this.active) return;
+    if (!this.active || mySeq !== this._startSeq) return;
     this.#emitStatus('connecting', '');
 
     const namedMode = Boolean(this.token);
@@ -219,6 +227,7 @@ export class QuickTunnel {
   }
 
   stop() {
+    this._startSeq += 1;
     this.active = false;
     this.publicUrl = null;
     if (this.proc) {

@@ -114,22 +114,25 @@ void FeederLoop(uint64_t expectedGen) {
             codec = s.codec;
         }
 
-        auto returnSlot = [&]() {
+        auto returnSlot = [&](bool rearmKeyFrame) {
             if (slot.buffer == nullptr) return;
             std::lock_guard<std::mutex> lk(s.queueMu);
             if (s.running && s.generation == expectedGen && s.codec == codec) {
                 s.inputSlots.push_front(slot);
+                if (rearmKeyFrame) {
+                    s.waitingForKeyFrame = true;
+                }
             }
         };
 
         if (codec == nullptr || slot.buffer == nullptr || pkt.data.empty()) {
-            returnSlot();
+            returnSlot(false);
             continue;
         }
         uint8_t* dst = OH_AVBuffer_GetAddr(slot.buffer);
         int32_t cap = OH_AVBuffer_GetCapacity(slot.buffer);
         if (dst == nullptr || cap <= 0 || static_cast<int32_t>(pkt.data.size()) > cap) {
-            returnSlot();
+            returnSlot(true);
             continue;
         }
         std::memcpy(dst, pkt.data.data(), pkt.data.size());
@@ -140,7 +143,7 @@ void FeederLoop(uint64_t expectedGen) {
         attr.flags = pkt.isKey ? AVCODEC_BUFFER_FLAGS_SYNC_FRAME : AVCODEC_BUFFER_FLAGS_NONE;
         if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) != AV_ERR_OK ||
             OH_VideoDecoder_PushInputBuffer(codec, slot.index) != AV_ERR_OK) {
-            returnSlot();
+            returnSlot(true);
         }
     }
 }
@@ -197,9 +200,18 @@ bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height, bool
     cb.onStreamChanged = OnStreamChanged;
     cb.onNeedInputBuffer = OnNeedInputBuffer;
     cb.onNewOutputBuffer = OnNewOutputBuffer;
-    if (OH_VideoDecoder_RegisterCallback(codec, cb, reinterpret_cast<void*>(static_cast<uintptr_t>(nextGen))) != AV_ERR_OK) {
+    auto abortCreate = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(s.queueMu);
+            s.generation += 1;
+            s.codec = nullptr;
+            s.running = false;
+        }
         OH_VideoDecoder_Destroy(codec);
-        s.codec = nullptr;
+    };
+
+    if (OH_VideoDecoder_RegisterCallback(codec, cb, reinterpret_cast<void*>(static_cast<uintptr_t>(nextGen))) != AV_ERR_OK) {
+        abortCreate();
         return false;
     }
 
@@ -218,18 +230,15 @@ bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height, bool
     };
 
     if (!tryConfigure(true) && !tryConfigure(false)) {
-        OH_VideoDecoder_Destroy(codec);
-        s.codec = nullptr;
+        abortCreate();
         return false;
     }
     if (OH_VideoDecoder_SetSurface(codec, s.window) != AV_ERR_OK) {
-        OH_VideoDecoder_Destroy(codec);
-        s.codec = nullptr;
+        abortCreate();
         return false;
     }
     if (OH_VideoDecoder_Prepare(codec) != AV_ERR_OK) {
-        OH_VideoDecoder_Destroy(codec);
-        s.codec = nullptr;
+        abortCreate();
         return false;
     }
 

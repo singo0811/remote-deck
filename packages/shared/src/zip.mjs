@@ -44,7 +44,12 @@ export function buildZipBuffer(entries) {
   let offset = 0;
 
   for (const entry of entries) {
-    const nameStr = String(entry.name || 'file').replace(/\\/g, '/').replace(/^\/+/, '');
+    const safeSegments = String(entry.name || 'file')
+      .replace(/\\/g, '/')
+      .replace(/^[a-zA-Z]:/, '')
+      .split('/')
+      .filter((seg) => seg && seg !== '.' && seg !== '..');
+    const nameStr = safeSegments.length > 0 ? safeSegments.join('/') : 'file';
     const nameBuf = Buffer.from(nameStr, 'utf8');
     const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data || []);
     const crc = crc32(raw);

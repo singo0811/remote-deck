@@ -85,6 +85,7 @@ type tunnelEntry struct {
 }
 
 type Manager struct {
+	ctlMu       sync.Mutex
 	mu          sync.Mutex
 	srv         *tsnet.Server
 	cancel      context.CancelFunc
@@ -181,18 +182,28 @@ func (m *Manager) StartWithPorts(stateDir, hostname, authKey string, listenPort,
 		targetPort = listenPort
 	}
 	cleanKey := strings.TrimSpace(authKey)
+	m.ctlMu.Lock()
+	defer m.ctlMu.Unlock()
+
 	m.mu.Lock()
 	if m.srv != nil && m.enabled && m.stateDir == stateDir && m.hostname == hostname && m.forwardPort == listenPort && m.targetPort == targetPort && (cleanKey == "" || m.lastAuthKey == cleanKey) {
 		m.mu.Unlock()
 		return nil
 	}
-	m.stopLocked()
+	prevCancel, prevSrv := m.detachStopLocked()
+	m.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if prevSrv != nil {
+		_ = prevSrv.Close()
+	}
 
 	if stateDir == "" {
-		m.mu.Unlock()
 		return errors.New("stateDir is required")
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		m.mu.Lock()
 		m.lastError = err.Error()
 		m.state = "Error"
 		m.mu.Unlock()
@@ -205,19 +216,6 @@ func (m *Manager) StartWithPorts(stateDir, hostname, authKey string, listenPort,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-	m.enabled = true
-	m.stateDir = stateDir
-	m.hostname = hostname
-	m.lastAuthKey = cleanKey
-	m.forwardPort = listenPort
-	m.targetPort = targetPort
-	m.state = "Starting"
-	m.tailscaleIP = ""
-	m.authURL = ""
-	m.lastError = ""
-	m.peers = []PeerInfo{}
-
 	srv := &tsnet.Server{
 		Dir:      stateDir,
 		Hostname: hostname,
@@ -243,6 +241,20 @@ func (m *Manager) StartWithPorts(stateDir, hostname, authKey string, listenPort,
 			m.appendLog("tsnet", fmt.Sprintf(format, args...))
 		},
 	}
+
+	m.mu.Lock()
+	m.cancel = cancel
+	m.enabled = true
+	m.stateDir = stateDir
+	m.hostname = hostname
+	m.lastAuthKey = cleanKey
+	m.forwardPort = listenPort
+	m.targetPort = targetPort
+	m.state = "Starting"
+	m.tailscaleIP = ""
+	m.authURL = ""
+	m.lastError = ""
+	m.peers = []PeerInfo{}
 	m.srv = srv
 	m.mu.Unlock()
 	m.emitChange()
@@ -652,27 +664,32 @@ func (m *Manager) Logout() error {
 }
 
 func (m *Manager) Stop() {
+	m.ctlMu.Lock()
 	m.mu.Lock()
-	m.stopLocked()
+	prevCancel, prevSrv := m.detachStopLocked()
 	m.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if prevSrv != nil {
+		_ = prevSrv.Close()
+	}
+	m.ctlMu.Unlock()
 	m.emitChange()
 }
 
-func (m *Manager) stopLocked() {
+func (m *Manager) detachStopLocked() (context.CancelFunc, *tsnet.Server) {
 	m.closeTunnelsLocked()
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
-	}
-	if m.srv != nil {
-		_ = m.srv.Close()
-		m.srv = nil
-	}
+	prevCancel := m.cancel
+	m.cancel = nil
+	prevSrv := m.srv
+	m.srv = nil
 	m.enabled = false
 	m.state = "Stopped"
 	m.tailscaleIP = ""
 	m.authURL = ""
 	m.peers = []PeerInfo{}
+	return prevCancel, prevSrv
 }
 
 func proxyBiDir(a, b net.Conn) {

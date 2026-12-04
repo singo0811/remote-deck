@@ -13,6 +13,10 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
   const [error, setError] = useState('');
   const [code, setCode] = useState('');
   const [codeSent, setCodeSent] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletePass, setDeletePass] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const emailMode = mode === 'register' && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(name.trim());
 
@@ -177,6 +181,13 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
             </button>
           </form>
 
+          <p className="rd-muted-note" style={{ fontSize: '12px', textAlign: 'center', margin: '10px 0 4px' }}>
+            登录或注册即代表阅读并同意{' '}
+            <a href={`${account.accountApiBase()}/terms`} target="_blank" rel="noreferrer">《用户协议》</a>
+            {' '}与{' '}
+            <a href={`${account.accountApiBase()}/privacy`} target="_blank" rel="noreferrer">《隐私政策》</a>
+          </p>
+
           <button
             type="button"
             className="rd-auth-switch"
@@ -193,20 +204,91 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
     <div className="rd-section-stack">
       <div className="rd-page-head">
         <div><h2>{user.email || user.username}</h2></div>
-        <button
-          type="button"
-          className="btn-ghost btn-xs"
-          onClick={() => {
-            account.setToken('');
-            setTokenState('');
-            setUser(null);
-            setDevices([]);
-            onAccountChanged?.();
-          }}
-        >
-          退出
-        </button>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            onClick={() => {
+              account.setToken('');
+              setTokenState('');
+              setUser(null);
+              setDevices([]);
+              setDeleteOpen(false);
+              setDeletePass('');
+              setDeleteError('');
+              onAccountChanged?.();
+            }}
+          >
+            退出
+          </button>
+          <button
+            type="button"
+            className="btn-danger-ghost"
+            onClick={() => { setDeleteOpen((v) => !v); setDeleteError(''); }}
+          >
+            注销账号
+          </button>
+        </div>
       </div>
+
+      {deleteOpen && (
+        <section className="rd-card rd-feature-card">
+          <div className="rd-card-head">
+            <h3>永久注销账号</h3>
+            <span className="muted" style={{ fontSize: '12px' }}>注销后将清除账号及绑定设备且不可恢复</span>
+          </div>
+          {!user.wechatBound && (
+            <label className="rd-auth-field" style={{ marginBottom: '10px' }}>
+              <span>登录密码（无密码账号可直接确认）</span>
+              <input
+                className="rd-auth-input"
+                type="password"
+                value={deletePass}
+                onChange={(e) => setDeletePass(e.target.value)}
+                placeholder="如设置了密码请输入"
+              />
+            </label>
+          )}
+          {deleteError && <div className="rd-auth-error" style={{ marginBottom: '8px' }}>{deleteError}</div>}
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button
+              type="button"
+              className="btn-danger-ghost"
+              disabled={deleteBusy}
+              onClick={async () => {
+                setDeleteBusy(true);
+                setDeleteError('');
+                try {
+                  const res = await account.deleteAccount(token, { password: deletePass, confirm: true });
+                  if (!res.ok) {
+                    setDeleteError(res.error || '注销失败');
+                    return;
+                  }
+                  account.setToken('');
+                  setTokenState('');
+                  setUser(null);
+                  setDevices([]);
+                  setDeleteOpen(false);
+                  setDeletePass('');
+                  onAccountChanged?.();
+                } finally {
+                  setDeleteBusy(false);
+                }
+              }}
+            >
+              {deleteBusy ? '处理中...' : '确认永久注销'}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={deleteBusy}
+              onClick={() => { setDeleteOpen(false); setDeletePass(''); setDeleteError(''); }}
+            >
+              取消
+            </button>
+          </div>
+        </section>
+      )}
 
       <section className="rd-card rd-feature-card">
         <div className="rd-card-head">
@@ -260,6 +342,12 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
           <p className="rd-muted-note">登录同一账号的电脑和手机会自动出现在这里</p>
         )}
       </section>
+
+      <div className="rd-muted-note" style={{ fontSize: '12px', textAlign: 'center', marginTop: '6px' }}>
+        <a href={`${account.accountApiBase()}/terms`} target="_blank" rel="noreferrer">《用户协议》</a>
+        {' | '}
+        <a href={`${account.accountApiBase()}/privacy`} target="_blank" rel="noreferrer">《隐私政策》</a>
+      </div>
     </div>
   );
 }

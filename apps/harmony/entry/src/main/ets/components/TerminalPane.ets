@@ -144,7 +144,7 @@ export function stripAnsiChunk(currentText: string, incomingChunk: string): stri
           applyCsi(incomingChunk.slice(i + 2, j), incomingChunk[j]);
           i = j + 1;
         } else {
-          i = incomingChunk.length;
+          i += 2;
         }
         continue;
       }
@@ -190,6 +190,7 @@ export struct TerminalPane {
   @Prop termId: string = 'term-hm';
   @Prop termStatus: string = 'connecting';
   @Prop @Watch('onOutputChanged') output: string = '';
+  @Prop @Watch('onActiveShellChange') activeShell: string = 'powershell';
   @Prop isDark: boolean = false;
   client: RemoteClient | null = null;
   private t(): ThemeColors { return getTheme(this.isDark); }
@@ -201,6 +202,18 @@ export struct TerminalPane {
   @State cmdLine: string = '';
   private scroller: Scroller = new Scroller();
   private scrollTimer: number = -1;
+
+  aboutToAppear(): void {
+    if (this.activeShell.length > 0) {
+      this.shell = this.activeShell;
+    }
+  }
+
+  onActiveShellChange(): void {
+    if (this.activeShell.length > 0 && this.activeShell !== this.shell) {
+      this.shell = this.activeShell;
+    }
+  }
 
   aboutToDisappear(): void {
     if (this.scrollTimer !== -1) {

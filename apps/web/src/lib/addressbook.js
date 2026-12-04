@@ -59,7 +59,7 @@ function readJsonSafe(key, fallback) {
 
 export function loadAddressBook() {
   const v2 = readJsonSafe(BOOK_KEY, null);
-  if (Array.isArray(v2) && v2.length > 0) {
+  if (Array.isArray(v2)) {
     return v2.map(normalizeRecord).filter((x) => x.deviceId || x.directUrl || x.serverUrl);
   }
 

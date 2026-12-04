@@ -129,7 +129,8 @@ export function buildIceServers(customServers = [], turnConfig = {}) {
     const staticUser = String(turnConfig?.turnUsername ?? process.env.TURN_USERNAME ?? '').trim();
     const staticCred = String(turnConfig?.turnCredential ?? process.env.TURN_CREDENTIAL ?? '').trim();
     if (turnSecret) {
-      const ttl = Number(turnConfig?.ttlSec || 86400);
+      const rawTtl = Number(turnConfig?.ttlSec ?? process.env.TURN_TTL ?? 86400);
+      const ttl = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.floor(rawTtl) : 86400;
       const username = `${Math.floor(Date.now() / 1000) + ttl}:remotedeck`;
       const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
       servers.push({ urls: turnUrls, username, credential });

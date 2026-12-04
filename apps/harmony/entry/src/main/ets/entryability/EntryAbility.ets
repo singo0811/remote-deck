@@ -1,5 +1,6 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { RecentStore } from '../storage/RecentStore';
 import { parseConnectUrl } from '../protocol/Protocol';
 
@@ -11,6 +12,7 @@ export class WindowController {
   }
 
   static setOrientationMode(mode: string): void {
+    if (deviceInfo.deviceType === '2in1') return;
     const win = WindowController.mainWin;
     if (!win) return;
     if (mode === 'landscape') {

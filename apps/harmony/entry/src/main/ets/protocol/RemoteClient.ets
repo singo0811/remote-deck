@@ -85,6 +85,7 @@ export interface ClientCallbacks {
     aspect: number,
     meta: ScreenFrameMeta
   ) => void;
+  onPixelMapClear?: () => void;
   onVideoModeChange?: (active: boolean, aspect: number) => void;
   onVideoGeometry?: (cursorX: number, cursorY: number, aspect: number) => void;
   onCursorShape?: (shape: CursorShapeInfo) => void;
@@ -356,16 +357,19 @@ export class RemoteClient {
         try {
           const caps = connection.getNetCapabilitiesSync(nets[i]);
           const bearers = caps.bearerTypes || [];
-          let isVpn = false;
+          let isVpnOrCellular = false;
           let isWifi = false;
           for (let b = 0; b < bearers.length; b++) {
-            if (bearers[b] === connection.NetBearType.BEARER_VPN) {
-              isVpn = true;
+            if (
+              bearers[b] === connection.NetBearType.BEARER_VPN ||
+              bearers[b] === connection.NetBearType.BEARER_CELLULAR
+            ) {
+              isVpnOrCellular = true;
             } else if (bearers[b] === connection.NetBearType.BEARER_WIFI) {
               isWifi = true;
             }
           }
-          if (isVpn) continue;
+          if (isVpnOrCellular) continue;
 
           const props = connection.getConnectionPropertiesSync(nets[i]);
           const addrs = props.linkAddresses;
@@ -627,7 +631,11 @@ export class RemoteClient {
       msg.includes('PIN') ||
       msg.includes('拒绝') ||
       msg.includes('认证') ||
-      msg.includes('锁')
+      msg.includes('锁') ||
+      msg.includes('次数过多') ||
+      msg.includes('auth_locked') ||
+      msg.includes('Authentication required') ||
+      msg.includes('密码')
     );
   }
 
@@ -800,7 +808,7 @@ export class RemoteClient {
           const devId = jsonStr(msg, 'deviceId');
           const proof = computeChallengeProof(pin, nonce, devId);
           const resp: OutMsgAuthResp = { type: MsgType.AUTH_RESPONSE, proof };
-          ws.send(JSON.stringify(resp));
+          ws.send(JSON.stringify(resp)).catch(() => {});
           return;
         }
 
@@ -965,7 +973,7 @@ export class RemoteClient {
           type: MsgType.CONTROLLER_CONNECT,
           deviceId,
         };
-        ws.send(JSON.stringify(msg));
+        ws.send(JSON.stringify(msg)).catch(() => {});
       });
 
       ws.on('error', (err: BusinessError) => {
@@ -1044,7 +1052,7 @@ export class RemoteClient {
           const devId = jsonStr(msg, 'deviceId');
           const proof = computeChallengeProof(pin, nonce, devId);
           const resp: OutMsgAuthResp = { type: MsgType.AUTH_RESPONSE, proof };
-          ws.send(JSON.stringify(resp));
+          ws.send(JSON.stringify(resp)).catch(() => {});
           return;
         }
 
@@ -1269,9 +1277,10 @@ export class RemoteClient {
   }
 
   sendJson(payload: Object): boolean {
-    if (!this.activeWs) return false;
+    const ws = this.activeWs;
+    if (!ws) return false;
     try {
-      this.activeWs.send(JSON.stringify(payload));
+      ws.send(JSON.stringify(payload)).catch(() => {});
       return true;
     } catch {
       return false;
@@ -1279,11 +1288,24 @@ export class RemoteClient {
   }
 
   sendBinary(kind: number, meta: Object, payload: Uint8Array): boolean {
-    if (!this.activeWs) return false;
+    const ws = this.activeWs;
+    if (!ws) return false;
     try {
       const buf = encodeBinaryEnvelope(kind, JSON.stringify(meta), payload);
-      this.activeWs.send(buf);
+      ws.send(buf).catch(() => {});
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async sendBinaryAsync(kind: number, meta: Object, payload: Uint8Array): Promise<boolean> {
+    const ws = this.activeWs;
+    if (!ws) return false;
+    try {
+      const buf = encodeBinaryEnvelope(kind, JSON.stringify(meta), payload);
+      await ws.send(buf);
+      return this.activeWs === ws && !this.closed;
     } catch {
       return false;
     }
@@ -1716,6 +1738,12 @@ export class RemoteClient {
           }
         }
         return;
+      } else if (op === 'upload_done') {
+        if (!jsonBool(msg, 'ok', true)) {
+          this.callbacks.onFsError(jsonStr(msg, 'error', '上传写入失败'));
+        } else {
+          this.callbacks.onFsActionDone(op, jsonStr(msg, 'path'));
+        }
       } else {
         this.callbacks.onFsActionDone(op, jsonStr(msg, 'path'));
       }
@@ -1733,7 +1761,11 @@ export class RemoteClient {
       const cy = jsonNum(env.meta, 'cursorY', 0.5);
       const fw = jsonNum(env.meta, 'width', 0);
       const fh = jsonNum(env.meta, 'height', 0);
-      const aspect = fw > 0 && fh > 0 ? fw / fh : 16 / 9;
+      const fullW = jsonNum(env.meta, 'fullWidth', 0);
+      const fullH = jsonNum(env.meta, 'fullHeight', 0);
+      const aspect = fullW > 0 && fullH > 0
+        ? fullW / fullH
+        : (fw > 0 && fh > 0 ? fw / fh : 16 / 9);
       const shapeRaw = jsonAsObject(env.meta['cursorShape']);
       if (shapeRaw !== null) {
         const sid = jsonNum(shapeRaw, 'id', 0);
@@ -1752,7 +1784,7 @@ export class RemoteClient {
         }
       }
       if (jsonBool(env.meta, 'video', false) || env.payload.byteLength === 0) {
-        const aspectChanged = fw > 0 && fh > 0 && Math.abs(aspect - this.lastEmittedAspect) > 0.005;
+        const aspectChanged = aspect > 0 && Math.abs(aspect - this.lastEmittedAspect) > 0.005;
         const cursorMoved = Math.abs(cx - this.lastCursorX) > 0.0005 || Math.abs(cy - this.lastCursorY) > 0.0005;
         if (aspectChanged || cursorMoved) {
           if (aspectChanged) {
@@ -1778,6 +1810,18 @@ export class RemoteClient {
         dirtyW = Number(dm['w']) || 0;
         dirtyH = Number(dm['h']) || 0;
       }
+      let rx = 0;
+      let ry = 0;
+      let rw = 0;
+      let rh = 0;
+      const roiRaw = env.meta['roi'];
+      if (roiRaw !== undefined && roiRaw !== null) {
+        const rm = roiRaw as Record<string, number>;
+        rx = Number(rm['x']) || 0;
+        ry = Number(rm['y']) || 0;
+        rw = Number(rm['w']) || 0;
+        rh = Number(rm['h']) || 0;
+      }
       let echoX = -1;
       let echoY = -1;
       const echoRaw = env.meta['echo'];
@@ -1796,6 +1840,13 @@ export class RemoteClient {
         hasDirty: dirtyW > 0 && dirtyH > 0,
         echoX: echoX,
         echoY: echoY,
+        hasRoi: rw > 0.01 && rh > 0.01,
+        roiX: rx,
+        roiY: ry,
+        roiW: rw,
+        roiH: rh,
+        fullWidth: fullW > 0 ? fullW : undefined,
+        fullHeight: fullH > 0 ? fullH : undefined,
       };
       const copy = new Uint8Array(env.payload);
       const jpegBuf: ArrayBuffer = copy.buffer as ArrayBuffer;
@@ -1807,10 +1858,14 @@ export class RemoteClient {
       this.framesInWindow += 1;
       const vw = jsonNum(env.meta, 'width', 0);
       const vh = jsonNum(env.meta, 'height', 0);
+      const vFullW = jsonNum(env.meta, 'fullWidth', 0);
+      const vFullH = jsonNum(env.meta, 'fullHeight', 0);
       const vKey = jsonBool(env.meta, 'key', false);
       const vTs = jsonNum(env.meta, 'ts', 0);
-      const aspect = vw > 0 && vh > 0 ? vw / vh : 16 / 9;
-      if (!this.videoModeActive || (vw > 0 && vh > 0 && Math.abs(aspect - this.lastEmittedAspect) > 0.005)) {
+      const aspect = vFullW > 0 && vFullH > 0
+        ? vFullW / vFullH
+        : (vw > 0 && vh > 0 ? vw / vh : 16 / 9);
+      if (!this.videoModeActive || (aspect > 0 && Math.abs(aspect - this.lastEmittedAspect) > 0.005)) {
         this.videoModeActive = true;
         this.lastEmittedAspect = aspect;
         this.callbacks.onVideoModeChange?.(true, aspect);
@@ -1840,6 +1895,8 @@ export class RemoteClient {
           roiY: ry,
           roiW: rw,
           roiH: rh,
+          fullWidth: vFullW > 0 ? vFullW : undefined,
+          fullHeight: vFullH > 0 ? vFullH : undefined,
           codec: vCodec,
         };
         this.videoFrameListener(ab, vMeta);
@@ -1861,7 +1918,7 @@ export class RemoteClient {
             new Uint8Array(hab).set(headBytes);
             this.opusHeadAb = hab;
             this.lastOpusHeadStr = headStr;
-            TsnetClient.opusInit(sr, ch);
+            TsnetClient.opusInit(sr, ch, hab);
           }
         }
         if (env.payload.byteLength === 0) {
@@ -2038,6 +2095,7 @@ export class RemoteClient {
     this.lastCursorShapeId = -1;
     this.lastCursorX = -1;
     this.lastCursorY = -1;
+    this.callbacks.onPixelMapClear?.();
     if (this.pinnedPixelMap) {
       this.pinnedPixelMap.release().catch(() => {});
       this.pinnedPixelMap = null;

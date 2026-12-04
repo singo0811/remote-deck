@@ -640,33 +640,52 @@ export function SessionWorkspace({
         });
         t.sendJson({ type: MSG.FS_UPLOAD_START, transferId, dirPath: targetDir, fileName: file.name, total: file.size, offset: 0 });
         const ack = await ackPromise;
-        if (ack && ack.ok === false) { notify(`上传 ${file.name} 失败: ${ack.error || '远端拒绝'}`); continue; }
-        let offset = Number.isFinite(ack?.offset) ? ack.offset : 0;
+        if (!ack || ack.ok === false) {
+          notify(`上传 ${file.name} 失败: ${ack?.error || '远端未响应确认'}`);
+          continue;
+        }
+        let offset = Number.isFinite(ack.offset) ? ack.offset : 0;
+        let doneTimer = null;
         const donePromise = new Promise((resolve) => {
-          dropUploadAckRef.current.set(transferId, resolve);
-          setTimeout(() => {
-            if (dropUploadAckRef.current.has(transferId)) {
-              dropUploadAckRef.current.delete(transferId);
-              resolve(null);
-            }
-          }, 15000);
+          dropUploadAckRef.current.set(transferId, (res) => {
+            clearTimeout(doneTimer);
+            resolve(res);
+          });
         });
         while (offset < file.size || file.size === 0) {
           if (dropUploadCancelRef.current) {
             t.sendBinary(FRAME_KIND.FILE_UP, { transferId, cancel: true }, new Uint8Array(0));
+            dropUploadAckRef.current.delete(transferId);
             return;
           }
           const buf = new Uint8Array(await file.slice(offset, offset + CHUNK).arrayBuffer());
           offset += buf.byteLength;
           const done = offset >= file.size;
-          t.sendBinary(FRAME_KIND.FILE_UP, { transferId, done }, buf);
+          const sent = t.sendBinary(FRAME_KIND.FILE_UP, { transferId, done }, buf);
+          if (!sent) {
+            dropUploadAckRef.current.delete(transferId);
+            throw new Error(`上传 ${file.name} 中断：连接已断开`);
+          }
           setDropUploadProgress({ fileName: file.name, sent: offset, total: file.size, index: idx + 1, count: filesArr.length });
           if (done) break;
           while (t.bufferedAmount() > 4 * 1024 * 1024 && !dropUploadCancelRef.current) {
             await new Promise((r) => setTimeout(r, 8));
           }
         }
-        await donePromise;
+        const doneRes = await Promise.race([
+          donePromise,
+          new Promise((r) => {
+            doneTimer = setTimeout(() => {
+              dropUploadAckRef.current.delete(transferId);
+              r(null);
+            }, 15000);
+          }),
+        ]);
+        clearTimeout(doneTimer);
+        if (!doneRes || doneRes.ok === false) {
+          notify(`上传 ${file.name} 失败: ${doneRes?.error || '远端确认超时'}`);
+          continue;
+        }
         notify(`已上传 ${file.name}`);
       }
     } finally {

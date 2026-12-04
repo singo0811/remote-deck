@@ -2,6 +2,21 @@
   "network-security-config": {
     "base-config": {
       "cleartextTrafficPermitted": true
-    }
+    },
+    "domain-config": [
+      {
+        "cleartextTrafficPermitted": false,
+        "domains": [
+          {
+            "name": "miaosizhineng.online",
+            "include-subdomains": true
+          },
+          {
+            "name": "github.com",
+            "include-subdomains": true
+          }
+        ]
+      }
+    ]
   }
 }

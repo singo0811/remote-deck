@@ -192,6 +192,8 @@ export function ConnectView({
         const rawList = data.devices || [];
         const list = selfId ? rawList.filter((d) => d.deviceId !== selfId) : rawList;
         setLanDevices(list);
+      } else if (res.status === 429) {
+        setIsHostOrigin(Boolean(desktopApi));
       } else {
         setIsHostOrigin(Boolean(desktopApi));
         setLanDevices([]);

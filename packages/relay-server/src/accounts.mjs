@@ -20,6 +20,7 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
   let saveSeq = 0;
   let writeDirty = false;
   let saveQueue = Promise.resolve();
+  let loadFailed = false;
   const emailCodes = new Map(); // email -> { code, exp, sentAt, tries }
 
   const hashPassword = async (password, salt) => {
@@ -56,12 +57,25 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     if (!file) return;
     try {
       const parsed = JSON.parse(await fs.readFile(file, 'utf8'));
-      if (parsed && typeof parsed.users === 'object') state = { users: parsed.users };
-    } catch {}
+      if (parsed && typeof parsed.users === 'object' && parsed.users !== null) {
+        state = { users: parsed.users };
+      } else {
+        throw new Error('Invalid accounts store schema');
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        loadFailed = true;
+        console.error(`[accounts] failed to load ${file}: ${err?.message || err}`);
+      }
+    }
   }
 
   async function writeSnapshot() {
     if (!file || !writeDirty) return;
+    if (loadFailed) {
+      console.error('[accounts] refusing to overwrite accounts.json after load failure');
+      return;
+    }
     writeDirty = false;
     await fs.mkdir(dir, { recursive: true });
     const tmp = `${file}.tmp-${process.pid}-${++saveSeq}`;
@@ -98,7 +112,9 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
   };
 
   function issueToken(username) {
-    const body = Buffer.from(JSON.stringify({ u: username, exp: Date.now() + tokenTtlSec * 1000 })).toString('base64url');
+    const user = state.users[username];
+    const tv = Number(user?.tokenVersion) || 1;
+    const body = Buffer.from(JSON.stringify({ u: username, tv, exp: Date.now() + tokenTtlSec * 1000 })).toString('base64url');
     return `${body}.${sign(body)}`;
   }
 
@@ -110,8 +126,12 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     if (!crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) return null;
     try {
       const data = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-      if (!data?.u || !data?.exp || Date.now() > data.exp) return null;
-      return state.users[data.u] ? data.u : null;
+      const user = data?.u ? state.users[data.u] : null;
+      if (!user || !data?.exp || Date.now() > data.exp) return null;
+      const curTv = Number(user.tokenVersion) || 1;
+      const gotTv = Number(data.tv) || 1;
+      if (gotTv !== curTv) return null;
+      return data.u;
     } catch {
       return null;
     }
@@ -225,6 +245,10 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       return { ok: true, email, code };
     },
 
+    clearEmailCode(emailRaw) {
+      emailCodes.delete(normalizeName(emailRaw));
+    },
+
     verifyEmailCode(emailRaw, codeRaw) {
       const email = normalizeName(emailRaw);
       const entry = emailCodes.get(email);
@@ -311,6 +335,30 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       };
       scheduleSave();
       return { ok: true, user: publicUser(user) };
+    },
+
+    async deleteAccount(token, { password = '', confirm = false } = {}) {
+      const username = verifyToken(token);
+      if (!username || !state.users[username]) {
+        return { ok: false, error: '未登录' };
+      }
+      const user = state.users[username];
+      if (user.hash) {
+        const pass = String(password || '');
+        if (!pass) {
+          return { ok: false, error: '请输入登录密码以确认注销' };
+        }
+        const derived = await hashPassword(pass, user.salt);
+        if (derived.length !== user.hash.length || !crypto.timingSafeEqual(Buffer.from(derived), Buffer.from(user.hash))) {
+          return { ok: false, error: '密码验证失败，无法注销账号' };
+        }
+      } else if (!confirm) {
+        return { ok: false, error: '请确认注销当前账号' };
+      }
+      delete state.users[username];
+      writeDirty = true;
+      await flush();
+      return { ok: true };
     },
 
     /** Detailed view of an account's machines with liveness. */

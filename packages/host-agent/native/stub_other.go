@@ -826,7 +826,19 @@ func openPty(req ptyOpenReq) {
 			}
 		}
 		_ = cmd.Wait()
-		closePty(req.ID)
+		ptyMu.Lock()
+		if ptyMap[req.ID] == sess {
+			delete(ptyMap, req.ID)
+		}
+		ptyMu.Unlock()
+		sess.once.Do(func() {
+			if sess.inWriter != nil {
+				_ = sess.inWriter.Close()
+			}
+			if sess.ctrlWrite != nil {
+				_ = sess.ctrlWrite.Close()
+			}
+		})
 		writeJSONFrame(evtPtyExit, map[string]any{"id": req.ID, "code": 0})
 	}()
 }

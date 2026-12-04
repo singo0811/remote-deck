@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 typedef char* (*FnTsnetStart)(char*, char*, char*);
@@ -93,6 +94,15 @@ bool EnsureBridgeLoaded() {
     if (!g_start || !g_getStatus || !g_openTunnel) {
         g_lastDlError = "dlsym missing TsnetStart/TsnetGetStatus/TsnetOpenTunnel";
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "RemoteDeckTs", "EnsureBridgeLoaded dlsym failed: %{public}s", g_lastDlError.c_str());
+        dlclose(g_lib);
+        g_lib = nullptr;
+        g_start = nullptr;
+        g_stop = nullptr;
+        g_logout = nullptr;
+        g_getStatus = nullptr;
+        g_openTunnel = nullptr;
+        g_closeAllTunnels = nullptr;
+        g_freeString = nullptr;
         return false;
     }
     g_lastDlError.clear();
@@ -160,7 +170,16 @@ napi_value JsLogout(napi_env env, napi_callback_info /*info*/) {
     if (!EnsureBridgeLoaded() || !g_logout) {
         return MakeString(env, "{\"ok\":false}");
     }
-    return ConsumeGoJson(env, g_logout());
+    FnTsnetNoArg logoutFn = g_logout;
+    FnTsnetFreeString freeFn = g_freeString;
+    std::thread([logoutFn, freeFn]() {
+        char* raw = logoutFn();
+        if (raw) {
+            if (freeFn) freeFn(raw);
+            else std::free(raw);
+        }
+    }).detach();
+    return MakeString(env, "{\"ok\":true,\"async\":true}");
 }
 
 napi_value JsGetStatus(napi_env env, napi_callback_info /*info*/) {

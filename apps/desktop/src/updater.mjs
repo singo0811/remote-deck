@@ -120,18 +120,39 @@ if (-not (Test-Path -LiteralPath $newExe)) {
 
 try {
   $progData = if ($env:ProgramData) { $env:ProgramData } else { 'C:\\ProgramData' }
-  $svcCfgPath = Join-Path $progData 'RemoteDeck\\svc-config.json'
-  if (Test-Path -LiteralPath $svcCfgPath) {
-    $raw = [IO.File]::ReadAllText($svcCfgPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-    $j = $raw | ConvertFrom-Json
-    $j.appPath = $newExe
-    [IO.File]::WriteAllText($svcCfgPath, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+  $isSystemBoot = $false
+  $svcConfigs = @(
+    (Join-Path $progData 'RemoteDeck\\service\\svc-config.json'),
+    (Join-Path $progData 'RemoteDeck\\svc-config.json')
+  )
+  foreach ($svcCfgPath in $svcConfigs) {
+    if (Test-Path -LiteralPath $svcCfgPath) {
+      $raw = [IO.File]::ReadAllText($svcCfgPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+      $j = $raw | ConvertFrom-Json
+      if (($j.systemSession -eq $true) -or (($j.args -join ' ') -match '--secure-desktop') -or ($j.appPath -like '*\\Program Files\\*')) {
+        $isSystemBoot = $true
+      } else {
+        $j.appPath = $newExe
+        [IO.File]::WriteAllText($svcCfgPath, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+      }
+    }
   }
   $newSvc = Join-Path $dest 'resources\\app\\node_modules\\@remote-deck\\host-agent\\bin\\remote-deck-svc.exe'
-  $stagedSvc = Join-Path $progData 'RemoteDeck\\remote-deck-svc.exe'
-  if ((Test-Path -LiteralPath $newSvc) -and (Test-Path -LiteralPath $stagedSvc)) {
-    Copy-Item -LiteralPath $newSvc -Destination $stagedSvc -Force -ErrorAction SilentlyContinue
+  foreach ($stagedSvc in @(
+    (Join-Path $progData 'RemoteDeck\\service\\remote-deck-svc.exe'),
+    (Join-Path $progData 'RemoteDeck\\remote-deck-svc.exe')
+  )) {
+    if ((Test-Path -LiteralPath $newSvc) -and (Test-Path -LiteralPath $stagedSvc)) {
+      Copy-Item -LiteralPath $newSvc -Destination $stagedSvc -Force -ErrorAction SilentlyContinue
+    }
   }
+  if ($isSystemBoot) {
+    $pfDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'RemoteDeck'
+    if (Test-Path -LiteralPath $pfDir) {
+      Copy-Item -Path (Join-Path $dest '*') -Destination $pfDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  try { Start-Process -FilePath 'schtasks.exe' -ArgumentList '/Run /TN RemoteDeckBoot' -WindowStyle Hidden -Wait | Out-Null } catch {}
 } catch {
   Write-UpdateLog "svc-config update skipped: $($_.Exception.Message)"
 }

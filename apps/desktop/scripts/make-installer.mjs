@@ -71,7 +71,7 @@ rem Make sure the current user really owns every installed file.
 icacls "%DEST%" /grant "%USERNAME%:(OI)(CI)F" /T /C /Q >nul 2>&1
 
 echo   更新看护服务启动路径...
-powershell -NoProfile -Command "$p=Join-Path $env:ProgramData 'RemoteDeck\\svc-config.json'; if (Test-Path $p) { try { $j = Get-Content $p -Raw | ConvertFrom-Json; $j.appPath = '%EXE%'; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false))) } catch {} }" >nul 2>&1
+powershell -NoProfile -Command "$prog = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }; foreach ($p in @((Join-Path $prog 'RemoteDeck\service\svc-config.json'), (Join-Path $prog 'RemoteDeck\svc-config.json'))) { if (Test-Path $p) { try { $j = Get-Content $p -Raw | ConvertFrom-Json; $isSys = ($j.systemSession -eq $true) -or (($j.args -join ' ') -match '--secure-desktop') -or ($j.appPath -like '*\Program Files\*'); if (-not $isSys) { $j.appPath = '%EXE%'; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false))) } } catch {} } }" >nul 2>&1
 
 echo   创建快捷方式...
 set "PS=%TEMP%\\rd-shortcuts.ps1"
@@ -162,7 +162,12 @@ del "%PS%" >nul 2>&1
 echo   删除程序文件...
 if "%DEST%"=="" goto :skip_rm
 if "%DEST:~-1%"==":" goto :skip_rm
-start "" /min cmd /c "timeout /t 2 >nul & rd /s /q \\"%DEST%\\""
+set "CLEAN_BAT=%TEMP%\\rd-clean-%RANDOM%%RANDOM%.cmd"
+> "%CLEAN_BAT%" echo @echo off
+>>"%CLEAN_BAT%" echo ping 127.0.0.1 -n 3 ^>nul
+>>"%CLEAN_BAT%" echo rd /s /q "%DEST%" ^>nul 2^>^&1
+>>"%CLEAN_BAT%" echo del /f /q "%CLEAN_BAT%" ^>nul 2^>^&1
+start "" /min cmd /c "%CLEAN_BAT%"
 :skip_rm
 
 echo   卸载完成。

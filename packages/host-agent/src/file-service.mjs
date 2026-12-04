@@ -20,23 +20,34 @@ export class FileService {
     this.activeUploads = new Map();
   }
 
-  async #resolveCanonicalPath(targetPath) {
+  async #resolveCanonicalPath(targetPath, depth = 0) {
+    if (depth > 16) {
+      throw new Error('Too many levels of symbolic links');
+    }
     const abs = path.resolve(String(targetPath || ''));
     try {
       return await fs.realpath(abs);
     } catch {
-      const tails = [];
-      let cur = abs;
-      while (true) {
-        const parent = path.dirname(cur);
-        if (parent === cur) return abs;
-        tails.unshift(path.basename(cur));
-        cur = parent;
-        try {
-          const canonParent = await fs.realpath(cur);
-          return path.join(canonParent, ...tails);
-        } catch {}
+      const parsed = path.parse(abs);
+      const rest = abs.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+      let cur = await fs.realpath(parsed.root).catch(() => parsed.root);
+      for (let i = 0; i < rest.length; i++) {
+        const candidate = path.join(cur, rest[i]);
+        const lst = await fs.lstat(candidate).catch(() => null);
+        if (!lst) {
+          cur = path.join(cur, ...rest.slice(i));
+          break;
+        }
+        if (lst.isSymbolicLink()) {
+          const linkTarget = await fs.readlink(candidate);
+          const resolvedTarget = path.resolve(cur, linkTarget);
+          const remaining = rest.slice(i + 1);
+          const nextPath = remaining.length > 0 ? path.join(resolvedTarget, ...remaining) : resolvedTarget;
+          return this.#resolveCanonicalPath(nextPath, depth + 1);
+        }
+        cur = await fs.realpath(candidate).catch(() => candidate);
       }
+      return cur;
     }
   }
 
@@ -136,18 +147,38 @@ export class FileService {
     return { path: target };
   }
 
+  async #resolveDirectActionTarget(targetPath) {
+    const abs = path.resolve(String(targetPath || ''));
+    const parsed = path.parse(abs);
+    if (abs === parsed.root) {
+      return this.assertAllowed(abs);
+    }
+    const parent = await this.assertAllowed(path.dirname(abs));
+    const direct = path.join(parent, path.basename(abs));
+    const lst = await fs.lstat(direct).catch(() => null);
+    if (lst && lst.isSymbolicLink()) {
+      return direct;
+    }
+    return this.assertAllowed(direct);
+  }
+
   async rename(oldPath, newPath) {
-    const src = await this.assertAllowed(oldPath);
-    const dst = await this.assertAllowed(newPath);
+    const src = await this.#resolveDirectActionTarget(oldPath);
+    const dst = await this.#resolveDirectActionTarget(newPath);
     await fs.rename(src, dst);
     return { oldPath: src, newPath: dst };
   }
 
   async remove(targetPath) {
-    const target = await this.assertAllowed(targetPath);
+    const target = await this.#resolveDirectActionTarget(targetPath);
     const parsed = path.parse(target);
     if (target === parsed.root) {
       throw new Error('Refusing to remove filesystem root');
+    }
+    const lst = await fs.lstat(target).catch(() => null);
+    if (lst && lst.isSymbolicLink()) {
+      await fs.unlink(target);
+      return { path: target };
     }
     await fs.rm(target, { recursive: true, force: false });
     return { path: target };
@@ -241,7 +272,9 @@ export class FileService {
       // Resume: keep the bytes already received and continue appending.
       const existing = await fs.stat(destPath).catch(() => null);
       keep = existing ? Math.min(existing.size, resumeOffset) : 0;
-      await fs.truncate(destPath, keep).catch(() => {});
+      if (existing && existing.size !== keep) {
+        await fs.truncate(destPath, keep);
+      }
       flags = 'a';
     }
     const stream = createWriteStream(destPath, { flags });
@@ -256,7 +289,7 @@ export class FileService {
     return { transferId, path: destPath, offset: keep };
   }
 
-  async #collectZipEntries(targets, baseRoot, out, state) {
+  async #collectZipEntries(targets, baseRoot, out, state, prefixOverride = '') {
     for (const target of targets) {
       const resolvedRaw = path.resolve(String(target || ''));
       const lst = await fs.lstat(resolvedRaw).catch(() => null);
@@ -266,7 +299,7 @@ export class FileService {
       if (st.isDirectory()) {
         const children = await fs.readdir(full).catch(() => []);
         for (const child of children) {
-          await this.#collectZipEntries([path.join(full, child)], baseRoot, out, state);
+          await this.#collectZipEntries([path.join(full, child)], baseRoot, out, state, prefixOverride);
         }
         continue;
       }
@@ -277,7 +310,15 @@ export class FileService {
       }
       const data = await fs.readFile(full);
       state.bytes += data.length;
-      const rel = path.relative(baseRoot, full) || path.basename(full);
+      let rel = path.relative(baseRoot, full) || path.basename(full);
+      if (prefixOverride) {
+        const baseName = path.basename(baseRoot);
+        rel = baseName ? `${prefixOverride}/${rel}` : `${prefixOverride}/${path.basename(full)}`;
+      }
+      const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (cleanRel.startsWith('..') || /^[a-zA-Z]:/.test(cleanRel)) {
+        rel = prefixOverride ? `${prefixOverride}/${path.basename(full)}` : path.basename(full);
+      }
       out.push({ name: rel, data, mtimeMs: st.mtimeMs });
     }
   }
@@ -290,16 +331,17 @@ export class FileService {
     const list = (Array.isArray(targets) ? targets : [targets]).filter(Boolean);
     if (list.length === 0) throw new Error('没有选择要打包的文件');
     const roots = await Promise.all(list.map((t) => this.assertAllowed(t)));
-    const baseRoot = roots.length === 1
-      ? (await fs.stat(roots[0]).catch(() => null))?.isDirectory()
-        ? path.dirname(roots[0])
-        : path.dirname(roots[0])
-      : path.dirname(roots[0]);
 
     const entries = [];
     const state = { bytes: 0, maxBytes: ZIP_MAX_BYTES, truncated: false };
+    const seenTopNames = new Map();
     for (const root of roots) {
-      await this.#collectZipEntries([root], baseRoot, entries, state);
+      const parent = path.dirname(root);
+      const rawTop = path.basename(root) || 'root';
+      const count = (seenTopNames.get(rawTop) || 0) + 1;
+      seenTopNames.set(rawTop, count);
+      const topPrefix = count > 1 ? `${rawTop}-${count}` : '';
+      await this.#collectZipEntries([root], parent !== root ? parent : root, entries, state, topPrefix);
     }
     if (entries.length === 0) {
       throw new Error('没有可打包的内容（可能全部超出 200MB 上限）');

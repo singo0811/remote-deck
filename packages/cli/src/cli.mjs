@@ -164,12 +164,12 @@ async function runCliConnect(opts) {
     process.exit(0);
   }
 
-  client.on('close', cleanup);
   process.on('exit', restoreTty);
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
 
   const auth = await client.connect(12000);
+  client.on('close', cleanup);
   const renderer = opts.renderer === 'auto' ? detectRendererPreference() : opts.renderer;
   let controlEnabled = false;
   let zoom = 1;

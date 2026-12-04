@@ -107,13 +107,16 @@ export function createRelayServer(options = {}) {
   const corsOrigin = options.corsOrigin ?? '*';
   const publicDevices = Boolean(options.publicDevices);
   const webDistDir = options.webDistDir ? path.resolve(options.webDistDir) : null;
-  let cachedIceServers = buildIceServers(options.iceServers);
+  const hasCustomIce = Array.isArray(options.iceServers) && options.iceServers.length > 0;
+  let cachedIceServers = buildIceServers(hasCustomIce ? options.iceServers : []);
   let cachedIceAt = Date.now();
-  const hasDynamicTurn = !options.iceServers && Boolean(process.env.TURN_SECRET);
-  const iceRefreshMs = Math.min(12 * 3600 * 1000, Math.max(60_000, (Number(process.env.TURN_TTL || 86400) * 500)));
+  const hasDynamicTurn = !hasCustomIce && Boolean(process.env.TURN_SECRET);
+  const rawTurnTtl = Number(process.env.TURN_TTL || 86400);
+  const safeTurnTtl = Number.isFinite(rawTurnTtl) && rawTurnTtl > 0 ? rawTurnTtl : 86400;
+  const iceRefreshMs = Math.min(12 * 3600 * 1000, Math.max(60_000, safeTurnTtl * 500));
   const getIceServers = () => {
     if (hasDynamicTurn && Date.now() - cachedIceAt >= iceRefreshMs) {
-      cachedIceServers = buildIceServers(options.iceServers);
+      cachedIceServers = buildIceServers(hasCustomIce ? options.iceServers : []);
       cachedIceAt = Date.now();
     }
     return cachedIceServers;
@@ -602,6 +605,7 @@ export function createRelayServer(options = {}) {
     }
 
     if (!upRes.ok) {
+      await upRes.body?.cancel?.().catch(() => {});
       const code = upRes.status === 404 ? 404 : 502;
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: `上游返回 HTTP ${upRes.status}` }));
@@ -609,6 +613,7 @@ export function createRelayServer(options = {}) {
     }
     const upCt = String(upRes.headers?.get?.('content-type') || '');
     if (/^text\/html/i.test(upCt)) {
+      await upRes.body?.cancel?.().catch(() => {});
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: '上游返回了非预期 HTML 响应' }));
       return;
@@ -761,6 +766,87 @@ export function createRelayServer(options = {}) {
     dataDir: options.dataDir ?? process.env.RELAY_DATA_DIR ?? '',
     secret: options.accountSecret ?? process.env.ACCOUNT_SECRET ?? '',
   });
+  const ownerFile = resolvedDataDir ? path.join(resolvedDataDir, 'device-owners.json') : '';
+  /** @type {Map<string, string>} */
+  const deviceOwners = new Map();
+  let ownersLoaded = false;
+  async function loadDeviceOwners() {
+    if (ownersLoaded || !ownerFile) { ownersLoaded = true; return; }
+    ownersLoaded = true;
+    try {
+      const parsed = JSON.parse(await fs.readFile(ownerFile, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v) deviceOwners.set(k.toUpperCase(), v);
+        }
+      }
+    } catch {}
+  }
+  function saveDeviceOwners() {
+    if (!ownerFile) return;
+    const obj = Object.fromEntries(deviceOwners.entries());
+    void fs.mkdir(path.dirname(ownerFile), { recursive: true })
+      .then(() => fs.writeFile(ownerFile, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 }))
+      .catch(() => {});
+  }
+
+  function renderLegalHtml(title, bodyHtml) {
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)} - RemoteDeck</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f4f6f9;color:#111827;margin:0;padding:24px 16px;line-height:1.7;}
+    .doc{max-width:780px;margin:0 auto;background:#fff;border-radius:14px;padding:28px 24px;box-shadow:0 6px 24px rgba(15,23,42,.06);}
+    h1{margin:0 0 8px;font-size:22px;}
+    h2{margin:22px 0 8px;font-size:16px;color:#0f172a;}
+    p,li{font-size:14px;color:#334155;}
+    .meta{font-size:12px;color:#64748b;margin-bottom:18px;}
+  </style>
+</head>
+<body>
+  <main class="doc">
+    <h1>${escapeHtml(title)}</h1>
+    <div class="meta">更新日期：2026-12-04 | 适用产品：RemoteDeck 桌面端、网页端与鸿蒙客户端</div>
+    ${bodyHtml}
+  </main>
+</body>
+</html>`;
+  }
+
+  const PRIVACY_HTML = renderLegalHtml('隐私政策', `
+    <p>RemoteDeck 重视并保护用户隐私与数据安全。在使用本软件或服务前，请仔细阅读本隐私政策。</p>
+    <h2>1. 我们收集的信息及用途</h2>
+    <ul>
+      <li><strong>账号信息</strong>：仅当您主动注册或登录时，收集您填写的用户名或邮箱（密码经加盐哈希存储）及绑定的设备代码，用于多端设备列表同步与身份验证。</li>
+      <li><strong>设备与网络状态</strong>：在您同意本政策后，用于展示本机设备名称/平台、保持账号绑定设备在线心跳，以及协商局域网直连或中继通信。</li>
+      <li><strong>屏幕共享与远控流</strong>：仅在您主动输入连接密码或点击“开始共享”并通过系统录屏授权弹窗确认后开启，音视频画面与控制指令仅在授权会话端之间实时传输，中继服务器不录像、不留存画面内容。</li>
+    </ul>
+    <h2>2. 系统权限说明</h2>
+    <ul>
+      <li><strong>网络与网络状态权限</strong>：用于发现同一局域网下的个人电脑以及建立加密远程连接。</li>
+      <li><strong>后台运行（长时任务）权限</strong>：仅在您主动开启手机屏幕共享后维持画面传输，停止共享即刻结束。</li>
+      <li><strong>相机扫码（系统能力）与剪贴板</strong>：均在您主动点击扫码或同步剪贴板按钮时即时调用，不后台静默读取。</li>
+    </ul>
+    <h2>3. 第三方服务说明</h2>
+    <ul>
+      <li>鸿蒙客户端集成了华为统一扫码服务能力（ScanKit，仅在点击“扫描”时调用）及华为应用市场更新能力（StoreKit）。</li>
+    </ul>
+    <h2>4. 数据保存与账号注销</h2>
+    <p>您可随时在客户端「账号 / 我的」页面解除设备绑定或点击<strong>“注销账号”</strong>，系统将立即验证您的身份并永久删除您的账号及绑定记录。</p>
+  `);
+
+  const TERMS_HTML = renderLegalHtml('用户协议', `
+    <p>欢迎使用 RemoteDeck。使用本软件即表示您同意遵守以下条款。</p>
+    <h2>1. 服务内容与合法使用</h2>
+    <p>RemoteDeck 为跨设备远程桌面、文件管理、终端与手机投屏协同工具。您承诺仅将本工具用于本人拥有所有权或已获明确授权的设备管理，严禁用于任何未经授权的访问、控制或违法用途。</p>
+    <h2>2. 账号与访问安全</h2>
+    <p>请妥善保管您的账号密码、设备访问密码（PIN）及固定密码。所有远程连接、屏幕共享与文件操作均需持有对应凭证或经本地用户同意。</p>
+    <h2>3. 服务变更与注销</h2>
+    <p>您可随时停止使用并可在应用内自助注销账号，注销后账号数据不可恢复。</p>
+  `);
 
   /** @type {Map<string, any>} */
   const devices = new Map(); // deviceId -> device record
@@ -770,13 +856,16 @@ export function createRelayServer(options = {}) {
   const rateLimits = {
     loginIp: new Map(),
     loginUser: new Map(),
+    loginAccount: new Map(),
     register: new Map(),
     emailCode: new Map(),
     emailVerify: new Map(),
     wechatStart: new Map(),
     deviceUpsert: new Map(),
     bind: new Map(),
+    deleteAccount: new Map(),
     devicesList: new Map(),
+    iceServers: new Map(),
     wsConnect: new Map(),
   };
 
@@ -850,7 +939,7 @@ export function createRelayServer(options = {}) {
   const httpServer = http.createServer(async (req, res) => {
     try {
       res.setHeader('access-control-allow-origin', corsOrigin);
-      res.setHeader('access-control-allow-methods', 'GET, HEAD, POST, OPTIONS');
+      res.setHeader('access-control-allow-methods', 'GET, HEAD, POST, DELETE, OPTIONS');
       res.setHeader('access-control-allow-headers', 'Content-Type, Authorization, X-Relay-Secret');
       if (req.method === 'OPTIONS') {
         res.writeHead(204);
@@ -860,6 +949,16 @@ export function createRelayServer(options = {}) {
 
       const url = new URL(req.url || '/', 'http://localhost');
       const clientIp = resolveClientIp(req);
+      if (url.pathname === '/privacy' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+        res.end(PRIVACY_HTML);
+        return;
+      }
+      if (url.pathname === '/terms' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+        res.end(TERMS_HTML);
+        return;
+      }
       if (url.pathname === '/api/health') {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({
@@ -922,7 +1021,10 @@ export function createRelayServer(options = {}) {
           const body = await readBody();
           if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
           const uname = String(body.username || '').trim().toLowerCase();
-          if (!checkRateLimit(rateLimits.loginUser, `${clientIp}:${uname}`, 20)) {
+          if (
+            !checkRateLimit(rateLimits.loginUser, `${clientIp}:${uname}`, 20) ||
+            (uname && !checkRateLimit(rateLimits.loginAccount, `acct:${uname}`, 30))
+          ) {
             json(429, { ok: false, error: '登录尝试过于频繁，请稍后再试' });
             return;
           }
@@ -946,6 +1048,7 @@ export function createRelayServer(options = {}) {
             apiKey: process.env.EMAIL_API_KEY || '',
             from: process.env.EMAIL_FROM || '',
           });
+          if (!sent.ok) accounts.clearEmailCode(issued.email);
           json(sent.ok ? 200 : 503, sent.ok ? { ok: true } : { ok: false, error: sent.error });
           return;
         }
@@ -1071,13 +1174,40 @@ export function createRelayServer(options = {}) {
           json(result.ok ? 200 : 401, result);
           return;
         }
+        if ((action === 'delete' && req.method === 'POST') || (action === 'account' && req.method === 'DELETE')) {
+          if (!checkRateLimit(rateLimits.deleteAccount, clientIp, 10)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const result = await accounts.deleteAccount(token, body);
+          json(result.ok ? 200 : (result.error === '未登录' ? 401 : 400), result);
+          return;
+        }
         json(404, { ok: false, error: '未知接口' });
         return;
       }
 
       if (url.pathname === '/api/ice-servers') {
+        if (!checkRateLimit(rateLimits.iceServers, clientIp, 30)) {
+          res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: '请求过于频繁，请稍后再试' }));
+          return;
+        }
+        const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
+        const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
+        const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+        const hasUserAccess = Boolean(token && accounts.auth(token));
+        const allIce = getIceServers();
+        const iceOut = (hasSecretAccess || hasUserAccess)
+          ? allIce
+          : allIce.filter((s) => {
+              const urls = Array.isArray(s?.urls) ? s.urls : [s?.urls];
+              return urls.every((u) => typeof u === 'string' && /^stun:/i.test(u));
+            });
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ iceServers: getIceServers() }));
+        res.end(JSON.stringify({ iceServers: iceOut }));
         return;
       }
 
@@ -1202,9 +1332,13 @@ export function createRelayServer(options = {}) {
     if (!sess) return;
     sessions.delete(sessionId);
     if (leaverRole === 'controller') {
-      if (sess.agentSessionWs && sess.agentSessionWs.readyState === WebSocket.OPEN) {
-        sendJson(sess.agentSessionWs, { type: MSG.PEER_LEFT, sessionId, role: 'controller' });
-        sess.agentSessionWs.close(1000, 'controller left');
+      if (sess.agentSessionWs) {
+        if (sess.agentSessionWs.readyState === WebSocket.OPEN) {
+          sendJson(sess.agentSessionWs, { type: MSG.PEER_LEFT, sessionId, role: 'controller' });
+          sess.agentSessionWs.close(1000, 'controller left');
+        } else if (sess.agentSessionWs.readyState === WebSocket.CONNECTING) {
+          try { sess.agentSessionWs.terminate(); } catch {}
+        }
       }
       const dev = devices.get(sess.deviceId);
       if (dev) {
@@ -1226,7 +1360,8 @@ export function createRelayServer(options = {}) {
     });
     const roleParam = url.searchParams.get('role');
     const sessionParam = url.searchParams.get('sessionId');
-    const deviceParam = url.searchParams.get('deviceId');
+    const rawDeviceParam = url.searchParams.get('deviceId');
+    const deviceParam = rawDeviceParam ? String(rawDeviceParam).trim().toUpperCase() : '';
     const tokenParam = url.searchParams.get('token');
 
     // Dedicated data-tunnel socket opened by Host Agent for one controller session
@@ -1338,12 +1473,32 @@ export function createRelayServer(options = {}) {
           sendJson(ws, { type: MSG.ERROR, code: 'missing_device_id', error: 'deviceId is required' });
           return;
         }
-        if (boundDeviceId && boundDeviceId !== deviceId && devices.get(boundDeviceId)?.controlWs === ws) {
-          devices.delete(boundDeviceId);
+        const agentKeyHash = msg.agentKey
+          ? crypto.createHash('sha256').update(String(msg.agentKey)).digest('hex')
+          : '';
+        const knownOwnerHash = deviceOwners.get(deviceId) || '';
+        if (knownOwnerHash && agentKeyHash !== knownOwnerHash) {
+          sendJson(ws, { type: MSG.ERROR, code: 'device_id_in_use', error: '设备 ID 归属校验失败，无法注册' });
+          ws.close(4008, 'device id ownership mismatch');
+          return;
         }
         const existing = devices.get(deviceId);
         if (existing && existing.controlWs !== ws && existing.controlWs.readyState === WebSocket.OPEN) {
+          const mismatchKey = Boolean(existing.agentKeyHash) && agentKeyHash !== existing.agentKeyHash;
+          const mismatchLegacyIp = !existing.agentKeyHash && !agentKeyHash && existing.clientIp && clientIp && existing.clientIp !== clientIp;
+          if (mismatchKey || mismatchLegacyIp) {
+            sendJson(ws, { type: MSG.ERROR, code: 'device_id_in_use', error: '该设备 ID 当前已在线' });
+            ws.close(4008, 'device id already in use');
+            return;
+          }
           existing.controlWs.close(4009, 'replaced by new agent connection');
+        }
+        if (agentKeyHash && !knownOwnerHash) {
+          deviceOwners.set(deviceId, agentKeyHash);
+          saveDeviceOwners();
+        }
+        if (boundDeviceId && boundDeviceId !== deviceId && devices.get(boundDeviceId)?.controlWs === ws) {
+          devices.delete(boundDeviceId);
         }
 
         const sessionBindSecret = crypto.randomBytes(24).toString('hex');
@@ -1357,6 +1512,8 @@ export function createRelayServer(options = {}) {
           lanEndpoints: Array.isArray(msg.lanEndpoints) ? msg.lanEndpoints : [],
           tunnelUrl: msg.tunnelUrl || null,
           controlWs: ws,
+          agentKeyHash,
+          clientIp,
           sessionBindSecret,
           lastSeenAt: Date.now(),
         });
@@ -1406,7 +1563,7 @@ export function createRelayServer(options = {}) {
           });
           return;
         }
-        const targetId = String(msg.deviceId || '').trim();
+        const targetId = String(msg.deviceId || '').trim().toUpperCase();
         const dev = devices.get(targetId);
         if (!dev || dev.controlWs.readyState !== WebSocket.OPEN) {
           sendJson(ws, {
@@ -1477,6 +1634,7 @@ export function createRelayServer(options = {}) {
     sessions,
     async start() {
       await accounts.init();
+      await loadDeviceOwners();
       await new Promise((resolve, reject) => {
         httpServer.once('error', reject);
         httpServer.listen(port, host, () => {
@@ -1529,13 +1687,14 @@ export function createRelayServer(options = {}) {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
       }
+      await accounts.flush();
       serverAbort.abort(new Error('server stopped'));
       for (const client of wss.clients) {
         client.close(1001, 'server shutting down');
       }
       await new Promise((resolve) => wss.close(() => resolve()));
+      httpServer.closeAllConnections?.();
       await new Promise((resolve) => httpServer.close(() => resolve()));
-      await accounts.flush();
     },
   };
 }

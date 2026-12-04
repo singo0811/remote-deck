@@ -136,7 +136,7 @@ export struct FilePane {
         const done = total === 0 || offset >= total;
         const slice = new Uint8Array(buf.slice(0, readLen));
         const meta: OutMetaFileUp = { transferId, done };
-        const sent = this.client.sendBinary(FrameKind.FILE_UP, meta, slice);
+        const sent = await this.client.sendBinaryAsync(FrameKind.FILE_UP, meta, slice);
         if (!sent) {
           throw new Error('上传数据发送失败');
         }
@@ -202,6 +202,7 @@ export struct FilePane {
                 .fontColor(this.currentPath.startsWith(r.path) ? this.t().accent : this.t().textMuted)
                 .borderRadius(6)
                 .onClick(() => {
+                  this.selectedPaths = [];
                   this.client?.requestFsList(r.path);
                 })
             }, (r: FileRoot) => r.path)
@@ -222,6 +223,7 @@ export struct FilePane {
               .fontColor(this.t().text)
               .borderRadius(6)
               .onClick(() => {
+                this.selectedPaths = [];
                 this.client?.requestFsList(this.parentPath);
               })
           }
@@ -377,6 +379,7 @@ export struct FilePane {
                   .alignItems(HorizontalAlign.Start)
                   .onClick(() => {
                     if (item.isDir) {
+                      this.selectedPaths = [];
                       this.client?.requestFsList(item.path);
                     } else {
                       this.client?.requestFsReadText(item.path);
@@ -424,7 +427,7 @@ export struct FilePane {
                 .borderRadius(8)
                 .border({ width: 1, color: this.t().border })
               }
-            }, (item: FileItem) => item.path)
+            }, (item: FileItem) => `${item.path}-${item.isDir}-${item.size}-${item.mtimeMs}`)
           }
           .width('100%')
           .layoutWeight(1)

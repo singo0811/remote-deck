@@ -24,6 +24,7 @@ type videoRoiMeta struct {
 
 var (
 	videoMu          sync.Mutex
+	videoWriteMu     sync.Mutex
 	videoCmd         *exec.Cmd
 	videoDone        chan struct{}
 	videoIn          io.WriteCloser
@@ -137,6 +138,9 @@ func startFfmpegVideoCmdWithOpts(args []string, withStdin bool, w, h, fps, kbps 
 		err := cmd.Wait()
 		intentionalStop := !videoRunning.Load()
 		videoRunning.Store(false)
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		close(done)
 		tail := stderr.String()
 		if err != nil && !intentionalStop && tail != "" {
@@ -269,14 +273,21 @@ func stopVideoEncoder() {
 // feedVideoFrame writes one full BGRA frame into the encoder.
 func feedVideoFrame(raw []byte, w, h int) error {
 	videoMu.Lock()
-	defer videoMu.Unlock()
 	if !videoRunning.Load() || videoIn == nil {
+		videoMu.Unlock()
 		return fmt.Errorf("video encoder not running")
 	}
 	if w != videoW || h != videoH {
-		return fmt.Errorf("frame size %dx%d differs from encoder %dx%d", w, h, videoW, videoH)
+		rw, rh := videoW, videoH
+		videoMu.Unlock()
+		return fmt.Errorf("frame size %dx%d differs from encoder %dx%d", w, h, rw, rh)
 	}
-	_, err := videoIn.Write(raw)
+	in := videoIn
+	videoMu.Unlock()
+
+	videoWriteMu.Lock()
+	defer videoWriteMu.Unlock()
+	_, err := in.Write(raw)
 	return err
 }
 

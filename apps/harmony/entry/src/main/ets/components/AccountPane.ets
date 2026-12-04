@@ -3,8 +3,10 @@ import { preferences } from '@kit.ArkData';
 import { Want, common } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { ThemeColors, getTheme } from '../theme/Theme';
+import { IS_AGC_RELEASE } from '../protocol/AppChannel';
 import { DEFAULT_SERVER } from '../protocol/Protocol';
 import {
+  AppGalleryUpdateResult,
   HarmonyUpdateInfo,
   HotConfig,
   checkHarmonyUpdate,
@@ -42,6 +44,11 @@ interface DeviceBody {
 
 interface UnbindBody {
   deviceId: string;
+}
+
+interface DeleteBody {
+  password: string;
+  confirm: boolean;
 }
 
 interface AccountUser {
@@ -109,6 +116,7 @@ const getJson = (url: string, token: string) =>
 @Component
 export struct AccountPane {
   @Prop isDark: boolean = false;
+  @Prop @Watch('onPrivacyAcceptedChange') privacyAccepted: boolean = false;
   onConnectDevice: (id: string) => void = () => {};
   onAccountChanged: () => void = () => {};
   onToast: (msg: string) => void = () => {};
@@ -130,10 +138,13 @@ export struct AccountPane {
   @State checkingUpdate: boolean = false;
   @State updateInfo: HarmonyUpdateInfo | null = null;
   @State hotConfig: HotConfig | null = null;
+  @State showDeleteModal: boolean = false;
+  @State deletePwdInput: string = '';
+  @State deleteError: string = '';
+  @State deletingAccount: boolean = false;
 
   private server: string = DEFAULT_SERVER;
   private phoneId: string = '';
-  private pingTimer: number = -1;
   private listTimer: number = -1;
   private destroyed: boolean = false;
 
@@ -175,8 +186,16 @@ export struct AccountPane {
     this.checkingUpdate = true;
     try {
       const ctx = this.getContext();
-      const handledByStore = await tryAppGalleryUpdate(ctx);
-      if (handledByStore) {
+      const storeRes: AppGalleryUpdateResult = await tryAppGalleryUpdate(ctx);
+      if (storeRes === 'updated') {
+        return;
+      }
+      if (storeRes === 'latest') {
+        this.onToast(`当前已是最新版本 v${this.appVersion}`);
+        return;
+      }
+      if (IS_AGC_RELEASE) {
+        this.onToast('请通过华为应用市场检查更新');
         return;
       }
       const res = await checkHarmonyUpdate(this.server, ctx);
@@ -195,15 +214,22 @@ export struct AccountPane {
   }
 
   aboutToAppear(): void {
-    void this.init();
+    if (this.privacyAccepted) {
+      void this.init();
+    } else {
+      this.loaded = true;
+    }
+  }
+
+  onPrivacyAcceptedChange(): void {
+    if (this.privacyAccepted && !this.destroyed && this.token.length === 0) {
+      this.loaded = false;
+      void this.init();
+    }
   }
 
   aboutToDisappear(): void {
     this.destroyed = true;
-    if (this.pingTimer >= 0) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = -1;
-    }
     if (this.listTimer >= 0) {
       clearInterval(this.listTimer);
       this.listTimer = -1;
@@ -286,11 +312,9 @@ export struct AccountPane {
 
   private startTimers(): void {
     if (this.destroyed) return;
-    if (this.pingTimer >= 0) clearInterval(this.pingTimer);
     if (this.listTimer >= 0) clearInterval(this.listTimer);
     void this.reportSelf();
     void this.refreshDevices();
-    this.pingTimer = setInterval(() => { void this.reportSelf(); }, 60000);
     this.listTimer = setInterval(() => { void this.refreshDevices(); }, 15000);
   }
 
@@ -377,9 +401,7 @@ export struct AccountPane {
   }
 
   private async logout(): Promise<void> {
-    if (this.pingTimer >= 0) clearInterval(this.pingTimer);
     if (this.listTimer >= 0) clearInterval(this.listTimer);
-    this.pingTimer = -1;
     this.listTimer = -1;
     await this.writePref(TOKEN_KEY, '');
     this.token = '';
@@ -390,6 +412,26 @@ export struct AccountPane {
     this.codeSent = false;
     this.devices = [];
     this.onAccountChanged();
+  }
+
+  private async confirmDeleteAccount(): Promise<void> {
+    if (this.deletingAccount || this.token.length === 0) return;
+    this.deletingAccount = true;
+    this.deleteError = '';
+    try {
+      const body: DeleteBody = { password: this.deletePwdInput, confirm: true };
+      const res = await postJson(`${this.server}/api/auth/delete`, body, this.token);
+      if (res.ok === true) {
+        this.showDeleteModal = false;
+        this.deletePwdInput = '';
+        await this.logout();
+        this.onToast('账号已永久注销');
+      } else {
+        this.deleteError = res.error ?? '注销失败，请检查密码或网络';
+      }
+    } finally {
+      this.deletingAccount = false;
+    }
   }
 
   @Builder
@@ -510,6 +552,18 @@ export struct AccountPane {
           this.registerMode = !this.registerMode;
           this.errorMsg = '';
         })
+
+      Row({ space: 14 }) {
+        Text('用户协议')
+          .fontSize(12)
+          .fontColor(this.t().accent)
+          .onClick(() => { this.openUpdateUrl(`${this.server}/terms`); })
+        Text('隐私政策')
+          .fontSize(12)
+          .fontColor(this.t().accent)
+          .onClick(() => { this.openUpdateUrl(`${this.server}/privacy`); })
+      }
+      .margin({ top: 4 })
     }
     .width('100%')
     .padding({ left: 20, right: 20, top: 24, bottom: 24 })
@@ -594,6 +648,18 @@ export struct AccountPane {
           .fontColor(this.t().textMuted)
           .borderRadius(6)
           .onClick(() => { void this.logout(); })
+
+        Button('注销')
+          .height(32)
+          .fontSize(12)
+          .backgroundColor(this.t().dangerBg)
+          .fontColor(this.t().danger)
+          .borderRadius(6)
+          .onClick(() => {
+            this.deletePwdInput = '';
+            this.deleteError = '';
+            this.showDeleteModal = true;
+          })
       }
       .width('100%')
 
@@ -629,7 +695,19 @@ export struct AccountPane {
       } else {
         ForEach(this.devices, (dev: AccountDevice) => {
           this.deviceRow(dev)
-        }, (dev: AccountDevice) => dev.deviceId ?? '')
+        }, (dev: AccountDevice) => `${dev.deviceId ?? ''}-${dev.online === true}-${dev.name ?? ''}`)
+      }
+
+      Divider().color(this.t().border)
+      Row({ space: 14 }) {
+        Text('用户协议')
+          .fontSize(12)
+          .fontColor(this.t().accent)
+          .onClick(() => { this.openUpdateUrl(`${this.server}/terms`); })
+        Text('隐私政策')
+          .fontSize(12)
+          .fontColor(this.t().accent)
+          .onClick(() => { this.openUpdateUrl(`${this.server}/privacy`); })
       }
     }
     .width('100%')
@@ -685,7 +763,7 @@ export struct AccountPane {
       }
       .width('100%')
 
-      if (this.updateInfo !== null && this.updateInfo.hasUpdate) {
+      if (!IS_AGC_RELEASE && this.updateInfo !== null && this.updateInfo.hasUpdate) {
         if (this.updateInfo.notes.length > 0) {
           Text(this.updateInfo.notes.slice(0, 240))
             .fontSize(11)
@@ -733,20 +811,89 @@ export struct AccountPane {
   }
 
   build() {
-    Column({ space: 14 }) {
-      if (!this.loaded) {
-        Text('加载中...')
-          .fontSize(13)
-          .fontColor('#8B909A')
-          .margin({ top: 24 })
-      } else if (this.token.length > 0) {
-        this.profileView()
-      } else {
-        this.authView()
+    Stack() {
+      Column({ space: 14 }) {
+        if (!this.loaded) {
+          Text('加载中...')
+            .fontSize(13)
+            .fontColor('#8B909A')
+            .margin({ top: 24 })
+        } else if (this.token.length > 0) {
+          this.profileView()
+        } else {
+          this.authView()
+        }
+        this.updateCard()
       }
-      this.updateCard()
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      if (this.showDeleteModal) {
+        Column() {
+          Column({ space: 12 }) {
+            Text('注销账号')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.t().danger)
+
+            Text('注销后将永久删除当前账号及绑定设备记录，此操作不可恢复。')
+              .fontSize(12)
+              .fontColor(this.t().textMuted)
+              .width('100%')
+
+            TextInput({
+              text: this.deletePwdInput,
+              placeholder: '输入登录密码以确认 (无密码账号可留空)',
+            })
+              .type(InputType.Password)
+              .height(42)
+              .fontSize(14)
+              .fontColor(this.t().text)
+              .placeholderColor(this.t().textDim)
+              .backgroundColor(this.t().bgInset)
+              .borderRadius(8)
+              .border({ width: 1, color: this.t().border })
+              .onChange((v: string) => { this.deletePwdInput = v; })
+
+            if (this.deleteError.length > 0) {
+              Text(this.deleteError)
+                .fontSize(12)
+                .fontColor(this.t().danger)
+                .width('100%')
+            }
+
+            Row({ space: 10 }) {
+              Button('取消')
+                .layoutWeight(1)
+                .height(38)
+                .backgroundColor(this.t().bgSubtle)
+                .fontColor(this.t().textMuted)
+                .borderRadius(8)
+                .onClick(() => { this.showDeleteModal = false; })
+              Button(this.deletingAccount ? '注销中...' : '确认注销')
+                .layoutWeight(1)
+                .height(38)
+                .backgroundColor(this.t().danger)
+                .fontColor('#FFFFFF')
+                .borderRadius(8)
+                .enabled(!this.deletingAccount)
+                .onClick(() => { void this.confirmDeleteAccount(); })
+            }
+            .width('100%')
+          }
+          .width('88%')
+          .constraintSize({ maxWidth: 380 })
+          .padding(18)
+          .backgroundColor(this.t().bgSurface)
+          .borderRadius(10)
+          .border({ width: 1, color: this.t().borderStrong })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#AA000000')
+        .justifyContent(FlexAlign.Center)
+      }
     }
     .width('100%')
-    .alignItems(HorizontalAlign.Start)
   }
 }

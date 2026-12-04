@@ -136,7 +136,12 @@ func queryPlatformDisplays() ([]displayInfo, error) {
 }
 
 func captureRawScreenPng(disp displayInfo, roi *image.Rectangle) ([]byte, error) {
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("rd-cap-%d.png", os.Getpid()))
+	f, err := os.CreateTemp("", "rd-cap-*.png")
+	if err != nil {
+		return nil, err
+	}
+	tmp := f.Name()
+	_ = f.Close()
 	defer os.Remove(tmp)
 
 	var cmd *exec.Cmd

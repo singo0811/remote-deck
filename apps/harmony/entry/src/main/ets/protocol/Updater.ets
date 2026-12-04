@@ -4,8 +4,10 @@ import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER } from './Protocol';
 
-export const CURRENT_VERSION: string = '1.2.13';
+export const CURRENT_VERSION: string = '1.2.14';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
+
+export type AppGalleryUpdateResult = 'updated' | 'latest' | 'unsupported';
 
 const HOT_CONFIG_PREFS = 'remotedeck_hot_config';
 const HOT_CONFIG_KEY = 'manifest_json';
@@ -249,19 +251,24 @@ async function fetchJsonText(url: string, accept: string, timeoutMs: number = 80
 
 /**
  * When distributed via Huawei AppGallery / enterprise channel, shows the official in-app update dialog.
- * Returns false on sideloaded / self-signed builds so callers seamlessly fall back to GitHub Releases.
+ * Returns 'updated' when an update dialog is shown, 'latest' when AppGallery reports no update,
+ * or 'unsupported' on sideloaded / self-signed builds or devices without AppGallery update support.
  */
-export async function tryAppGalleryUpdate(ctx: common.UIAbilityContext): Promise<boolean> {
+export async function tryAppGalleryUpdate(ctx: common.UIAbilityContext): Promise<AppGalleryUpdateResult> {
+  if (!canIUse('SystemCapability.AppGalleryService.Distribution.Update')) {
+    return 'unsupported';
+  }
   try {
     const res = await updateManager.checkAppUpdate(ctx);
     if (res.updateAvailable === updateManager.UpdateAvailableCode.LATER_VERSION_EXIST) {
       const shown = await updateManager.showUpdateDialog(ctx);
-      return shown === updateManager.ShowUpdateResultCode.SHOW_DIALOG_SUCCESS;
+      return shown === updateManager.ShowUpdateResultCode.SHOW_DIALOG_SUCCESS ? 'updated' : 'unsupported';
     }
+    return 'latest';
   } catch {
     // Sideloaded / debug-signed HAP or device without AppGallery update support
+    return 'unsupported';
   }
-  return false;
 }
 
 export async function checkHarmonyUpdate(

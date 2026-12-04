@@ -115,6 +115,7 @@ async function main() {
           repoRoot,
           '-czf',
           'remotedeck-code.tar.gz',
+          'packages/relay-server/package.json',
           'packages/relay-server/src',
           'packages/shared/package.json',
           'packages/shared/src',
@@ -161,7 +162,7 @@ async function main() {
       remoteReleaseDir = `${appDir}/data/releases/${tag}`;
     }
 
-    const qApp = shQuote(opts.appDir);
+    const qApp = shQuote(appDir);
     const qService = shQuote(opts.service);
     const qTar = shQuote(`/tmp/${remoteTarName}`);
     const qRelDir = shQuote(remoteReleaseDir);
@@ -171,15 +172,15 @@ async function main() {
 
     if (!opts.skipAssets) {
       const prepDirs = [
-        shQuote(`${opts.appDir}/data/releases`),
+        shQuote(`${appDir}/data/releases`),
         qRelDir,
       ];
       if (!opts.skipCode) {
         prepDirs.push(
-          shQuote(`${opts.appDir}/packages/relay-server/src`),
-          shQuote(`${opts.appDir}/packages/shared/src`),
-          shQuote(`${opts.appDir}/node_modules/@remote-deck/shared/src`),
-          shQuote(`${opts.appDir}/apps/web/dist`),
+          shQuote(`${appDir}/packages/relay-server/src`),
+          shQuote(`${appDir}/packages/shared/src`),
+          shQuote(`${appDir}/node_modules/@remote-deck/shared/src`),
+          shQuote(`${appDir}/apps/web/dist`),
         );
       }
       runTool(
@@ -209,10 +210,10 @@ async function main() {
     const finalCmds = [];
     if (!opts.skipCode) {
       finalCmds.push(
-        `install -d -m 0755 ${shQuote(`${opts.appDir}/packages/relay-server/src`)} ${shQuote(`${opts.appDir}/packages/shared/src`)} ${shQuote(`${opts.appDir}/node_modules/@remote-deck/shared/src`)} ${shQuote(`${opts.appDir}/apps/web/dist`)}`,
+        `install -d -m 0755 ${shQuote(`${appDir}/packages/relay-server/src`)} ${shQuote(`${appDir}/packages/shared/src`)} ${shQuote(`${appDir}/node_modules/@remote-deck/shared/src`)} ${shQuote(`${appDir}/apps/web/dist`)}`,
         `tar -xzf ${qTar} -C ${qApp}`,
         `rm -f ${qTar}`,
-        `if [ ! -L ${shQuote(`${opts.appDir}/node_modules/@remote-deck/shared`)} ]; then cp -a ${shQuote(`${opts.appDir}/packages/shared/.`)} ${shQuote(`${opts.appDir}/node_modules/@remote-deck/shared/`)}; fi`,
+        `if [ ! -L ${shQuote(`${appDir}/node_modules/@remote-deck/shared`)} ]; then cp -a ${shQuote(`${appDir}/packages/shared/.`)} ${shQuote(`${appDir}/node_modules/@remote-deck/shared/`)}; fi`,
         `systemctl restart ${qService}`,
         'sleep 2',
         `systemctl is-active ${qService}`,
@@ -221,9 +222,9 @@ async function main() {
     }
     if (!opts.skipAssets) {
       finalCmds.push(
-        `cp -f ${shQuote(`${remoteReleaseDir}/hot-manifest.json`)} ${shQuote(`${opts.appDir}/data/releases/hot-manifest.json`)}`,
-        `chmod 644 ${qRelDir}/* ${shQuote(`${opts.appDir}/data/releases/hot-manifest.json`)}`,
-        `curl -fsS ${shQuote(`http://127.0.0.1:${healthPort}/api/updates/latest`)} | head -c 500`,
+        `cp -f ${shQuote(`${remoteReleaseDir}/hot-manifest.json`)} ${shQuote(`${appDir}/data/releases/hot-manifest.json`)}`,
+        `chmod 644 ${qRelDir}/* ${shQuote(`${appDir}/data/releases/hot-manifest.json`)}`,
+        `curl -fsS ${shQuote(`http://127.0.0.1:${healthPort}/api/updates/latest`)} -o /tmp/rd-upd-check && head -c 500 /tmp/rd-upd-check && rm -f /tmp/rd-upd-check`,
       );
     }
 

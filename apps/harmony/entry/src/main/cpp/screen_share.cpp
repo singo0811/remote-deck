@@ -80,6 +80,7 @@ struct ShareImpl {
     std::atomic<bool> running{false};
     std::atomic<bool> capturing{false};
     std::atomic<bool> stopRequested{false};
+    std::atomic<bool> senderActive{false};
     std::atomic<bool> inPrivateScene{false};
     std::atomic<bool> keyFrameRequested{false};
     std::atomic<bool> hasClients{false};
@@ -191,6 +192,7 @@ void OnCaptureStateBridge(OH_AVScreenCapture* /*capture*/, OH_AVScreenCaptureSta
         case OH_SCREEN_CAPTURE_STATE_CANCELED:
             st.capturing.store(false);
             st.stopRequested.store(true);
+            st.sendCv.notify_all();
             {
                 std::lock_guard<std::mutex> lk(st.netMu);
                 st.state = "canceled";
@@ -203,6 +205,7 @@ void OnCaptureStateBridge(OH_AVScreenCapture* /*capture*/, OH_AVScreenCaptureSta
         case OH_SCREEN_CAPTURE_STATE_STOPPED_BY_USER_SWITCHES:
             st.capturing.store(false);
             st.stopRequested.store(true);
+            st.sendCv.notify_all();
             {
                 std::lock_guard<std::mutex> lk(st.netMu);
                 st.state = "stopped";
@@ -220,6 +223,7 @@ void OnCaptureErrorBridge(OH_AVScreenCapture* /*capture*/, int32_t errorCode, vo
     if (st.generation.load() != gen) return;
     st.capturing.store(false);
     st.stopRequested.store(true);
+    st.sendCv.notify_all();
     std::lock_guard<std::mutex> lk(st.netMu);
     st.state = "error";
     st.lastError = "screen capture error " + std::to_string(errorCode);
@@ -468,6 +472,14 @@ void ScreenShareServer::RequestKeyFrame() {
 
 void ScreenShareServer::SenderLoop(uint64_t expectedGen) {
     ShareImpl& st = S();
+    st.senderActive.store(true);
+    struct SenderActiveGuard {
+        ShareImpl& ref;
+        ~SenderActiveGuard() {
+            ref.senderActive.store(false);
+            ref.sendCv.notify_all();
+        }
+    } guard{st};
     while (true) {
         std::vector<uint8_t> pkt;
         {
@@ -690,6 +702,8 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
                                 if (ok) {
                                     promoteClient(p.fd, false);
                                 } else {
+                                    const char* errMsg = "RDPH_ERR\n";
+                                    SendAllNonFatal(p.fd, reinterpret_cast<const uint8_t*>(errMsg), 9);
                                     ::close(p.fd);
                                 }
                                 done = true;
@@ -699,6 +713,8 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
                 }
                 if (!done) {
                     if (now >= p.deadlineMs) {
+                        const char* errMsg = "RDPH_ERR\n";
+                        SendAllNonFatal(p.fd, reinterpret_cast<const uint8_t*>(errMsg), 9);
                         ::close(p.fd);
                     } else {
                         nextPending.push_back(std::move(p));
@@ -714,11 +730,23 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
     }
 
     if (st.stopRequested.load() && st.running.load() && st.generation.load() == expectedGen) {
+        st.running.store(false);
+        st.capturing.store(false);
         st.sendCv.notify_all();
+        {
+            std::lock_guard<std::mutex> nlk(st.netMu);
+            for (const ClientConn& c : st.clients) {
+                if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
+            }
+        }
+        {
+            std::unique_lock<std::mutex> slk(st.sendMu);
+            st.sendCv.wait_for(slk, std::chrono::milliseconds(500), [&st]() {
+                return !st.senderActive.load();
+            });
+        }
         std::lock_guard<std::mutex> lk(st.apiMu);
         if (st.generation.load() == expectedGen) {
-            st.running.store(false);
-            st.capturing.store(false);
             ReleaseHardwareLocked();
             CloseAllClientsLocked();
         }
@@ -1053,7 +1081,7 @@ void ScreenShareServer::Stop() {
     ReleaseHardwareLocked();
     CloseAllClientsLocked();
     std::lock_guard<std::mutex> nlk(st.netMu);
-    if (st.state == "starting" || st.state == "streaming") {
+    if (st.state == "starting" || st.state == "streaming" || st.state == "private") {
         st.state = "stopped";
     }
 }

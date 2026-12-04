@@ -40,7 +40,12 @@ func queryPlatformDisplays() ([]displayInfo, error) {
 }
 
 func captureRawScreenPng(disp displayInfo, roi *image.Rectangle) ([]byte, error) {
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("rd-cap-%d.png", os.Getpid()))
+	f, err := os.CreateTemp("", "rd-cap-*.png")
+	if err != nil {
+		return nil, err
+	}
+	tmp := f.Name()
+	_ = f.Close()
 	defer os.Remove(tmp)
 
 	args := []string{"-x"}
@@ -246,7 +251,12 @@ func audioCaptureInputArgs() []string {
 }
 
 func getClipboardImageBase64() string {
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("rd-clip-read-%d.png", os.Getpid()))
+	f, err := os.CreateTemp("", "rd-clip-read-*.png")
+	if err != nil {
+		return ""
+	}
+	tmp := f.Name()
+	_ = f.Close()
 	defer os.Remove(tmp)
 	script := fmt.Sprintf(`
 try
@@ -275,7 +285,12 @@ func setClipboardImageBase64(b64 string) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("rd-clip-write-%d.png", os.Getpid()))
+	f, err := os.CreateTemp("", "rd-clip-write-*.png")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_ = f.Close()
 	defer os.Remove(tmp)
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err

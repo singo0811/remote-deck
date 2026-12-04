@@ -111,7 +111,7 @@ export class RemoteAudioPlayer {
     return true;
   }
 
-  #resetOpus() {
+  #resetOpus(keepHead = false) {
     if (this.opusDecoder) {
       try {
         this.opusDecoder.close();
@@ -119,7 +119,9 @@ export class RemoteAudioPlayer {
       this.opusDecoder = null;
     }
     this.opusConfigKey = '';
-    this.opusHead = null;
+    if (!keepHead) {
+      this.opusHead = null;
+    }
   }
 
   stop() {
@@ -157,7 +159,7 @@ export class RemoteAudioPlayer {
     if (typeof AudioDecoder === 'undefined') return false;
     const key = `${sampleRate}:${channels}`;
     if (this.opusDecoder && this.opusConfigKey === key) return true;
-    this.#resetOpus();
+    this.#resetOpus(true);
     try {
       const decoder = new AudioDecoder({
         output: (audioData) => {

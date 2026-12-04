@@ -17,6 +17,7 @@ const KEY_LAST_MODE = 'last_mode';
 const KEY_TSNET_ENABLED = 'tsnet_enabled';
 const KEY_TSNET_AUTH_KEY = 'tsnet_auth_key';
 const KEY_THEME_DARK = 'theme_is_dark';
+const KEY_PRIVACY_ACCEPTED = 'privacy_accepted';
 
 function parseStoredEndpoints(arr: Object[]): LanEndpoint[] {
   const out: LanEndpoint[] = [];
@@ -158,7 +159,7 @@ export class RecentStore {
       if (filtered.length >= 24) break;
     }
     await this.persistList(filtered);
-    if (this.pref) {
+    if (this.pref && entry.mode === 'relay') {
       try {
         await this.pref.put(KEY_LAST_SERVER, entry.serverUrl);
         await this.pref.put(KEY_LAST_MODE, entry.mode);
@@ -292,6 +293,23 @@ export class RecentStore {
     if (!this.pref) return;
     try {
       await this.pref.put(KEY_THEME_DARK, isDark);
+      await this.pref.flush();
+    } catch {}
+  }
+
+  async loadPrivacyAccepted(): Promise<boolean> {
+    if (!this.pref) return false;
+    try {
+      return await this.pref.get(KEY_PRIVACY_ACCEPTED, false) as boolean;
+    } catch {
+      return false;
+    }
+  }
+
+  async savePrivacyAccepted(accepted: boolean): Promise<void> {
+    if (!this.pref) return;
+    try {
+      await this.pref.put(KEY_PRIVACY_ACCEPTED, accepted);
       await this.pref.flush();
     } catch {}
   }

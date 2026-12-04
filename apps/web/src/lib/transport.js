@@ -449,14 +449,21 @@ export class RemoteTransport {
             }
           }
           if (lanWinner) {
-            if (this.closed || this.activeChannel || this.signalingWs !== ws) {
+            if (this.closed || this.signalingWs !== ws || (this.activeChannel && this.activeChannel.kind !== 'relay')) {
               try { lanWinner.close(); } catch {}
               return;
             }
+            const upgradingRelay = this.activeChannel?.kind === 'relay';
             this.emitLog(`局域网连接成功 (${lanWinner.kind})`);
-            this.#activateChannel(lanWinner);
-            try { ws.close(); } catch {}
+            if (upgradingRelay) {
+              this.handlers.onVideoDiscontinuity?.();
+              if (this.rtcDc) { this.rtcDc.onclose = null; try { this.rtcDc.close(); } catch {} this.rtcDc = null; }
+              if (this.rtcPc) { this.rtcPc.onconnectionstatechange = null; try { this.rtcPc.close(); } catch {} this.rtcPc = null; }
+            }
             this.signalingWs = null;
+            this.relayBackupChannel = null;
+            try { ws.onclose = null; ws.onmessage = null; ws.close(); } catch {}
+            this.#activateChannel(lanWinner, upgradingRelay);
             doneResolve();
             return;
           }

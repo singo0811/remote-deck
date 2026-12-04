@@ -161,8 +161,8 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
   // Re-open the shell once the terminal exists and transport is authenticated.
   useEffect(() => {
     const term = termRef.current;
-    if (!term || !transport || authSeq <= 0) return undefined;
-    if (openedRef.current && lastTransportRef.current === transport) return undefined;
+    if (!term || !transport || authSeq <= 0) return;
+    if (openedRef.current && lastTransportRef.current === transport) return;
     lastTransportRef.current = transport;
     const nextId = createTermId();
     termIdRef.current = nextId;
@@ -175,12 +175,16 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
       cols: term.cols || (tier === 'phone' ? 60 : 110),
       rows: term.rows || (tier === 'phone' ? 20 : 30),
     });
-    return () => {
-      openedRef.current = false;
-      transport.sendJson({ type: MSG.PTY_CLOSE, id: nextId });
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, authSeq]);
+
+  // Close whichever PTY is currently active when unmounting or swapping transport objects.
+  useEffect(() => () => {
+    if (openedRef.current) {
+      openedRef.current = false;
+      transport?.sendJson({ type: MSG.PTY_CLOSE, id: termIdRef.current });
+    }
+  }, [transport]);
 
   // Stream PTY output into the terminal emulator (full ANSI/VT support).
   useEffect(() => {

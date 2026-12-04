@@ -3,10 +3,12 @@ import { display } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { Want, common, wantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { pasteboard } from '@kit.BasicServicesKit';
+import { http } from '@kit.NetworkKit';
+import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { IS_AGC_RELEASE } from '../protocol/AppChannel';
 import {
   AuthOkInfo,
   ChatMessageItem,
@@ -40,6 +42,18 @@ import { TerminalPane, stripAnsiChunk } from '../components/TerminalPane';
 import { FilePane } from '../components/FilePane';
 import { ThemeColors, getTheme } from '../theme/Theme';
 
+interface AccountDeviceHeartbeatBody {
+  deviceId: string;
+  name: string;
+  platform: string;
+  kind: string;
+}
+
+interface AccountDeviceHeartbeatHeader {
+  'Content-Type': string;
+  Authorization: string;
+}
+
 @Entry
 @Component
 struct Index {
@@ -63,6 +77,12 @@ struct Index {
   @State chatMessages: ChatMessageItem[] = [];
   @State chatDraft: string = '';
   @State unreadChatCount: number = 0;
+  @State privacyChecked: boolean = false;
+  @State privacyAccepted: boolean = false;
+  @State legalDocType: string = '';
+
+  private accountHeartbeatTimer: number = -1;
+  private connectingBusy: boolean = false;
 
   private theme(): ThemeColors {
     return getTheme(this.isDarkTheme);
@@ -220,14 +240,12 @@ struct Index {
   }
 
   aboutToAppear(): void {
-    void this.loadInitialState();
     this.ensureClient();
-    this.updateCheckTimer = setTimeout(() => {
-      void this.checkAppUpdateSilently();
-    }, 4000);
+    void this.loadInitialState();
   }
 
   aboutToDisappear(): void {
+    this.stopAccountHeartbeat();
     if (this.updateCheckTimer >= 0) {
       clearTimeout(this.updateCheckTimer);
       this.updateCheckTimer = -1;
@@ -243,7 +261,10 @@ struct Index {
     void this.stopShareBackgroundTask();
     this.client?.disconnect(true);
     TsnetClient.closeAllTunnels();
-    void this.audioPlayer.releaseRenderer();
+    TsnetClient.stop();
+    void this.audioPlayer.stop().finally(() => {
+      void this.audioPlayer.releaseRenderer();
+    });
   }
 
   private stopSharePolling(): void {
@@ -348,10 +369,20 @@ struct Index {
     const st = parsePhoneShareStatus(tsnetBridge.shareStatus());
     this.phoneShareStatus = st;
     if (!st.running && st.state !== 'starting') {
+      tsnetBridge.shareStop();
       this.stopSharePolling();
       this.stopShareDisplayWatch();
       void this.stopShareBackgroundTask();
     }
+  }
+
+  private randomFallbackPin(): string {
+    let pin = '';
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    for (let i = 0; i < 8; i++) {
+      pin += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+    }
+    return pin;
   }
 
   private async ensurePhoneSharePin(): Promise<string> {
@@ -360,18 +391,22 @@ struct Index {
       const store = await preferences.getPreferences(ctx, 'remotedeck_account');
       let pin = ((await store.get('phone_pin', '')) as string).trim();
       if (pin.length < 6) {
-        pin = '';
-        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        for (let i = 0; i < 8; i++) {
-          pin += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-        }
+        pin = this.randomFallbackPin();
         await store.put('phone_pin', pin);
         await store.flush();
       }
       return pin;
     } catch {
-      return '';
+      return this.randomFallbackPin();
     }
+  }
+
+  private async restartPhoneShareWithSavedPin(): Promise<void> {
+    tsnetBridge.shareStop();
+    this.stopSharePolling();
+    this.stopShareDisplayWatch();
+    await this.stopShareBackgroundTask();
+    await this.handleTogglePhoneShare(true);
   }
 
   private async handleTogglePhoneShare(enabled: boolean): Promise<void> {
@@ -514,39 +549,156 @@ struct Index {
     this.showToast('已退出当前 Tailscale 组网账号');
   }
 
-  private async loadInitialState(): Promise<void> {
-    const store = RecentStore.getInstance();
-    this.isDarkTheme = await store.loadThemeDark();
-    this.recentDevices = await store.loadRecent();
-    const lastServer = await store.loadLastServer();
-    const lastMode = await store.loadLastMode();
-    if (lastServer && !this.serverUrl) {
-      this.serverUrl = lastServer;
+  private startAccountHeartbeat(): void {
+    this.stopAccountHeartbeat();
+    if (!this.privacyAccepted) return;
+    void this.reportAccountDevice();
+    this.accountHeartbeatTimer = setInterval(() => {
+      void this.reportAccountDevice();
+    }, 60000);
+  }
+
+  private stopAccountHeartbeat(): void {
+    if (this.accountHeartbeatTimer >= 0) {
+      clearInterval(this.accountHeartbeatTimer);
+      this.accountHeartbeatTimer = -1;
     }
-    if (lastMode) {
-      this.mode = lastMode;
+  }
+
+  private async reportAccountDevice(): Promise<void> {
+    if (!this.privacyAccepted) return;
+    const req = http.createHttp();
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const store = await preferences.getPreferences(ctx, 'remotedeck_account');
+      const token = ((await store.get('token', '')) as string).trim();
+      if (token.length === 0) return;
+
+      let phoneId = ((await store.get('phone_device_id', '')) as string).trim();
+      if (phoneId.length === 0) {
+        const seed = Math.floor(Math.random() * 9000) + 1000;
+        phoneId = `PH-${Date.now().toString(36).slice(-4).toUpperCase()}-${seed}`;
+        await store.put('phone_device_id', phoneId);
+        await store.flush();
+      }
+
+      const rawSrv = ((await store.get('server_url', '')) as string).trim().replace(/\/+$/, '');
+      const srv = rawSrv.length > 0 ? rawSrv : await getCachedDefaultServer(ctx);
+      const market = deviceInfo.marketName;
+      const body: AccountDeviceHeartbeatBody = {
+        deviceId: phoneId,
+        name: market && market.length > 0 ? market : '手机',
+        platform: 'harmony',
+        kind: 'phone',
+      };
+      const header: AccountDeviceHeartbeatHeader = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
+      await req.request(`${srv}/api/auth/device`, {
+        method: http.RequestMethod.POST,
+        header: header,
+        extraData: JSON.stringify(body),
+        connectTimeout: 10000,
+        readTimeout: 10000,
+      });
+    } catch {
+      // Best-effort presence heartbeat
+    } finally {
+      req.destroy();
     }
-    const tsEnabled = await store.loadTsnetEnabled();
-    if (tsEnabled) {
-      const tsKey = await store.loadTsnetAuthKey();
-      if (TsnetClient.start(this.getTsnetStateDir(), 'remotedeck-phone', tsKey)) {
-        this.startTsnetPolling();
-      } else {
-        const errText = TsnetClient.lastStartError || '内嵌组网启动失败';
-        this.recordTsnetStartError(errText);
-        this.tsnetStatus = {
-          enabled: false,
-          state: 'Error',
-          tailscaleIp: '',
-          hostname: '',
-          authUrl: '',
-          lastError: errText,
-          peers: [],
-        };
+  }
+
+  private isPrivateOrLanUrl(raw: string): boolean {
+    const s = raw.trim().toLowerCase();
+    if (s.length === 0) return false;
+    if (s.startsWith('https://') || s.startsWith('wss://')) return false;
+    const noScheme = s.replace(/^https?:\/\//, '').replace(/^wss?:\/\//, '');
+    const host = noScheme.split('/')[0].split(':')[0];
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (!m) return false;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    return (
+      a === 10 ||
+      a === 127 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+
+  private async startAfterPrivacyConsent(): Promise<void> {
+    if (!IS_AGC_RELEASE) {
+      const store = RecentStore.getInstance();
+      const tsEnabled = await store.loadTsnetEnabled();
+      if (tsEnabled) {
+        const tsKey = await store.loadTsnetAuthKey();
+        if (TsnetClient.start(this.getTsnetStateDir(), 'remotedeck-phone', tsKey)) {
+          this.startTsnetPolling();
+        } else {
+          const errText = TsnetClient.lastStartError || '内嵌组网启动失败';
+          this.recordTsnetStartError(errText);
+          this.tsnetStatus = {
+            enabled: false,
+            state: 'Error',
+            tailscaleIp: '',
+            hostname: '',
+            authUrl: '',
+            lastError: errText,
+            peers: [],
+          };
+        }
+      }
+      if (this.updateCheckTimer < 0) {
+        this.updateCheckTimer = setTimeout(() => {
+          this.updateCheckTimer = -1;
+          void this.checkAppUpdateSilently();
+        }, 4000);
       }
     }
     this.applyPendingDeepLink();
     void this.scanLan();
+    this.startAccountHeartbeat();
+  }
+
+  private async acceptPrivacyPolicy(): Promise<void> {
+    await RecentStore.getInstance().savePrivacyAccepted(true);
+    this.privacyAccepted = true;
+    this.legalDocType = '';
+    await this.startAfterPrivacyConsent();
+  }
+
+  private declinePrivacyPolicy(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      void ctx.terminateSelf();
+    } catch {
+      // Ignore
+    }
+  }
+
+  private async loadInitialState(): Promise<void> {
+    const store = RecentStore.getInstance();
+    this.isDarkTheme = await store.loadThemeDark();
+    this.privacyAccepted = await store.loadPrivacyAccepted();
+    this.privacyChecked = true;
+    this.recentDevices = await store.loadRecent();
+    const lastServer = await store.loadLastServer();
+    const lastMode = await store.loadLastMode();
+    if (lastServer && !this.serverUrl && !this.isPrivateOrLanUrl(lastServer)) {
+      this.serverUrl = lastServer;
+      if (lastMode) {
+        this.mode = lastMode;
+      }
+    } else {
+      this.mode = 'relay';
+    }
+    if (!this.privacyAccepted) {
+      return;
+    }
+    await this.startAfterPrivacyConsent();
   }
 
   private applyPendingDeepLink(): void {
@@ -696,6 +848,10 @@ struct Index {
         if (aspect > 0) {
           this.frameAspect = aspect;
         }
+      },
+      onPixelMapClear: () => {
+        this.pixelMap = null;
+        this.frameMeta = null;
       },
       onVideoModeChange: (active: boolean, aspect: number) => {
         this.videoActive = active;
@@ -974,7 +1130,11 @@ struct Index {
       msg.includes('PIN') ||
       msg.includes('拒绝') ||
       msg.includes('认证') ||
-      msg.includes('锁')
+      msg.includes('锁') ||
+      msg.includes('次数过多') ||
+      msg.includes('auth_locked') ||
+      msg.includes('Authentication required') ||
+      msg.includes('密码')
     );
   }
 
@@ -1014,187 +1174,194 @@ struct Index {
   }
 
   private async handleConnect(): Promise<void> {
-    const rawInput = this.deviceId.trim();
-    const digitsMatch = rawInput.match(/^(\d{4})-?(\d{4})$/);
-    const rawId = !this.looksLikeAddress(rawInput) && digitsMatch
-      ? `RD-${digitsMatch[1]}-${digitsMatch[2]}`
-      : rawInput;
-    let effPin = this.pin.trim();
-    let effMode = this.mode;
-    let effServer = this.serverUrl.trim();
-    let effDeviceId = rawId;
-    let extraEndpoints: LanEndpoint[] = [];
-    let fallbackTunnelUrl: string = '';
-
-    if (this.looksLikeAddress(rawId)) {
-      const parsed = parseConnectUrl(rawId);
-      if (parsed) {
-        effMode = parsed.mode;
-        effServer = parsed.serverUrl;
-        effDeviceId = parsed.deviceId;
-        if (!effPin && parsed.pin) {
-          effPin = parsed.pin;
-          this.pin = effPin;
-        }
-      } else {
-        effMode = 'direct';
-        effServer = rawId;
-        effDeviceId = '';
-      }
-    }
-
-    if (!effPin) {
-      this.errorMsg = '请输入密码';
+    if (!this.privacyAccepted) {
+      this.showToast('请先同意隐私政策与用户协议');
       return;
     }
+    if (this.connectingBusy) return;
+    this.connectingBusy = true;
+    try {
+      const rawInput = this.deviceId.trim();
+      const digitsMatch = rawInput.match(/^(\d{4})-?(\d{4})$/);
+      const rawId = !this.looksLikeAddress(rawInput) && digitsMatch
+        ? `RD-${digitsMatch[1]}-${digitsMatch[2]}`
+        : rawInput;
+      let effPin = this.pin.trim();
+      let effMode = this.mode;
+      let effServer = this.serverUrl.trim();
+      if (!this.looksLikeAddress(rawId) && this.isPrivateOrLanUrl(effServer)) {
+        effServer = '';
+      }
+      let effDeviceId = rawId;
+      let extraEndpoints: LanEndpoint[] = [];
+      let fallbackTunnelUrl: string = '';
 
-    if (!this.looksLikeAddress(rawId) && effDeviceId.length > 0) {
-      this.deviceId = effDeviceId;
-      let matchedDirect = false;
-      // Match against discovered online devices first (LAN or Tunnel)
-      for (let i = 0; i < this.onlineDevices.length; i++) {
-        const dev = this.onlineDevices[i];
-        if (dev.deviceId === effDeviceId) {
-          if (dev.tunnelUrl && dev.tunnelUrl.length > 0) {
-            fallbackTunnelUrl = dev.tunnelUrl;
+      if (this.looksLikeAddress(rawId)) {
+        const parsed = parseConnectUrl(rawId);
+        if (parsed) {
+          effMode = parsed.mode;
+          effServer = parsed.serverUrl;
+          effDeviceId = parsed.deviceId;
+          if (!effPin && parsed.pin) {
+            effPin = parsed.pin;
+            this.pin = effPin;
           }
-          if (dev.lanEndpoints.length > 0) {
-            effMode = 'direct';
-            effServer = dev.lanEndpoints[0].httpUrl || dev.lanEndpoints[0].wsUrl;
-            extraEndpoints = dev.lanEndpoints;
-            matchedDirect = true;
-          } else if (dev.tunnelUrl && dev.tunnelUrl.length > 0) {
-            effMode = 'direct';
-            effServer = dev.tunnelUrl;
-            matchedDirect = true;
-          }
-          break;
+        } else {
+          effMode = 'direct';
+          effServer = rawId;
+          effDeviceId = '';
         }
       }
-      // If still no server/endpoint, try matching recent devices or quick LAN scan
-      if (!matchedDirect) {
-        const found = await this.ensureClient().discoverLanHosts(900);
-        for (let i = 0; i < found.length; i++) {
-          if (found[i].deviceId === effDeviceId) {
-            if (found[i].tunnelUrl && found[i].tunnelUrl.length > 0) {
-              fallbackTunnelUrl = found[i].tunnelUrl;
+
+      if (!effPin) {
+        this.errorMsg = '请输入密码';
+        return;
+      }
+
+      this.connState = 'connecting';
+      this.errorMsg = '';
+      this.qualityKey = 'auto';
+
+      if (!this.looksLikeAddress(rawId) && effDeviceId.length > 0) {
+        this.deviceId = effDeviceId;
+        let matchedDirect = false;
+        // Match against discovered online devices first (LAN or Tunnel)
+        for (let i = 0; i < this.onlineDevices.length; i++) {
+          const dev = this.onlineDevices[i];
+          if (dev.deviceId === effDeviceId) {
+            if (dev.tunnelUrl && dev.tunnelUrl.length > 0) {
+              fallbackTunnelUrl = dev.tunnelUrl;
             }
-            if (found[i].lanEndpoints.length > 0) {
+            if (dev.lanEndpoints.length > 0) {
               effMode = 'direct';
-              effServer = found[i].lanEndpoints[0].httpUrl || found[i].lanEndpoints[0].wsUrl;
-              extraEndpoints = found[i].lanEndpoints;
+              effServer = dev.lanEndpoints[0].httpUrl || dev.lanEndpoints[0].wsUrl;
+              extraEndpoints = dev.lanEndpoints;
               matchedDirect = true;
+            } else if (dev.tunnelUrl && dev.tunnelUrl.length > 0) {
+              effMode = 'direct';
+              effServer = dev.tunnelUrl;
+              matchedDirect = true;
+            }
+            break;
+          }
+        }
+        // If still no server/endpoint, try matching recent devices or quick LAN scan
+        if (!matchedDirect) {
+          const found = await this.ensureClient().discoverLanHosts(900);
+          for (let i = 0; i < found.length; i++) {
+            if (found[i].deviceId === effDeviceId) {
+              if (found[i].tunnelUrl && found[i].tunnelUrl.length > 0) {
+                fallbackTunnelUrl = found[i].tunnelUrl;
+              }
+              if (found[i].lanEndpoints.length > 0) {
+                effMode = 'direct';
+                effServer = found[i].lanEndpoints[0].httpUrl || found[i].lanEndpoints[0].wsUrl;
+                extraEndpoints = found[i].lanEndpoints;
+                matchedDirect = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!matchedDirect) {
+          for (let i = 0; i < this.recentDevices.length; i++) {
+            const r = this.recentDevices[i];
+            if (r.deviceId === effDeviceId) {
+              if (!fallbackTunnelUrl && r.tunnelUrl && r.tunnelUrl.trim().length > 0) {
+                fallbackTunnelUrl = r.tunnelUrl.trim();
+              }
+              if (extraEndpoints.length === 0 && r.lanEndpoints && r.lanEndpoints.length > 0) {
+                extraEndpoints = r.lanEndpoints;
+              }
+              if (r.serverUrl.trim().length > 0) {
+                effMode = r.mode || 'relay';
+                effServer = r.serverUrl.trim();
+                matchedDirect = true;
+              }
               break;
             }
           }
         }
-      }
-      if (!matchedDirect) {
-        for (let i = 0; i < this.recentDevices.length; i++) {
-          const r = this.recentDevices[i];
-          if (r.deviceId === effDeviceId) {
-            if (!fallbackTunnelUrl && r.tunnelUrl && r.tunnelUrl.trim().length > 0) {
-              fallbackTunnelUrl = r.tunnelUrl.trim();
-            }
-            if (extraEndpoints.length === 0 && r.lanEndpoints && r.lanEndpoints.length > 0) {
-              extraEndpoints = r.lanEndpoints;
-            }
-            if (r.serverUrl.trim().length > 0) {
-              effMode = r.mode || 'relay';
-              effServer = r.serverUrl.trim();
-              matchedDirect = true;
-            }
-            break;
-          }
-        }
-      }
-      if (!matchedDirect && !effServer) {
-        try {
-          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-          const acctStore: preferences.Preferences = await preferences.getPreferences(ctx, 'remotedeck_account');
-          const acctServer = ((await acctStore.get('server_url', '')) as string).trim().replace(/\/+$/, '');
-          effServer = acctServer.length > 0 ? acctServer : await getCachedDefaultServer(ctx);
-          this.serverUrl = effServer;
-        } catch {
-          effServer = DEFAULT_SERVER;
+        if (!matchedDirect && (!effServer || this.isPrivateOrLanUrl(effServer))) {
+          effServer = await this.resolveDefaultRelayUrl();
           this.serverUrl = effServer;
         }
-      }
-      if (!matchedDirect && effServer.length > 0) {
-        effMode = 'relay';
-      } else if (!matchedDirect && fallbackTunnelUrl.length > 0) {
-        effMode = 'direct';
-        effServer = fallbackTunnelUrl;
-      }
-    }
-
-    if (!effServer) {
-      this.errorMsg = '未找到该设备，请确认对方在线或登录账号/扫码连接';
-      return;
-    }
-    if (effMode === 'relay' && !effDeviceId) {
-      this.errorMsg = '请输入远程设备 ID';
-      return;
-    }
-
-    this.connState = 'connecting';
-    this.errorMsg = '';
-    this.qualityKey = 'auto';
-
-    try {
-      const c = this.ensureClient();
-      const targetWs = toWsUrl(effServer);
-      if (extraEndpoints.length === 0) {
-        for (let i = 0; i < this.onlineDevices.length; i++) {
-          const dev = this.onlineDevices[i];
-          const matchId = effDeviceId.length > 0 && dev.deviceId === effDeviceId;
-          const matchUrl = dev.lanEndpoints.some((ep) => ep.wsUrl === targetWs);
-          if (matchId || matchUrl) {
-            extraEndpoints = dev.lanEndpoints;
-            if (!fallbackTunnelUrl && dev.tunnelUrl) {
-              fallbackTunnelUrl = dev.tunnelUrl;
-            }
-            break;
-          }
+        if (!matchedDirect && effServer.length > 0) {
+          effMode = 'relay';
+        } else if (!matchedDirect && fallbackTunnelUrl.length > 0) {
+          effMode = 'direct';
+          effServer = fallbackTunnelUrl;
         }
       }
-      const resolvedConn = await this.resolveEndpointConnect(
-        c,
-        effMode,
-        effServer,
-        effDeviceId,
-        effPin,
-        extraEndpoints,
-        fallbackTunnelUrl,
-      );
-      effMode = resolvedConn[0];
-      effServer = resolvedConn[1];
-      const finalLanEps = (this.sessionInfo?.lanEndpoints && this.sessionInfo.lanEndpoints.length > 0)
-        ? this.sessionInfo.lanEndpoints
-        : extraEndpoints;
-      const finalTunnelUrl = this.sessionInfo?.tunnelUrl
-        || fallbackTunnelUrl
-        || (effServer.startsWith('https://') || effServer.startsWith('wss://') ? toHttpBase(effServer) : '');
-      const primaryLanUrl = finalLanEps.length > 0
-        ? (finalLanEps[0].httpUrl || finalLanEps[0].wsUrl)
-        : '';
-      const savedServerUrl = effMode === 'relay'
-        ? effServer
-        : (primaryLanUrl || effServer);
-      this.recentDevices = await RecentStore.getInstance().saveRecent({
-        mode: effMode,
-        serverUrl: savedServerUrl,
-        deviceId: this.sessionInfo?.deviceId || effDeviceId || 'DIRECT',
-        deviceName: this.sessionInfo?.deviceName || effDeviceId || effServer,
-        pin: effPin,
-        tunnelUrl: finalTunnelUrl,
-        lanEndpoints: finalLanEps,
-        updatedAt: Date.now(),
-      });
-    } catch (err) {
-      const e = err as Error;
-      this.connState = 'idle';
-      this.errorMsg = e?.message || '连接失败';
+
+      if (!effServer) {
+        this.connState = 'idle';
+        this.errorMsg = '未找到该设备，请确认对方在线或登录账号/扫码连接';
+        return;
+      }
+      if (effMode === 'relay' && !effDeviceId) {
+        this.connState = 'idle';
+        this.errorMsg = '请输入远程设备 ID';
+        return;
+      }
+
+      try {
+        const c = this.ensureClient();
+        const targetWs = toWsUrl(effServer);
+        if (extraEndpoints.length === 0) {
+          for (let i = 0; i < this.onlineDevices.length; i++) {
+            const dev = this.onlineDevices[i];
+            const matchId = effDeviceId.length > 0 && dev.deviceId === effDeviceId;
+            const matchUrl = dev.lanEndpoints.some((ep) => ep.wsUrl === targetWs);
+            if (matchId || matchUrl) {
+              extraEndpoints = dev.lanEndpoints;
+              if (!fallbackTunnelUrl && dev.tunnelUrl) {
+                fallbackTunnelUrl = dev.tunnelUrl;
+              }
+              break;
+            }
+          }
+        }
+        const resolvedConn = await this.resolveEndpointConnect(
+          c,
+          effMode,
+          effServer,
+          effDeviceId,
+          effPin,
+          extraEndpoints,
+          fallbackTunnelUrl,
+        );
+        effMode = resolvedConn[0];
+        effServer = resolvedConn[1];
+        const finalLanEps = (this.sessionInfo?.lanEndpoints && this.sessionInfo.lanEndpoints.length > 0)
+          ? this.sessionInfo.lanEndpoints
+          : extraEndpoints;
+        const finalTunnelUrl = this.sessionInfo?.tunnelUrl
+          || fallbackTunnelUrl
+          || (effServer.startsWith('https://') || effServer.startsWith('wss://') ? toHttpBase(effServer) : '');
+        const primaryLanUrl = finalLanEps.length > 0
+          ? (finalLanEps[0].httpUrl || finalLanEps[0].wsUrl)
+          : '';
+        const savedServerUrl = effMode === 'relay'
+          ? effServer
+          : (primaryLanUrl || effServer);
+        this.recentDevices = await RecentStore.getInstance().saveRecent({
+          mode: effMode,
+          serverUrl: savedServerUrl,
+          deviceId: this.sessionInfo?.deviceId || effDeviceId || 'DIRECT',
+          deviceName: this.sessionInfo?.deviceName || effDeviceId || effServer,
+          pin: effPin,
+          tunnelUrl: finalTunnelUrl,
+          lanEndpoints: finalLanEps,
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        const e = err as Error;
+        this.connState = 'idle';
+        this.errorMsg = e?.message || '连接失败';
+      }
+    } finally {
+      this.connectingBusy = false;
     }
   }
 
@@ -1298,33 +1465,31 @@ struct Index {
     this.client?.openPty(this.termId, shell, this.effectiveTier() === 'phone' ? 56 : 110, 26);
   }
 
-  private async syncClipboard(): Promise<void> {
-    let localText = '';
-    let readError = '';
+  private async pushClipboardFromPasteButton(result: PasteButtonOnClickResult): Promise<void> {
+    if (result !== PasteButtonOnClickResult.SUCCESS) {
+      this.showToast('系统未授予读取剪贴板权限');
+      return;
+    }
     try {
       const pb = pasteboard.getSystemPasteboard();
       const data = await pb.getData();
-      localText = data?.getPrimaryText() || '';
-    } catch (err) {
-      readError = err instanceof Error ? err.message : String(err);
-    }
-    if (localText.length > 0) {
+      const localText = data?.getPrimaryText() || '';
+      if (localText.length === 0) {
+        this.showToast('本机剪贴板为空');
+        return;
+      }
       const msg: OutMsgClipboardSet = { type: MsgType.CLIPBOARD_SET, text: localText };
       this.client?.sendJson(msg);
       this.showToast('已推送本机剪贴板到远端');
-      return;
+    } catch {
+      this.showToast('读取本机剪贴板失败');
     }
-    // Reading the phone clipboard needs ohos.permission.READ_PASTEBOARD, which is
-    // ACL-restricted and unavailable to a debug-signed app. Say so instead of
-    // silently reversing direction (the old behaviour overwrote the local
-    // clipboard with the remote one and looked like nothing happened).
-    if (readError.length > 0) {
-      this.showToast('本机剪贴板读取被系统拒绝，已改为拉取远端内容');
-    } else {
-      this.showToast('本机剪贴板为空，已改为拉取远端内容');
-    }
+  }
+
+  private pullRemoteClipboard(): void {
     const getMsg: OutMsgSimple = { type: MsgType.CLIPBOARD_GET };
     this.client?.sendJson(getMsg);
+    this.showToast('正在拉取远端剪贴板...');
   }
 
   private cycleQuality(): void {
@@ -1392,7 +1557,7 @@ struct Index {
         .fontFamily('HarmonyOS Sans')
         .layoutWeight(1)
 
-      if (this.tsnetStatus.tailscaleIp.length > 0) {
+      if (!IS_AGC_RELEASE && this.tsnetStatus.tailscaleIp.length > 0) {
         Text('组网')
           .fontSize(11)
           .fontColor(this.theme().ok)
@@ -1503,13 +1668,33 @@ struct Index {
         .onClick(() => { this.cycleDisplay(); })
     }
 
-    Button('剪贴板')
+    if (this.sessionInfo?.permissions.control !== false) {
+      PasteButton({
+        icon: PasteIconStyle.LINES,
+        text: PasteDescription.PASTE,
+        buttonType: ButtonType.Normal,
+      })
+        .height(compact ? 26 : 30)
+        .fontSize(compact ? 11 : 12)
+        .iconSize(compact ? 12 : 14)
+        .textIconSpace(4)
+        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+        .backgroundColor('#222429')
+        .fontColor('#ECEEF2')
+        .iconColor('#ECEEF2')
+        .borderRadius(6)
+        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+          void this.pushClipboardFromPasteButton(result);
+        })
+    }
+
+    Button('取剪贴板')
       .height(compact ? 26 : 30)
       .fontSize(compact ? 11 : 12)
       .backgroundColor('#222429')
       .fontColor('#ECEEF2')
       .borderRadius(6)
-      .onClick(() => { void this.syncClipboard(); })
+      .onClick(() => { this.pullRemoteClipboard(); })
 
     if (this.sessionInfo?.permissions.control !== false) {
       Button(this.clipSync ? '剪贴同步中' : '剪贴同步')
@@ -1658,7 +1843,7 @@ struct Index {
       Column() {
         if (this.connState !== 'connected') {
           this.buildConnectHeader()
-          if (this.availableUpdate !== null && !this.updateDismissed) {
+          if (!IS_AGC_RELEASE && this.availableUpdate !== null && !this.updateDismissed) {
             Row({ space: 8 }) {
               Text(`发现新版本 v${this.availableUpdate.latestVersion}`)
                 .fontSize(12)
@@ -1700,6 +1885,7 @@ struct Index {
               tsnetStatus: this.tsnetStatus,
               phoneShareStatus: this.phoneShareStatus,
               isDark: this.isDarkTheme,
+              privacyAccepted: this.privacyAccepted,
               mode: $mode,
               serverUrl: $serverUrl,
               deviceId: $deviceId,
@@ -1717,6 +1903,8 @@ struct Index {
               onToggleTsnet: (enabled: boolean, authKey: string) => { void this.handleToggleTsnet(enabled, authKey); },
               onLogoutTsnet: () => { void this.handleLogoutTsnet(); },
               onTogglePhoneShare: (enabled: boolean) => { void this.handleTogglePhoneShare(enabled); },
+              onRestartPhoneShare: () => { void this.restartPhoneShareWithSavedPin(); },
+              onAccountChanged: () => { this.startAccountHeartbeat(); },
               onToast: (msg: string) => { this.showToast(msg); },
             })
           }
@@ -1761,6 +1949,7 @@ struct Index {
                     termId: this.termId,
                     termStatus: this.termStatus,
                     output: this.termOutput,
+                    activeShell: this.activeShell,
                     isDark: this.isDarkTheme,
                     client: this.client,
                     onRestartShell: (sh: string) => { this.restartShell(sh); },
@@ -1779,6 +1968,7 @@ struct Index {
                 termId: this.termId,
                 termStatus: this.termStatus,
                 output: this.termOutput,
+                activeShell: this.activeShell,
                 isDark: this.isDarkTheme,
                 client: this.client,
                 onRestartShell: (sh: string) => { this.restartShell(sh); },
@@ -1943,6 +2133,110 @@ struct Index {
           .borderRadius(8)
           .border({ width: 1, color: '#3A3E47' })
           .margin({ top: 14 })
+      }
+
+      if (this.privacyChecked && !this.privacyAccepted) {
+        Column() {
+          Column({ space: 12 }) {
+            Text('用户协议与隐私政策')
+              .fontSize(17)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme().text)
+              .width('100%')
+
+            if (this.legalDocType.length > 0) {
+              Scroll() {
+                Text(
+                  this.legalDocType === 'privacy'
+                    ? '1. 信息收集：在您同意后，RemoteDeck 仅在实现远程控制功能所需的范围内处理本机设备代码、局域网网络信息以及您主动登录账号或发起连接时提交的账号/设备状态。\n2. 权限说明：访问网络与局域网发现用于设备直连/中继；屏幕共享仅在您手动点击“开始共享”并经系统授权后启动；剪贴板推送仅在您主动点击安全粘贴控件后读取。\n3. 注销与撤回：您可随时在“我的 -> 注销”永久删除账号与绑定设备，或卸载应用清除本地存储。'
+                    : '1. 服务内容：RemoteDeck 提供授权设备间的远程桌面、文件管理、终端与手机投屏协同工具。\n2. 合规要求：请勿将本软件用于未经授权的计算机系统访问或任何违法违规用途。\n3. 账号注销：您可随时通过应用内账号页永久注销账号。'
+                )
+                  .fontSize(12)
+                  .fontColor(this.theme().textMuted)
+                  .lineHeight(20)
+                  .width('100%')
+              }
+              .constraintSize({ maxHeight: 200 })
+              .width('100%')
+
+              Row({ space: 12 }) {
+                Text('在浏览器中查看完整正文')
+                  .fontSize(12)
+                  .fontColor(this.theme().accent)
+                  .onClick(() => {
+                    this.openExternalUpdateUrl(
+                      this.legalDocType === 'privacy'
+                        ? `${DEFAULT_SERVER}/privacy`
+                        : `${DEFAULT_SERVER}/terms`,
+                    );
+                  })
+                Blank()
+                Text('返回')
+                  .fontSize(12)
+                  .fontColor(this.theme().textMuted)
+                  .onClick(() => { this.legalDocType = ''; })
+              }
+              .width('100%')
+            } else {
+              Text('感谢使用 RemoteDeck！为保护您的个人信息与设备安全，在您开始使用前请阅读并确认以下条款：')
+                .fontSize(13)
+                .fontColor(this.theme().textMuted)
+                .lineHeight(20)
+                .width('100%')
+
+              Text('在您点击“同意并继续”之前，本应用不会发起任何联网请求、不会扫描局域网设备，也不会上报本机状态。同意后，我们仅在提供远程连接、设备在线状态及您主动开启投屏/文件传输时使用必要网络能力。')
+                .fontSize(12)
+                .fontColor(this.theme().textDim)
+                .lineHeight(19)
+                .width('100%')
+
+              Row({ space: 14 }) {
+                Text('《用户协议》')
+                  .fontSize(13)
+                  .fontColor(this.theme().accent)
+                  .onClick(() => { this.legalDocType = 'terms'; })
+                Text('《隐私政策》')
+                  .fontSize(13)
+                  .fontColor(this.theme().accent)
+                  .onClick(() => { this.legalDocType = 'privacy'; })
+              }
+              .width('100%')
+            }
+
+            Row({ space: 10 }) {
+              Button('不同意并退出')
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor(this.theme().bgSubtle)
+                .fontColor(this.theme().textMuted)
+                .borderRadius(8)
+                .onClick(() => { this.declinePrivacyPolicy(); })
+
+              Button('同意并继续')
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .backgroundColor(this.theme().accent)
+                .fontColor('#FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { void this.acceptPrivacyPolicy(); })
+            }
+            .width('100%')
+            .margin({ top: 4 })
+          }
+          .width('88%')
+          .constraintSize({ maxWidth: 400 })
+          .padding(20)
+          .backgroundColor(this.theme().bgSurface)
+          .borderRadius(12)
+          .border({ width: 1, color: this.theme().borderStrong })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#CC000000')
+        .justifyContent(FlexAlign.Center)
       }
     }
     .width('100%')

@@ -47,6 +47,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const [phoneAudioEnabled, setPhoneAudioEnabled] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
   const [h264Connected, setH264Connected] = useState(false);
+  const [frameUrl, setFrameUrl] = useState('');
   const [h264Supported, setH264Supported] = useState(true);
   const [loadingList, setLoadingList] = useState(false);
   const [connectingWireless, setConnectingWireless] = useState(false);
@@ -395,7 +396,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
           if (msg.type === 'connected') {
             retryCountRef.current = 0;
             setH264Connected(true);
-          } else if (msg.type === 'waiting' || msg.type === 'error') {
+          } else if (msg.type === 'waiting' || msg.type === 'error' || msg.type === 'phone_error') {
             setH264Connected(false);
             const info = classifyClientPhoneMessage(msg.message || msg.error, msg.type === 'waiting');
             setStreamHint((prev) => (prev === info.text ? prev : info.text));
@@ -459,7 +460,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         ws.close();
       } catch {}
     };
-  }, [streamMode, streaming, selectedSerial, debouncedDirectHost, reconnectTick, transport, sendRemoteReq, clearRemoteRetry, scheduleRemoteRetry]);
+  }, [streamMode, streaming, selectedSerial, debouncedDirectHost, debouncedPhonePin, reconnectTick, transport, sendRemoteReq, clearRemoteRetry, scheduleRemoteRetry]);
 
   // Legacy HDC snapshot fallback loop
   useEffect(() => {

@@ -571,33 +571,73 @@ func pickFallbackDestDir(baseDir string) string {
 	return fmt.Sprintf("%s-%d", cleanBase, time.Now().Unix())
 }
 
+func isSystemBootConfig(doc map[string]any) bool {
+	if doc == nil {
+		return false
+	}
+	if sys, _ := doc["systemSession"].(bool); sys {
+		return true
+	}
+	if appPath, _ := doc["appPath"].(string); strings.Contains(strings.ToLower(appPath), `\program files\`) {
+		return true
+	}
+	if argsRaw, ok := doc["args"].([]any); ok {
+		for _, a := range argsRaw {
+			if s, _ := a.(string); strings.EqualFold(s, "--secure-desktop") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func updateGuardianConfig(destDir string) {
 	progData := os.Getenv("ProgramData")
 	if progData == "" {
 		progData = `C:\ProgramData`
 	}
 	dir := filepath.Join(progData, "RemoteDeck")
-	cfgPath := filepath.Join(dir, "svc-config.json")
+	serviceDir := filepath.Join(dir, "service")
 	newExe := filepath.Join(destDir, "RemoteDeck.exe")
+	isSys := false
 
-	if raw, err := os.ReadFile(cfgPath); err == nil {
-		clean := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
-		var doc map[string]any
-		if json.Unmarshal(clean, &doc) == nil && doc != nil {
-			doc["appPath"] = newExe
-			if encoded, mErr := json.MarshalIndent(doc, "", "  "); mErr == nil {
-				_ = os.WriteFile(cfgPath, append(encoded, '\n'), 0o644)
+	for _, cfgPath := range []string{filepath.Join(serviceDir, "svc-config.json"), filepath.Join(dir, "svc-config.json")} {
+		if raw, err := os.ReadFile(cfgPath); err == nil {
+			clean := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+			var doc map[string]any
+			if json.Unmarshal(clean, &doc) == nil && doc != nil {
+				if isSystemBootConfig(doc) {
+					isSys = true
+				} else {
+					doc["appPath"] = newExe
+					if encoded, mErr := json.MarshalIndent(doc, "", "  "); mErr == nil {
+						_ = os.WriteFile(cfgPath, append(encoded, '\n'), 0o644)
+					}
+				}
 			}
 		}
 	}
 
 	newSvc := filepath.Join(destDir, "resources", "app", "node_modules", "@remote-deck", "host-agent", "bin", "remote-deck-svc.exe")
-	stagedSvc := filepath.Join(dir, "remote-deck-svc.exe")
 	if srcBytes, err := os.ReadFile(newSvc); err == nil {
-		if _, statErr := os.Stat(stagedSvc); statErr == nil {
-			_ = os.WriteFile(stagedSvc, srcBytes, 0o755)
+		for _, stagedSvc := range []string{filepath.Join(serviceDir, "remote-deck-svc.exe"), filepath.Join(dir, "remote-deck-svc.exe")} {
+			if _, statErr := os.Stat(stagedSvc); statErr == nil {
+				_ = os.WriteFile(stagedSvc, srcBytes, 0o755)
+			}
 		}
 	}
+
+	if isSys {
+		pf := os.Getenv("ProgramFiles")
+		if pf == "" {
+			pf = `C:\Program Files`
+		}
+		pfDir := filepath.Join(pf, "RemoteDeck")
+		if st, err := os.Stat(pfDir); err == nil && st.IsDir() && !strings.EqualFold(filepath.Clean(destDir), filepath.Clean(pfDir)) {
+			_ = runHidden("robocopy", destDir, pfDir, "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
+		}
+	}
+	_ = runHidden("schtasks", "/Run", "/TN", "RemoteDeckBoot")
 }
 
 func psSingleQuote(s string) string {

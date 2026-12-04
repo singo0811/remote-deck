@@ -11,7 +11,6 @@ const isHostAgentOrigin = () => {
   const { hostname, port } = window.location;
   if (!hostname) return true;
   if (isLoopbackUrl(hostname)) return true;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) return true;
   if (/\.trycloudflare\.com$/i.test(hostname)) return true;
   if (String(port) === '9601') return true;
   return false;
@@ -112,6 +111,8 @@ export const registerDevice = (device, token) => call('/api/auth/device', {
   token,
 });
 export const unbindDevice = (deviceId, token) => call('/api/auth/unbind', { method: 'POST', body: { deviceId }, token });
+export const deleteAccount = (token, { password = '', confirm = false } = {}) =>
+  call('/api/auth/delete', { method: 'POST', body: { password, confirm }, token });
 
 /**
  * The WeChat callback redirects back with ?account_token=...; pick it up once,

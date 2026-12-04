@@ -106,6 +106,10 @@ void OnAudioNewOutput(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* buffer, vo
             std::vector<uint8_t> pcm(ptr, ptr + attr.size);
             {
                 std::lock_guard<std::mutex> lk(st.queueMu);
+                if (!st.running.load() || st.codec != codec || st.generation.load() != gen) {
+                    OH_AudioCodec_FreeOutputBuffer(codec, index);
+                    return;
+                }
                 if (st.outputPcm.size() > 16) {
                     st.outputPcm.pop_front();
                 }
@@ -231,7 +235,7 @@ std::vector<uint8_t> OpusAudioDecoder::Decode(const uint8_t* data, size_t len, i
     AudioInputSlot slot{};
     {
         std::unique_lock<std::mutex> qlk(st.queueMu);
-        st.queueCv.wait_for(qlk, std::chrono::milliseconds(15), [&]() {
+        st.queueCv.wait_for(qlk, std::chrono::milliseconds(3), [&]() {
             return !st.running.load() || st.hasError.load() || st.generation.load() != expectedGen || !st.inputSlots.empty();
         });
         if (!st.running.load() || st.hasError.load() || st.generation.load() != expectedGen || st.inputSlots.empty()) {
@@ -272,7 +276,7 @@ std::vector<uint8_t> OpusAudioDecoder::Decode(const uint8_t* data, size_t len, i
     std::vector<uint8_t> merged;
     std::unique_lock<std::mutex> qlk(st.queueMu);
     if (st.outputPcm.empty()) {
-        st.queueCv.wait_for(qlk, std::chrono::milliseconds(15), [&]() {
+        st.queueCv.wait_for(qlk, std::chrono::milliseconds(3), [&]() {
             return !st.running.load() || st.hasError.load() || st.generation.load() != expectedGen || !st.outputPcm.empty();
         });
     }

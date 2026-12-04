@@ -11,6 +11,7 @@ import {
   parseConnectUrl,
 } from '../protocol/Protocol';
 import { TsnetPeer, TsnetStatus, emptyTsnetStatus } from '../protocol/TsnetClient';
+import { IS_AGC_RELEASE } from '../protocol/AppChannel';
 import { AccountPane } from './AccountPane';
 import { RecentStore } from '../storage/RecentStore';
 import { ThemeColors, getTheme } from '../theme/Theme';
@@ -48,6 +49,7 @@ export struct ConnectPane {
   @Prop tsnetStatus: TsnetStatus = emptyTsnetStatus();
   @Prop phoneShareStatus: PhoneShareStatus = emptyPhoneShareStatus();
   @Prop isDark: boolean = false;
+  @Prop @Watch('onPrivacyAcceptedChange') privacyAccepted: boolean = false;
 
   @Link mode: string;
   @Link serverUrl: string;
@@ -62,10 +64,13 @@ export struct ConnectPane {
   onToggleTsnet: (enabled: boolean, authKey: string) => void = () => {};
   onLogoutTsnet: () => void = () => {};
   onTogglePhoneShare: (enabled: boolean) => void = () => {};
+  onRestartPhoneShare: () => void = () => {};
+  onAccountChanged: () => void = () => {};
   onToast: (msg: string) => void = () => {};
 
   @State promptDevice: RemoteDeviceInfo | null = null;
   @State promptPin: string = '';
+  @State promptTargetTab: string = 'screen';
   @State showAdvancedServer: boolean = false;
   @State tsnetAuthKeyInput: string = '';
   @State showTsnetCard: boolean = false;
@@ -160,7 +165,12 @@ export struct ConnectPane {
       await store.flush();
       this.myPin = next;
       this.editingPin = false;
-      this.onToast('验证码已更新');
+      if (this.phoneShareStatus.running) {
+        this.onRestartPhoneShare();
+        this.onToast('验证码已更新，已同步重启手机投屏');
+      } else {
+        this.onToast('验证码已更新');
+      }
     } catch {
       this.onToast('保存失败');
     }
@@ -168,10 +178,20 @@ export struct ConnectPane {
 
   aboutToAppear(): void {
     void this.loadIdentity();
-    void this.loadAccountDevices();
+    if (this.privacyAccepted) {
+      void this.loadAccountDevices();
+    }
+  }
+
+  onPrivacyAcceptedChange(): void {
+    if (this.privacyAccepted) {
+      void this.loadIdentity();
+      void this.loadAccountDevices();
+    }
   }
 
   private async loadAccountDevices(): Promise<void> {
+    if (!this.privacyAccepted) return;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const store = await preferences.getPreferences(ctx, 'remotedeck_account');
@@ -360,6 +380,7 @@ export struct ConnectPane {
     this.mode = 'relay';
     this.serverUrl = '';
     this.deviceId = id;
+    this.promptTargetTab = 'screen';
     this.promptDevice = {
       deviceId: id,
       deviceName: id,
@@ -388,6 +409,7 @@ export struct ConnectPane {
       this.onQuickConnect(targetTab);
       return;
     }
+    this.promptTargetTab = targetTab;
     this.promptDevice = dev;
     this.promptPin = '';
   }
@@ -415,6 +437,7 @@ export struct ConnectPane {
       this.onQuickConnect(targetTab);
       return;
     }
+    this.promptTargetTab = targetTab;
     this.promptDevice = {
       deviceId: item.deviceId,
       deviceName: item.alias || item.deviceName || item.deviceId,
@@ -428,6 +451,10 @@ export struct ConnectPane {
   }
 
   private async handleScanQr(): Promise<void> {
+    if (!canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
+      this.onToast('当前设备不支持相机扫码');
+      return;
+    }
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const result = await scanBarcode.startScanForResult(ctx);
@@ -457,7 +484,8 @@ export struct ConnectPane {
 
   @Builder
   private buildTsnetCard() {
-    Column({ space: 12 }) {
+    if (!IS_AGC_RELEASE) {
+      Column({ space: 12 }) {
       Row({ space: 10 }) {
         Column({ space: 3 }) {
           Row({ space: 6 }) {
@@ -600,7 +628,7 @@ export struct ConnectPane {
               .padding({ top: 6, bottom: 6, left: 8, right: 8 })
               .backgroundColor('#111214')
               .borderRadius(6)
-            }, (peer: TsnetPeer) => `${peer.id}-${peer.ip}`)
+            }, (peer: TsnetPeer) => `${peer.id}-${peer.ip}-${peer.online}`)
 
             Row({ space: 8 }) {
               Button('刷新组网节点')
@@ -636,6 +664,7 @@ export struct ConnectPane {
     .backgroundColor('#18191C')
     .borderRadius(10)
     .border({ width: 1, color: this.tsnetStatus.tailscaleIp.length > 0 ? '#22C55E' : '#2A2D34' })
+    }
   }
 
   @Builder
@@ -929,7 +958,7 @@ export struct ConnectPane {
               .backgroundColor(this.t().bgInset)
               .borderRadius(8)
               .border({ width: 1, color: this.t().border })
-            }, (item: RecentDeviceItem) => `${item.mode}-${item.deviceId}-${item.serverUrl}`)
+            }, (item: RecentDeviceItem) => `${item.mode}-${item.deviceId}-${item.serverUrl}-${item.favorite === true}-${item.alias ?? ''}-${item.note ?? ''}-${this.isDeviceOnline(item.deviceId)}`)
           }
           .width('100%')
         }
@@ -1022,7 +1051,7 @@ export struct ConnectPane {
             .backgroundColor(this.t().bgInset)
             .borderRadius(8)
             .border({ width: 1, color: this.t().border })
-          }, (dev: AcctDevice) => dev.deviceId ?? '')
+          }, (dev: AcctDevice) => `${dev.deviceId ?? ''}-${dev.online === true}-${dev.name ?? ''}`)
         }
         .width('100%')
       }
@@ -1107,7 +1136,7 @@ export struct ConnectPane {
                 width: 1,
                 color: this.deviceId === dev.deviceId ? this.t().accent : this.t().border,
               })
-            }, (dev: RemoteDeviceInfo) => dev.deviceId)
+            }, (dev: RemoteDeviceInfo) => `${dev.deviceId}-${dev.online}-${dev.deviceName}`)
           }
         }
         .width('100%')
@@ -1158,6 +1187,7 @@ export struct ConnectPane {
               if (this.wideSubTab === 'account') {
                 AccountPane({
                   isDark: this.isDark,
+                  privacyAccepted: this.privacyAccepted,
                   onConnectDevice: (id: string) => {
                     this.wideSubTab = 'home';
                     this.connectAccountDevice(id);
@@ -1165,6 +1195,7 @@ export struct ConnectPane {
                   onAccountChanged: () => {
                     void this.loadIdentity();
                     void this.loadAccountDevices();
+                    this.onAccountChanged();
                   },
                   onToast: (msg: string) => { this.onToast(msg); },
                 })
@@ -1200,10 +1231,12 @@ export struct ConnectPane {
               } else {
                 AccountPane({
                   isDark: this.isDark,
+                  privacyAccepted: this.privacyAccepted,
                   onConnectDevice: (id: string) => { this.connectAccountDevice(id); },
                   onAccountChanged: () => {
                     void this.loadIdentity();
                     void this.loadAccountDevices();
+                    this.onAccountChanged();
                   },
                   onToast: (msg: string) => { this.onToast(msg); },
                 })
@@ -1376,8 +1409,9 @@ export struct ConnectPane {
                 const p = this.promptPin.trim();
                 if (!p) return;
                 this.pin = p;
+                const targetTab = this.promptTargetTab || 'screen';
                 this.promptDevice = null;
-                this.onSubmitConnect();
+                this.onQuickConnect(targetTab);
               })
 
             Row({ space: 10 }) {
@@ -1404,8 +1438,9 @@ export struct ConnectPane {
                     return;
                   }
                   this.pin = p;
+                  const targetTab = this.promptTargetTab || 'screen';
                   this.promptDevice = null;
-                  this.onSubmitConnect();
+                  this.onQuickConnect(targetTab);
                 })
             }
             .width('100%')
