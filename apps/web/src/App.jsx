@@ -25,6 +25,7 @@ export function App() {
   const [hostReplyDraft, setHostReplyDraft] = useState('');
   const [bannerToast, setBannerToast] = useState('');
   const [updateState, setUpdateState] = useState(null);
+  const [initialAuthResult] = useState(() => consumeAccountTokenFromUrl());
 
   useEffect(() => {
     const eff = applyTheme(themeMode);
@@ -50,14 +51,14 @@ export function App() {
         navigator.serviceWorker.register('./sw.js').catch(() => {});
       }
     }
-    const result = consumeAccountTokenFromUrl();
-    if (result === 'wechat_failed') {
+    if (initialAuthResult === 'wechat_failed') {
       setBannerToast('微信登录未完成');
       setTimeout(() => setBannerToast(''), 3000);
-    } else if (result) {
+    } else if (initialAuthResult) {
       setBannerToast('账号已登录');
       setTimeout(() => setBannerToast(''), 2500);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -119,19 +120,17 @@ export function App() {
   }, []);
 
   const closeSessionTab = (tabId) => {
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeTabId === tabId) {
-        if (next.length > 0) {
-          const fallback = next[Math.max(0, idx - 1)] || next[0];
-          setActiveTabId(fallback.id);
-        } else {
-          setActiveTabId('home');
-        }
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    const next = tabs.filter((t) => t.id !== tabId);
+    setTabs(next);
+    if (activeTabId === tabId) {
+      if (next.length > 0) {
+        const fallback = next[Math.max(0, idx - 1)] || next[0];
+        setActiveTabId(fallback.id);
+      } else {
+        setActiveTabId('home');
       }
-      return next;
-    });
+    }
   };
 
   const updateTabState = (tabId, patch) => {

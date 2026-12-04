@@ -55,6 +55,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const [wirelessNotice, setWirelessNotice] = useState('');
   const [phoneDims, setPhoneDims] = useState({ width: 1320, height: 2120 });
   const [videoDims, setVideoDims] = useState({ width: 0, height: 0 });
+  const [debouncedDirectHost, setDebouncedDirectHost] = useState(directHost);
   const [frameUrl, setFrameUrl] = useState('');
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
@@ -71,6 +72,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   const retryCountRef = useRef(0);
   const remoteRetryTimerRef = useRef(0);
   const actionTimerRef = useRef(0);
+  const snapTimerRef = useRef(0);
   const streamingRef = useRef(streaming);
   const destroyedRef = useRef(false);
   const pendingReqsRef = useRef(new Map());
@@ -193,7 +195,11 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     try {
       const data = transport
         ? await sendRemoteReq({ type: MSG.PHONE_LIST })
-        : await (await fetch('/api/phones', { cache: 'no-store' })).json();
+        : await (async () => {
+            const resp = await fetch('/api/phones', { cache: 'no-store' });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return resp.json();
+          })();
       const list = Array.isArray(data?.devices) ? data.devices : [];
       setPhones(list);
       setSelectedSerial((prev) => {
@@ -265,12 +271,21 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
   }, [transport, sendRemoteReq, showActionNotice]);
 
   useEffect(() => {
-    destroyedRef.current = false;
     void refreshDevices();
+  }, [refreshDevices]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedDirectHost(directHost), 350);
+    return () => window.clearTimeout(t);
+  }, [directHost]);
+
+  useEffect(() => {
+    destroyedRef.current = false;
     return () => {
       destroyedRef.current = true;
       clearTimeout(timerRef.current);
       clearTimeout(actionTimerRef.current);
+      clearTimeout(snapTimerRef.current);
       clearRemoteRetry();
       if (wsRef.current) {
         try {
@@ -291,11 +306,11 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         lastUrlRef.current = '';
       }
     };
-  }, [refreshDevices, clearRemoteRetry]);
+  }, [clearRemoteRetry]);
 
   // 30-60fps H.264 + audio stream (either over remote transport or local /ws/phone-stream)
   useEffect(() => {
-    if (streamMode !== 'h264' || !streaming || (!selectedSerial && !directHost.trim())) {
+    if (streamMode !== 'h264' || !streaming || (!selectedSerial && !debouncedDirectHost.trim())) {
       setH264Connected(false);
       clearRemoteRetry();
       if (transport) {
@@ -326,7 +341,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       void sendRemoteReq({
         type: MSG.PHONE_STREAM_START,
         serial: selectedSerial,
-        host: directHost.trim(),
+        host: debouncedDirectHost.trim(),
         port: 9603,
       }).then((res) => {
         if (disposed || destroyedRef.current) return;
@@ -359,7 +374,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams();
     if (selectedSerial) qs.set('serial', selectedSerial);
-    if (directHost.trim()) qs.set('host', directHost.trim());
+    if (debouncedDirectHost.trim()) qs.set('host', debouncedDirectHost.trim());
     const wsUrl = `${proto}//${window.location.host}/ws/phone-stream?${qs.toString()}`;
 
     const ws = new WebSocket(wsUrl);
@@ -437,7 +452,7 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         ws.close();
       } catch {}
     };
-  }, [streamMode, streaming, selectedSerial, directHost, reconnectTick, transport, sendRemoteReq, clearRemoteRetry, scheduleRemoteRetry]);
+  }, [streamMode, streaming, selectedSerial, debouncedDirectHost, reconnectTick, transport, sendRemoteReq, clearRemoteRetry, scheduleRemoteRetry]);
 
   // Legacy HDC snapshot fallback loop
   useEffect(() => {
@@ -514,7 +529,9 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
         if (res?.ok === false) {
           showActionNotice(res?.error || '操作发送失败');
         } else if (streamMode === 'snapshot') {
-          setTimeout(() => {
+          if (snapTimerRef.current) window.clearTimeout(snapTimerRef.current);
+          snapTimerRef.current = window.setTimeout(() => {
+            snapTimerRef.current = 0;
             void fetchOneFrame(selectedSerial);
           }, 180);
         }
@@ -529,7 +546,9 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
       if (!resp.ok || res?.ok === false) {
         showActionNotice(res?.error || '操作发送失败');
       } else if (streamMode === 'snapshot') {
-        setTimeout(() => {
+        if (snapTimerRef.current) window.clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = window.setTimeout(() => {
+          snapTimerRef.current = 0;
           void fetchOneFrame(selectedSerial);
         }, 180);
       }
@@ -546,9 +565,11 @@ export function PhoneMirrorPane({ transport = null, phoneHubRef = null }) {
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const targetW = videoDims.width > 0 ? videoDims.width : phoneDims.width;
+    const targetH = videoDims.height > 0 ? videoDims.height : phoneDims.height;
     return {
-      x: Math.round(nx * phoneDims.width),
-      y: Math.round(ny * phoneDims.height),
+      x: Math.round(nx * targetW),
+      y: Math.round(ny * targetH),
     };
   };
 

@@ -128,9 +128,14 @@ if "%DEST:~-1%"=="\\" set "DEST=%DEST:~0,-1%"
 
 echo.
 echo   正在卸载 RemoteDeck...
+schtasks /End /TN "RemoteDeckBoot" >nul 2>&1
+schtasks /Delete /TN "RemoteDeckBoot" /F >nul 2>&1
+schtasks /Delete /TN "RemoteDeckHost" /F >nul 2>&1
+taskkill /IM remote-deck-svc.exe /T /F >nul 2>&1
 taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
 taskkill /IM remote-native.exe /T /F >nul 2>&1
-taskkill /IM remote-deck-svc.exe /T /F >nul 2>&1
+taskkill /IM remote-tsnet.exe /T /F >nul 2>&1
+taskkill /IM cloudflared.exe /T /F >nul 2>&1
 
 reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RemoteDeck" /f >nul 2>&1
 

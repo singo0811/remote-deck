@@ -187,9 +187,14 @@ export function useHostDesk(desktopApi) {
     setTimeout(() => setCopiedMsg((cur) => (cur === text ? '' : cur)), ms);
   };
 
-  const copyText = (text, label) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    flashMsg(`已复制${label}`);
+  const copyText = async (text, label) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('unavailable');
+      await navigator.clipboard.writeText(text);
+      flashMsg(`已复制${label}`);
+    } catch {
+      flashMsg(`复制${label}失败`, 2400);
+    }
   };
 
   const handleTogglePerm = (key) => {
@@ -260,6 +265,7 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
     setQrTarget,
     qrDataUrl,
     copiedMsg,
+    flashMsg,
     copyText,
     meshShareUrl,
     wanShareUrl,
@@ -470,8 +476,17 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
             onClick={(e) => e.stopPropagation()}
             onSubmit={async (e) => {
               e.preventDefault();
+              const clean = permPwDraft.trim();
+              if (clean && clean.length < 6) {
+                flashMsg('固定密码至少需要 6 位', 2600);
+                return;
+              }
+              if (pwModeDraft === 'permanent' && !clean && !hostStatus.hasPermanentPin) {
+                flashMsg('仅固定密码模式需要先设置至少 6 位固定密码', 2800);
+                return;
+              }
               await desktopApi.setPermanentPassword?.({
-                password: permPwDraft.trim() || undefined,
+                password: clean || undefined,
                 mode: pwModeDraft,
               });
               setPwModalOpen(false);
@@ -511,6 +526,16 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
                   onChange={(e) => setPermPwDraft(e.target.value)}
                   placeholder="输入不少于 6 位固定密码"
                 />
+                {permPwDraft.trim().length > 0 && permPwDraft.trim().length < 6 && (
+                  <div style={{ fontSize: '12px', color: 'var(--danger, #e11d48)', marginTop: '4px' }}>
+                    固定密码长度至少需要 6 位
+                  </div>
+                )}
+                {pwModeDraft === 'permanent' && !hostStatus.hasPermanentPin && permPwDraft.trim().length < 6 && (
+                  <div style={{ fontSize: '12px', color: 'var(--danger, #e11d48)', marginTop: '4px' }}>
+                    尚未设置固定密码，保存「仅固定密码」前请先输入 6 位以上密码
+                  </div>
+                )}
               </div>
             </div>
             <div className="modal-foot">
@@ -562,6 +587,7 @@ export function HostSettingsPanel({
     setTunnelHostname,
     tsnetAuthKey,
     setTsnetAuthKey,
+    tsAuthQrUrl,
     svcStatus,
     svcMsg,
     copiedMsg,
@@ -667,7 +693,7 @@ export function HostSettingsPanel({
               <div className="settings-row">
                 <div>
                   <div className="settings-row-title">
-                    软件更新 (程序 v{updateState?.currentVersion || '1.2.2'}
+                    软件更新 (程序 v{updateState?.currentVersion || '1.2.12'}
                     {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
                       ? ` / 界面 v${updateState.activeWebVersion}`
                       : ''}
@@ -782,7 +808,13 @@ export function HostSettingsPanel({
                       key={k}
                       type="button"
                       className={`seg-btn ${hostStatus.passwordMode === k ? 'active' : ''}`}
-                      onClick={() => desktopApi.setPermanentPassword?.({ mode: k })}
+                      onClick={() => {
+                        if (k === 'permanent' && !hostStatus.hasPermanentPin) {
+                          flashMsg?.('请先在下方设置至少 6 位固定密码，再切换为仅固定密码模式', 2800);
+                          return;
+                        }
+                        desktopApi.setPermanentPassword?.({ mode: k });
+                      }}
                     >
                       {lbl}
                     </button>
@@ -808,8 +840,16 @@ export function HostSettingsPanel({
                     type="button"
                     className="btn-primary btn-sm"
                     onClick={async () => {
-                      if (!permPwDraft.trim()) return;
-                      await desktopApi.setPermanentPassword?.({ password: permPwDraft.trim() });
+                      const clean = permPwDraft.trim();
+                      if (!clean) {
+                        flashMsg?.('请输入至少 6 位固定密码', 2400);
+                        return;
+                      }
+                      if (clean.length < 6) {
+                        flashMsg?.('固定密码长度不能少于 6 位', 2600);
+                        return;
+                      }
+                      await desktopApi.setPermanentPassword?.({ password: clean });
                       setPermPwDraft('');
                       flashMsg?.('已更新固定密码');
                     }}
@@ -932,12 +972,65 @@ export function HostSettingsPanel({
                 )}
 
                 {hostStatus.tsnet?.available !== false && (
-                  <SwitchRow
-                    title="内置组网 (Tailscale)"
-                    desc={hostStatus.tsnet?.tailscaleIp ? `节点 IP: ${hostStatus.tsnet.tailscaleIp}` : '直连 Mesh 内网穿透'}
-                    checked={Boolean(hostStatus.tsnet?.enabled)}
-                    onChange={(val) => desktopApi.setTsnetConfig?.({ enabled: val, authKey: tsnetAuthKey })}
-                  />
+                  <>
+                    <SwitchRow
+                      title="内置组网 (Tailscale)"
+                      desc={hostStatus.tsnet?.tailscaleIp ? `节点 IP: ${hostStatus.tsnet.tailscaleIp}` : '直连 Mesh 内网穿透'}
+                      checked={Boolean(hostStatus.tsnet?.enabled)}
+                      onChange={(val) => desktopApi.setTsnetConfig?.({ enabled: val, authKey: tsnetAuthKey })}
+                    />
+                    <div className="settings-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                      <input
+                        type="password"
+                        className="input-control"
+                        style={{ flex: 1, minWidth: '180px', height: '30px' }}
+                        value={tsnetAuthKey || ''}
+                        onChange={(e) => setTsnetAuthKey?.(e.target.value)}
+                        placeholder="可选 Tailscale Auth Key (tskey-auth-...)"
+                      />
+                      {hostStatus.tsnet?.enabled && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            onClick={() => desktopApi.setTsnetConfig?.({ enabled: true, authKey: tsnetAuthKey })}
+                          >
+                            应用密钥
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-danger-ghost btn-sm"
+                            onClick={async () => {
+                              await desktopApi.logoutTsnet?.();
+                              flashMsg?.('已退出 Tailscale 组网');
+                            }}
+                          >
+                            退出组网
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    {hostStatus.tsnet?.authUrl && (
+                      <div className="settings-row" style={{ gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                        {tsAuthQrUrl ? (
+                          <img className="qr-img" src={tsAuthQrUrl} alt="Tailscale 登录二维码" style={{ width: '96px', height: '96px' }} />
+                        ) : null}
+                        <div style={{ flex: 1, minWidth: '180px', fontSize: '12px' }}>
+                          <div style={{ marginBottom: '6px' }}>请扫码或打开以下链接完成 Tailscale 节点授权:</div>
+                          <div className="mono" style={{ wordBreak: 'break-all', opacity: 0.85, marginBottom: '6px' }}>
+                            {hostStatus.tsnet.authUrl}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            onClick={() => copyText?.(hostStatus.tsnet.authUrl, 'Tailscale 授权链接')}
+                          >
+                            复制授权链接
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}

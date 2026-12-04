@@ -11,6 +11,7 @@ export function setAccountApiBase(url) {
   try {
     const next = String(url || '').trim().replace(/\/+$/, '');
     if (next) localStorage.setItem(BASE_KEY, next);
+    else localStorage.removeItem(BASE_KEY);
   } catch {}
 }
 
@@ -65,16 +66,21 @@ export function loadProfile() {
 }
 
 async function call(path, { method = 'GET', body, token } = {}) {
-  const res = await fetch(`${accountApiBase()}${path}`, {
-    method,
-    headers: {
-      'content-type': 'application/json',
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  return { ok: res.ok && data.ok !== false, ...data };
+  try {
+    const res = await fetch(`${accountApiBase()}${path}`, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(12000),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && data.ok !== false, status: res.status, ...data };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.message || '网络异常' };
+  }
 }
 
 export const login = (username, password) => call('/api/auth/login', { method: 'POST', body: { username, password } });
@@ -104,13 +110,18 @@ export function consumeTokenFromUrl() {
   if (typeof window === 'undefined') return '';
   try {
     const url = new URL(window.location.href);
-    const token = url.searchParams.get('account_token') || '';
-    const failed = url.searchParams.get('login') === 'wechat_failed';
+    const hashRaw = url.hash && url.hash.startsWith('#') ? url.hash.slice(1) : '';
+    const hashParams = new URLSearchParams(hashRaw);
+    const token = hashParams.get('account_token') || url.searchParams.get('account_token') || '';
+    const failed = hashParams.get('login') === 'wechat_failed' || url.searchParams.get('login') === 'wechat_failed';
     if (!token && !failed) return '';
     if (token) setToken(token);
+    hashParams.delete('account_token');
+    hashParams.delete('login');
     url.searchParams.delete('account_token');
     url.searchParams.delete('login');
-    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    const cleanHash = hashParams.toString();
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${cleanHash ? `#${cleanHash}` : ''}`);
     return failed ? 'wechat_failed' : token;
   } catch {
     return '';

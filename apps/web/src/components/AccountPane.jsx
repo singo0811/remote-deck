@@ -41,8 +41,13 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
     account.me(token).then((res) => {
       if (!alive) return;
       clearTimeout(guard);
-      if (res.ok) { setUser(res.user); account.saveProfile(res.user); }
-      else { account.setToken(''); setTokenState(''); }
+      if (res.ok) {
+        setUser(res.user);
+        account.saveProfile(res.user);
+      } else if (res.status === 401) {
+        account.setToken('');
+        setTokenState('');
+      }
       setChecking(false);
     }).catch(() => { if (alive) { clearTimeout(guard); setChecking(false); } });
     return () => { alive = false; clearTimeout(guard); };

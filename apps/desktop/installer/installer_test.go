@@ -395,3 +395,62 @@ func TestPickFallbackDestDirDoesNotStackSuffixes(t *testing.T) {
 		t.Fatalf("pickFallbackDestDir(%q) = %q, want %q", dotted, got, dotted+"-2")
 	}
 }
+
+func TestIsUnsafeOverwriteDir(t *testing.T) {
+	tmp := t.TempDir()
+	missing := filepath.Join(tmp, "does-not-exist")
+	if isUnsafeOverwriteDir(missing) {
+		t.Fatalf("expected non-existent dir to be safe")
+	}
+
+	emptyDir := filepath.Join(tmp, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if isUnsafeOverwriteDir(emptyDir) {
+		t.Fatalf("expected empty dir to be safe")
+	}
+
+	unrelatedDir := filepath.Join(tmp, "D-Apps")
+	if err := os.MkdirAll(unrelatedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unrelatedDir, "notes.txt"), []byte("user data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !isUnsafeOverwriteDir(unrelatedDir) {
+		t.Fatalf("expected non-empty unrelated dir to be flagged unsafe")
+	}
+
+	existingInstall := filepath.Join(tmp, "ExistingRD")
+	if err := os.MkdirAll(existingInstall, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(existingInstall, "RemoteDeck.exe"), []byte("exe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if isUnsafeOverwriteDir(existingInstall) {
+		t.Fatalf("expected existing RemoteDeck install dir to be safe to upgrade")
+	}
+}
+
+func TestBuildAsyncRemoveCmdUsesEnvWithoutBrokenQuotes(t *testing.T) {
+	target := `C:\Users\Test User\AppData\Local\Programs\RemoteDeck.old-123`
+	cmd := buildAsyncRemoveCmd(target)
+	if cmd.SysProcAttr == nil || !strings.Contains(cmd.SysProcAttr.CmdLine, "%RD_RM_DIR%") {
+		t.Fatalf("expected CmdLine to reference %%RD_RM_DIR%%, got: %+v", cmd.SysProcAttr)
+	}
+	if strings.Contains(cmd.SysProcAttr.CmdLine, `\"`) {
+		t.Fatalf("CmdLine must not contain escaped backslash-quotes: %q", cmd.SysProcAttr.CmdLine)
+	}
+	foundEnv := false
+	for _, e := range cmd.Env {
+		if e == "RD_RM_DIR="+target {
+			foundEnv = true
+			break
+		}
+	}
+	if !foundEnv {
+		t.Fatalf("expected RD_RM_DIR=%q in cmd.Env", target)
+	}
+}

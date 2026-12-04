@@ -70,6 +70,7 @@ export struct ConnectPane {
   @State tsnetAuthKeyInput: string = '';
   @State showTsnetCard: boolean = false;
   @State phoneSubTab: string = 'connect'; // 'connect' | 'devices' | 'mesh'
+  @State wideSubTab: string = 'home'; // 'home' | 'account'
   @State listFilterTab: string = 'recent'; // 'recent' | 'fav'
   @State editTarget: RecentDeviceItem | null = null;
   @State editAlias: string = '';
@@ -351,6 +352,8 @@ export struct ConnectPane {
       this.quickRemoteDevice(match);
       return;
     }
+    this.mode = 'relay';
+    this.serverUrl = '';
     this.deviceId = id;
     this.promptDevice = {
       deviceId: id,
@@ -1116,22 +1119,68 @@ export struct ConnectPane {
         Scroll() {
           Column({ space: 14 }) {
             if (this.tier === 'desktop' || this.tier === 'tablet') {
-              Row({ space: 16 }) {
-                Column({ space: 14 }) {
-                  this.buildSelfCard()
-                  this.buildFormCard()
-                  this.buildPhoneShareCard()
-                }
-                .layoutWeight(1)
+              Row({ space: 8 }) {
+                Button('远程连接')
+                  .height(34)
+                  .fontSize(13)
+                  .fontWeight(this.wideSubTab === 'home' ? FontWeight.Bold : FontWeight.Normal)
+                  .backgroundColor(this.wideSubTab === 'home' ? this.t().accentSoft : this.t().bgInset)
+                  .fontColor(this.wideSubTab === 'home' ? this.t().accent : this.t().textMuted)
+                  .borderRadius(8)
+                  .border({ width: 1, color: this.wideSubTab === 'home' ? this.t().accent : this.t().border })
+                  .onClick(() => {
+                    this.wideSubTab = 'home';
+                    void this.loadIdentity();
+                    void this.loadAccountDevices();
+                  })
 
-                Column({ space: 14 }) {
-                  this.buildDevicesCard()
-                  this.buildRecentCard()
-                }
-                .layoutWeight(1)
+                Button('我的账号')
+                  .height(34)
+                  .fontSize(13)
+                  .fontWeight(this.wideSubTab === 'account' ? FontWeight.Bold : FontWeight.Normal)
+                  .backgroundColor(this.wideSubTab === 'account' ? this.t().accentSoft : this.t().bgInset)
+                  .fontColor(this.wideSubTab === 'account' ? this.t().accent : this.t().textMuted)
+                  .borderRadius(8)
+                  .border({ width: 1, color: this.wideSubTab === 'account' ? this.t().accent : this.t().border })
+                  .onClick(() => {
+                    this.wideSubTab = 'account';
+                  })
               }
               .width('100%')
-              .alignItems(VerticalAlign.Top)
+
+              if (this.wideSubTab === 'account') {
+                AccountPane({
+                  isDark: this.isDark,
+                  onConnectDevice: (id: string) => {
+                    this.wideSubTab = 'home';
+                    this.connectAccountDevice(id);
+                  },
+                  onAccountChanged: () => {
+                    void this.loadIdentity();
+                    void this.loadAccountDevices();
+                  },
+                  onToast: (msg: string) => { this.onToast(msg); },
+                })
+                .width('100%')
+                .constraintSize({ maxWidth: 620 })
+              } else {
+                Row({ space: 16 }) {
+                  Column({ space: 14 }) {
+                    this.buildSelfCard()
+                    this.buildFormCard()
+                    this.buildPhoneShareCard()
+                  }
+                  .layoutWeight(1)
+
+                  Column({ space: 14 }) {
+                    this.buildDevicesCard()
+                    this.buildRecentCard()
+                  }
+                  .layoutWeight(1)
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+              }
             } else {
               if (this.phoneSubTab === 'connect') {
                 this.buildSelfCard()

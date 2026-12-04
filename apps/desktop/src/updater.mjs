@@ -74,7 +74,9 @@ $dest = Join-Path $env:LOCALAPPDATA ("Programs\\RemoteDeck-" + $version)
 $newExe = Join-Path $dest 'RemoteDeck.exe'
 $newIcon = Join-Path $dest 'resources\\app\\apps\\desktop\\assets\\remotedeck.ico'
 
-# Stop old instances outside $dest so locked binaries in previous folder or user paths don't interfere
+# Stop boot watchdog and old instances outside $dest so locked binaries don't interfere
+try { Start-Process -FilePath 'schtasks.exe' -ArgumentList '/End /TN RemoteDeckBoot' -WindowStyle Hidden -Wait | Out-Null } catch {}
+Get-Process -Name 'remote-deck-svc','remote-tsnet','cloudflared' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name 'RemoteDeck' -ErrorAction SilentlyContinue | ForEach-Object {
   try {
     $p = $_.Path
@@ -367,7 +369,8 @@ export function createDesktopUpdater(options = {}) {
     }
 
     checkingPromise = (async () => {
-      setState({ status: 'checking', error: '' });
+      const wasHotReady = state.status === 'hot-ready';
+      setState({ status: wasHotReady ? 'hot-ready' : 'checking', error: '' });
       try {
         const picked = await fetchReleaseMetadata();
         const needChecksums = Boolean(
@@ -424,6 +427,14 @@ export function createDesktopUpdater(options = {}) {
         const primaryUrl = resolvedUrls[0] || String(selectedAsset?.url || '');
 
         if (!newer || !primaryUrl) {
+          if (wasHotReady) {
+            setState({
+              status: 'hot-ready',
+              error: '',
+              checkedAt: Date.now(),
+            });
+            return getState();
+          }
           setState({
             status: 'up-to-date',
             updateMode: selectedMode,
@@ -448,19 +459,18 @@ export function createDesktopUpdater(options = {}) {
           return getState();
         }
 
+        if (!isSafeReleaseAsset(selectedAsset?.name)) {
+          throw new Error('更新清单包含非法安装包文件名');
+        }
         const zipPath = path.join(updateDir, selectedAsset.name);
         let alreadyReady = false;
         let existingSize = 0;
-        if (selectedMode === 'full' && existsSync(zipPath)) {
+        if (selectedMode === 'full' && existsSync(zipPath) && /^[a-f0-9]{64}$/i.test(String(selectedAsset.sha256 || ''))) {
           try {
             const st = await fs.stat(zipPath);
             existingSize = st.size;
-            if (selectedAsset.sha256) {
-              const actual = await computeFileSha256(zipPath);
-              alreadyReady = actual === selectedAsset.sha256.toLowerCase();
-            } else if (selectedAsset.size > 0) {
-              alreadyReady = st.size === selectedAsset.size;
-            }
+            const actual = await computeFileSha256(zipPath);
+            alreadyReady = actual === selectedAsset.sha256.toLowerCase();
           } catch {
             alreadyReady = false;
           }
@@ -520,7 +530,11 @@ export function createDesktopUpdater(options = {}) {
       } catch (err) {
         const msg = err?.message || '检查更新失败';
         setState({
-          status: silent ? (state.downloadedZipPath ? 'ready' : 'idle') : 'error',
+          status: wasHotReady
+            ? 'hot-ready'
+            : silent
+              ? (state.downloadedZipPath ? 'ready' : 'idle')
+              : 'error',
           error: silent ? '' : msg,
           checkedAt: Date.now(),
         });
@@ -544,6 +558,14 @@ export function createDesktopUpdater(options = {}) {
     }
     if (candidates.length === 0 || !state.assetName) {
       setState({ status: 'error', error: '暂无可下载的新版本' });
+      return getState();
+    }
+    if (!isSafeReleaseAsset(state.assetName)) {
+      setState({ status: 'error', error: '更新包文件名不合法' });
+      return getState();
+    }
+    if (!/^[a-f0-9]{64}$/i.test(String(state.sha256 || ''))) {
+      setState({ status: 'error', error: '缺少有效的安装包 SHA-256 校验值' });
       return getState();
     }
     if (state.status === 'ready' && state.downloadedZipPath && existsSync(state.downloadedZipPath)) {
@@ -616,7 +638,7 @@ export function createDesktopUpdater(options = {}) {
       if (existingPart && expectedSize > 0 && existingPart.offset === expectedSize) {
         try {
           const candidateHash = await computeFileSha256(partPath);
-          if (!state.sha256 || candidateHash === state.sha256.toLowerCase()) {
+          if (candidateHash === state.sha256.toLowerCase()) {
             actualHash = candidateHash;
             await fs.rm(metaPath, { force: true }).catch(() => {});
             downloadSucceeded = true;
@@ -780,7 +802,7 @@ export function createDesktopUpdater(options = {}) {
             try {
               await downloadAttempt(url, currentOffset);
               actualHash = await computeFileSha256(partPath);
-              if (state.sha256 && actualHash !== state.sha256.toLowerCase()) {
+              if (actualHash !== state.sha256.toLowerCase()) {
                 await removePartFiles();
                 const shaErr = new Error('安装包 SHA-256 校验失败，请重试');
                 shaErr.fatalForCandidate = true;
@@ -843,8 +865,8 @@ export function createDesktopUpdater(options = {}) {
             ],
             { windowsHide: true, timeout: 60000 },
           );
-          if (!existsSync(path.join(hotTargetDir, 'index.html'))) {
-            throw new Error('热更新包缺少 index.html');
+          if (!existsSync(path.join(hotTargetDir, 'index.html')) || !existsSync(path.join(hotTargetDir, 'app.js'))) {
+            throw new Error('热更新包缺少必要的静态资源文件');
           }
           await fs.writeFile(
             path.join(hotWebRoot, 'active.json'),

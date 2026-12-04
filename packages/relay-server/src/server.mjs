@@ -38,6 +38,62 @@ function sendJson(ws, obj) {
   }
 }
 
+function waitDrainOrClose(res) {
+  if (res.destroyed || res.writableEnded || res.closed) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      res.off('drain', onDrain);
+      res.off('close', onEnd);
+      res.off('error', onEnd);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(false);
+    };
+    res.once('drain', onDrain);
+    res.once('close', onEnd);
+    res.once('error', onEnd);
+  });
+}
+
+function checkRateLimit(bucketMap, key, limit, windowMs = 60_000) {
+  const now = Date.now();
+  const prev = bucketMap.get(key);
+  const cutoff = now - windowMs;
+  const list = prev ? prev.filter((ts) => ts > cutoff) : [];
+  if (list.length >= limit) {
+    bucketMap.set(key, list);
+    return false;
+  }
+  list.push(now);
+  bucketMap.set(key, list);
+  if (bucketMap.size > 4096) {
+    for (const [k, stamps] of bucketMap) {
+      if (stamps.length === 0 || stamps[stamps.length - 1] <= cutoff) {
+        bucketMap.delete(k);
+      }
+      if (bucketMap.size <= 3072) break;
+    }
+  }
+  return true;
+}
+
+function resolveClientIp(req) {
+  const remote = String(req?.socket?.remoteAddress || 'unknown');
+  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (isLoopback) {
+    const fwd = String(req.headers['x-real-ip'] || req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || '')
+      .split(',')[0]
+      .trim();
+    if (fwd) return fwd;
+  }
+  return remote;
+}
+
 export function createRelayServer(options = {}) {
   const port = Number(options.port ?? 9600);
   const host = options.host ?? '0.0.0.0';
@@ -174,7 +230,7 @@ export function createRelayServer(options = {}) {
     }
   }
 
-  function fetchWithAbort(url, init, timeoutMs) {
+  function fetchWithAbort(url, init, timeoutMs, extraSignal = null) {
     const ac = new AbortController();
     const onServerAbort = () => ac.abort(serverAbort.signal.reason || new Error('server stopped'));
     if (serverAbort.signal.aborted) {
@@ -182,11 +238,20 @@ export function createRelayServer(options = {}) {
     } else {
       serverAbort.signal.addEventListener('abort', onServerAbort, { once: true });
     }
+    const onExtraAbort = () => ac.abort(extraSignal?.reason || new Error('client aborted'));
+    if (extraSignal) {
+      if (extraSignal.aborted) {
+        onExtraAbort();
+      } else {
+        extraSignal.addEventListener('abort', onExtraAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => ac.abort(new Error('upstream timeout')), timeoutMs);
     timer.unref?.();
     return updatesFetchImpl(url, { ...init, signal: ac.signal }).finally(() => {
       clearTimeout(timer);
       serverAbort.signal.removeEventListener('abort', onServerAbort);
+      if (extraSignal) extraSignal.removeEventListener('abort', onExtraAbort);
     });
   }
 
@@ -462,8 +527,9 @@ export function createRelayServer(options = {}) {
             });
             const stream = fsSync.createReadStream(localPath, { start, end, highWaterMark: 256 * 1024 });
             const stopStream = () => stream.destroy();
-            req.on('close', stopStream);
-            res.on('close', stopStream);
+            res.on('close', () => {
+              if (!res.writableEnded) stopStream();
+            });
             stream.on('error', () => {
               if (!res.writableEnded) res.destroy();
             });
@@ -474,8 +540,9 @@ export function createRelayServer(options = {}) {
           res.writeHead(200, { ...fileHeaders, 'content-length': total });
           const stream = fsSync.createReadStream(localPath, { highWaterMark: 256 * 1024 });
           const stopStream = () => stream.destroy();
-          req.on('close', stopStream);
-          res.on('close', stopStream);
+          res.on('close', () => {
+            if (!res.writableEnded) stopStream();
+          });
           stream.on('error', () => {
             if (!res.writableEnded) res.destroy();
           });
@@ -486,6 +553,15 @@ export function createRelayServer(options = {}) {
     }
 
     const upstreamUrl = `${githubReleaseBase}/${githubRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+    const dlAbort = new AbortController();
+    let clientAborted = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        dlAbort.abort(new Error('client closed'));
+      }
+    });
+
     let upRes;
     try {
       upRes = await fetchWithAbort(
@@ -496,10 +572,13 @@ export function createRelayServer(options = {}) {
           redirect: 'follow',
         },
         1800000,
+        dlAbort.signal,
       );
     } catch (err) {
-      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: `上游下载失败: ${err?.message || 'network error'}` }));
+      if (!res.headersSent) {
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: `上游下载失败: ${err?.message || 'network error'}` }));
+      }
       return;
     }
 
@@ -530,11 +609,6 @@ export function createRelayServer(options = {}) {
       return;
     }
 
-    let clientAborted = false;
-    res.on('close', () => {
-      if (!res.writableEnded) clientAborted = true;
-    });
-
     let fh = null;
     let tmpPath = '';
     if (localPath) {
@@ -564,7 +638,10 @@ export function createRelayServer(options = {}) {
 
     try {
       for await (const rawChunk of upRes.body) {
-        if (clientAborted || res.destroyed) break;
+        if (clientAborted || res.destroyed) {
+          await upRes.body?.cancel?.().catch(() => {});
+          break;
+        }
         const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         written += buf.length;
         if (fh) {
@@ -575,12 +652,19 @@ export function createRelayServer(options = {}) {
           }
         }
         if (!res.write(buf)) {
-          await once(res, 'drain');
+          const drained = await waitDrainOrClose(res);
+          if (!drained) {
+            clientAborted = true;
+            dlAbort.abort(new Error('client closed during drain'));
+            await upRes.body?.cancel?.().catch(() => {});
+            break;
+          }
         }
       }
       await commitCacheFile();
       if (!res.writableEnded) res.end();
     } catch {
+      await upRes.body?.cancel?.().catch(() => {});
       if (!res.writableEnded) res.destroy();
     } finally {
       if (fh) {
@@ -653,14 +737,26 @@ export function createRelayServer(options = {}) {
   /** @type {Map<string, any>} */
   const devices = new Map(); // deviceId -> device record
   /** @type {Map<string, any>} */
-  const sessions = new Map(); // sessionId -> { sessionId, deviceId, controllerWs, agentSessionWs, relayReady, pendingFrames }
+  const sessions = new Map(); // sessionId -> { sessionId, deviceId, controllerWs, agentSessionWs, relayReady, pendingFrames, pendingBytes }
+  const wechatStates = new Map(); // oauth state -> expiry timestamp
+  const rateLimits = {
+    login: new Map(),
+    register: new Map(),
+    emailCode: new Map(),
+    emailVerify: new Map(),
+    wsConnect: new Map(),
+  };
 
   async function serveStatic(req, res) {
     const url = new URL(req.url || '/', 'http://localhost');
     let relPath = url.pathname;
     try {
       relPath = decodeURIComponent(url.pathname);
-    } catch {}
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
     if (relPath.startsWith('/api/')) {
       res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: 'API endpoint not found' }));
@@ -675,8 +771,10 @@ export function createRelayServer(options = {}) {
 
     if (relPath === '/') relPath = '/index.html';
 
-    const resolved = path.resolve(webDistDir, `.${relPath}`);
-    if (!resolved.startsWith(webDistDir)) {
+    const baseDir = path.resolve(webDistDir);
+    const resolved = path.resolve(baseDir, `.${relPath}`);
+    const relCheck = path.relative(baseDir, resolved);
+    if (relCheck === '..' || relCheck.startsWith(`..${path.sep}`) || relCheck.startsWith('../') || path.isAbsolute(relCheck)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
@@ -691,7 +789,7 @@ export function createRelayServer(options = {}) {
     } catch {
       // SPA fallback for route paths without file extension
       if (!path.extname(relPath)) {
-        filePath = path.join(webDistDir, 'index.html');
+        filePath = path.join(baseDir, 'index.html');
       } else {
         res.writeHead(404);
         res.end('Not found');
@@ -704,9 +802,10 @@ export function createRelayServer(options = {}) {
       const ext = path.extname(filePath).toLowerCase();
       res.writeHead(200, {
         'content-type': MIME_TYPES[ext] || 'application/octet-stream',
-        'cache-control': ext === '.html' || ext === '.webmanifest' || relPath === '/sw.js'
-          ? 'no-cache'
-          : 'public, max-age=3600',
+        'cache-control':
+          ext === '.html' || ext === '.js' || ext === '.css' || ext === '.webmanifest' || relPath === '/sw.js'
+            ? 'no-cache'
+            : 'public, max-age=3600',
       });
       res.end(content);
     } catch {
@@ -716,242 +815,305 @@ export function createRelayServer(options = {}) {
   }
 
   const httpServer = http.createServer(async (req, res) => {
-    res.setHeader('access-control-allow-origin', corsOrigin);
-    res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
-    res.setHeader('access-control-allow-headers', 'Content-Type, Authorization, X-Relay-Secret');
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-
-    const url = new URL(req.url || '/', 'http://localhost');
-    if (url.pathname === '/api/health') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        ok: true,
-        service: 'remote-deck-relay',
-        onlineDevices: devices.size,
-        activeSessions: sessions.size,
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-      }));
-      return;
-    }
-
-    if (url.pathname.startsWith('/api/auth/')) {
-      const action = url.pathname.slice('/api/auth/'.length);
-      const readBody = () => new Promise((resolve) => {
-        let raw = '';
-        req.on('data', (chunk) => { raw += chunk; if (raw.length > 8192) req.destroy(); });
-        req.on('end', () => {
-          try { resolve(JSON.parse(raw || '{}')); } catch { resolve({}); }
-        });
-        req.on('error', () => resolve({}));
-      });
-      const json = (status, body) => {
-        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(body));
-      };
-      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-
-      if (action === 'register' && req.method === 'POST') {
-        const body = await readBody();
-        const result = accounts.register(body.username, body.password, body.code);
-        json(result.ok ? 200 : 400, result);
-        return;
-      }
-      if (action === 'login' && req.method === 'POST') {
-        const body = await readBody();
-        const result = accounts.login(body.username, body.password);
-        json(result.ok ? 200 : 401, result);
-        return;
-      }
-      if (action === 'email/code' && req.method === 'POST') {
-        const body = await readBody();
-        const issued = accounts.issueEmailCode(body.email);
-        if (!issued.ok) { json(400, issued); return; }
-        const sent = await sendLoginCodeEmail({
-          to: issued.email,
-          code: issued.code,
-          apiUrl: process.env.EMAIL_API_URL || '',
-          apiKey: process.env.EMAIL_API_KEY || '',
-          from: process.env.EMAIL_FROM || '',
-        });
-        json(sent.ok ? 200 : 503, sent.ok ? { ok: true } : { ok: false, error: sent.error });
-        return;
-      }
-      if (action === 'email/verify' && req.method === 'POST') {
-        const body = await readBody();
-        const result = accounts.verifyEmailCode(body.email, body.code);
-        json(result.ok ? 200 : 401, result);
-        return;
-      }
-      if (action === 'wechat/start' && req.method === 'GET') {
-        const appId = process.env.WECHAT_APP_ID || '';
-        if (!appId) { json(503, { ok: false, error: '微信登录未配置' }); return; }
-        const redirect = `${url.origin}/api/auth/wechat/callback`;
-        const target = new URL('https://open.weixin.qq.com/connect/qrconnect');
-        target.searchParams.set('appid', appId);
-        target.searchParams.set('redirect_uri', redirect);
-        target.searchParams.set('response_type', 'code');
-        target.searchParams.set('scope', 'snsapi_login');
-        target.searchParams.set('state', crypto.randomBytes(8).toString('hex'));
-        res.writeHead(302, { location: target.toString() });
+    try {
+      res.setHeader('access-control-allow-origin', corsOrigin);
+      res.setHeader('access-control-allow-methods', 'GET, HEAD, POST, OPTIONS');
+      res.setHeader('access-control-allow-headers', 'Content-Type, Authorization, X-Relay-Secret');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
         res.end();
         return;
       }
-      if (action === 'wechat/callback' && req.method === 'GET') {
-        const appId = process.env.WECHAT_APP_ID || '';
-        const appSecret = process.env.WECHAT_APP_SECRET || '';
-        const code = url.searchParams.get('code') || '';
-        if (!appId || !appSecret || !code) {
-          res.writeHead(302, { location: '/?login=wechat_failed' });
+
+      const url = new URL(req.url || '/', 'http://localhost');
+      const clientIp = resolveClientIp(req);
+      if (url.pathname === '/api/health') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          ok: true,
+          service: 'remote-deck-relay',
+          onlineDevices: devices.size,
+          activeSessions: sessions.size,
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        }));
+        return;
+      }
+
+      if (url.pathname.startsWith('/api/auth/')) {
+        const action = url.pathname.slice('/api/auth/'.length);
+        const readBody = () => new Promise((resolve) => {
+          let raw = '';
+          let settled = false;
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+          };
+          req.on('data', (chunk) => {
+            if (settled) return;
+            raw += chunk;
+            if (raw.length > 8192) {
+              finish({ __tooLarge: true });
+              req.resume();
+            }
+          });
+          req.on('end', () => {
+            if (settled) return;
+            try { finish(JSON.parse(raw || '{}')); } catch { finish({}); }
+          });
+          req.on('close', () => finish({}));
+          req.on('error', () => finish({}));
+        });
+        const json = (status, body) => {
+          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(body));
+        };
+        const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+
+        if (action === 'register' && req.method === 'POST') {
+          if (!checkRateLimit(rateLimits.register, clientIp, 10)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const result = await accounts.register(body.username, body.password, body.code);
+          json(result.ok ? 200 : 400, result);
+          return;
+        }
+        if (action === 'login' && req.method === 'POST') {
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const uname = String(body.username || '').trim().toLowerCase();
+          if (!checkRateLimit(rateLimits.login, `${clientIp}:${uname}`, 20) || !checkRateLimit(rateLimits.login, clientIp, 60)) {
+            json(429, { ok: false, error: '登录尝试过于频繁，请稍后再试' });
+            return;
+          }
+          const result = await accounts.login(body.username, body.password);
+          json(result.ok ? 200 : 401, result);
+          return;
+        }
+        if (action === 'email/code' && req.method === 'POST') {
+          if (!checkRateLimit(rateLimits.emailCode, clientIp, 5)) {
+            json(429, { ok: false, error: '发送过于频繁，请稍后再试' });
+            return;
+          }
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const issued = accounts.issueEmailCode(body.email);
+          if (!issued.ok) { json(400, issued); return; }
+          const sent = await sendLoginCodeEmail({
+            to: issued.email,
+            code: issued.code,
+            apiUrl: process.env.EMAIL_API_URL || '',
+            apiKey: process.env.EMAIL_API_KEY || '',
+            from: process.env.EMAIL_FROM || '',
+          });
+          json(sent.ok ? 200 : 503, sent.ok ? { ok: true } : { ok: false, error: sent.error });
+          return;
+        }
+        if (action === 'email/verify' && req.method === 'POST') {
+          if (!checkRateLimit(rateLimits.emailVerify, clientIp, 15)) {
+            json(429, { ok: false, error: '请求过于频繁，请稍后再试' });
+            return;
+          }
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const result = accounts.verifyEmailCode(body.email, body.code);
+          json(result.ok ? 200 : 401, result);
+          return;
+        }
+        if (action === 'wechat/start' && req.method === 'GET') {
+          const appId = process.env.WECHAT_APP_ID || '';
+          if (!appId) { json(503, { ok: false, error: '微信登录未配置' }); return; }
+          const now = Date.now();
+          for (const [k, exp] of wechatStates) {
+            if (now > exp) wechatStates.delete(k);
+          }
+          if (wechatStates.size >= 4096) {
+            const firstKey = wechatStates.keys().next().value;
+            if (firstKey !== undefined) wechatStates.delete(firstKey);
+          }
+          const oauthState = crypto.randomBytes(16).toString('hex');
+          wechatStates.set(oauthState, now + 10 * 60 * 1000);
+          const origin = resolveRequestOrigin(req) || url.origin;
+          const redirect = `${origin}/api/auth/wechat/callback`;
+          const target = new URL('https://open.weixin.qq.com/connect/qrconnect');
+          target.searchParams.set('appid', appId);
+          target.searchParams.set('redirect_uri', redirect);
+          target.searchParams.set('response_type', 'code');
+          target.searchParams.set('scope', 'snsapi_login');
+          target.searchParams.set('state', oauthState);
+          res.writeHead(302, { location: target.toString() });
           res.end();
           return;
         }
-        try {
-          const tokenRes = await fetch(
-            'https://api.weixin.qq.com/sns/oauth2/access_token' +
-              `?appid=${encodeURIComponent(appId)}&secret=${encodeURIComponent(appSecret)}` +
-              `&code=${encodeURIComponent(code)}&grant_type=authorization_code`,
-            { signal: AbortSignal.timeout(10000) },
-          );
-          const tokenJson = await tokenRes.json();
-          const openid = tokenJson?.openid;
-          if (!openid) throw new Error(tokenJson?.errmsg || '微信授权失败');
-          const result = accounts.loginWithWechat(openid, '');
-          res.writeHead(302, { location: `/?account_token=${encodeURIComponent(result.token)}` });
-          res.end();
-        } catch {
-          res.writeHead(302, { location: '/?login=wechat_failed' });
-          res.end();
+        if (action === 'wechat/callback' && req.method === 'GET') {
+          const appId = process.env.WECHAT_APP_ID || '';
+          const appSecret = process.env.WECHAT_APP_SECRET || '';
+          const code = url.searchParams.get('code') || '';
+          const stateParam = url.searchParams.get('state') || '';
+          const stateExp = wechatStates.get(stateParam) || 0;
+          wechatStates.delete(stateParam);
+          if (!appId || !appSecret || !code || !stateParam || Date.now() > stateExp) {
+            res.writeHead(302, { location: '/?login=wechat_failed' });
+            res.end();
+            return;
+          }
+          try {
+            const tokenRes = await fetch(
+              'https://api.weixin.qq.com/sns/oauth2/access_token' +
+                `?appid=${encodeURIComponent(appId)}&secret=${encodeURIComponent(appSecret)}` +
+                `&code=${encodeURIComponent(code)}&grant_type=authorization_code`,
+              { signal: AbortSignal.timeout(10000) },
+            );
+            const tokenJson = await tokenRes.json();
+            const openid = tokenJson?.openid;
+            if (!openid) throw new Error(tokenJson?.errmsg || '微信授权失败');
+            const result = accounts.loginWithWechat(openid, '');
+            res.writeHead(302, { location: `/#account_token=${encodeURIComponent(result.token)}` });
+            res.end();
+          } catch {
+            res.writeHead(302, { location: '/?login=wechat_failed' });
+            res.end();
+          }
+          return;
         }
+        if (action === 'device' && req.method === 'POST') {
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const result = accounts.upsertDevice(token, body);
+          json(result.ok ? 200 : 401, result);
+          return;
+        }
+        if (action === 'devices' && req.method === 'GET') {
+          const result = accounts.listDevices(token, (id) => {
+            const dev = devices.get(id);
+            if (!dev) return false;
+            return {
+              online: Boolean(dev.controlWs && dev.controlWs.readyState === WebSocket.OPEN),
+              name: dev.deviceName || '',
+              platform: dev.platform || '',
+            };
+          });
+          json(result.ok ? 200 : 401, result);
+          return;
+        }
+        if (action === 'me' && req.method === 'GET') {
+          const user = accounts.auth(token);
+          json(user ? 200 : 401, user ? { ok: true, user } : { ok: false, error: '未登录' });
+          return;
+        }
+        if (action === 'bind' && req.method === 'POST') {
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const result = accounts.bindDevice(token, body.deviceId);
+          json(result.ok ? 200 : 401, result);
+          return;
+        }
+        if (action === 'unbind' && req.method === 'POST') {
+          const body = await readBody();
+          if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const result = accounts.unbindDevice(token, body.deviceId);
+          json(result.ok ? 200 : 401, result);
+          return;
+        }
+        json(404, { ok: false, error: '未知接口' });
         return;
       }
-      if (action === 'device' && req.method === 'POST') {
-        const body = await readBody();
-        const result = accounts.upsertDevice(token, body);
-        json(result.ok ? 200 : 401, result);
-        return;
-      }
-      if (action === 'devices' && req.method === 'GET') {
-        const result = accounts.listDevices(token, (id) => {
-          const dev = devices.get(id);
-          if (!dev) return false;
-          return {
-            online: Boolean(dev.controlWs && dev.controlWs.readyState === WebSocket.OPEN),
-            name: dev.deviceName || '',
-            platform: dev.platform || '',
-          };
-        });
-        json(result.ok ? 200 : 401, result);
-        return;
-      }
-      if (action === 'me' && req.method === 'GET') {
-        const user = accounts.auth(token);
-        json(user ? 200 : 401, user ? { ok: true, user } : { ok: false, error: '未登录' });
-        return;
-      }
-      if (action === 'bind' && req.method === 'POST') {
-        const body = await readBody();
-        const result = accounts.bindDevice(token, body.deviceId);
-        json(result.ok ? 200 : 401, result);
-        return;
-      }
-      if (action === 'unbind' && req.method === 'POST') {
-        const body = await readBody();
-        const result = accounts.unbindDevice(token, body.deviceId);
-        json(result.ok ? 200 : 401, result);
-        return;
-      }
-      json(404, { ok: false, error: '未知接口' });
-      return;
-    }
 
-    if (url.pathname === '/api/ice-servers') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ iceServers }));
-      return;
-    }
+      if (url.pathname === '/api/ice-servers') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ iceServers }));
+        return;
+      }
 
-    if (url.pathname === '/api/updates/latest' && req.method === 'GET') {
-      const rawPayload = await fetchLatestReleaseMeta();
-      const payload = localizeReleasePayload(rawPayload, resolveRequestOrigin(req));
-      res.writeHead(payload.ok ? 200 : 502, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-cache',
-      });
-      res.end(JSON.stringify(payload));
-      return;
-    }
-
-    if (url.pathname === '/api/updates/hot-manifest.json' && req.method === 'GET') {
-      const rawPayload = await fetchLatestReleaseMeta();
-      if (rawPayload?.ok && rawPayload.hotManifest) {
-        res.writeHead(200, {
+      if (url.pathname === '/api/updates/latest' && req.method === 'GET') {
+        const rawPayload = await fetchLatestReleaseMeta();
+        const payload = localizeReleasePayload(rawPayload, resolveRequestOrigin(req));
+        res.writeHead(payload.ok ? 200 : 502, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-cache',
         });
-        res.end(JSON.stringify(rawPayload.hotManifest));
-      } else {
-        res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'hot-manifest not available' }));
+        res.end(JSON.stringify(payload));
+        return;
       }
-      return;
-    }
 
-    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/api/updates/download/')) {
-      await handleUpdateDownload(req, res, url);
-      return;
-    }
-
-    if (req.method === 'GET' && (url.pathname === '/download' || url.pathname === '/download/')) {
-      const payload = localizeReleasePayload(await fetchLatestReleaseMeta(), resolveRequestOrigin(req));
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'no-cache',
-      });
-      res.end(renderDownloadPageHtml(payload));
-      return;
-    }
-
-    if (url.pathname === '/api/devices') {
-      const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
-      const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
-      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-      const user = !publicDevices && !hasSecretAccess && token ? accounts.auth(token) : null;
-
-      let allowedIds = null;
-      if (!publicDevices && !hasSecretAccess) {
-        if (!user) {
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ devices: [] }));
-          return;
+      if (url.pathname === '/api/updates/hot-manifest.json' && req.method === 'GET') {
+        const rawPayload = await fetchLatestReleaseMeta();
+        if (rawPayload?.ok && rawPayload.hotManifest) {
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-cache',
+          });
+          res.end(JSON.stringify(rawPayload.hotManifest));
+        } else {
+          res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'hot-manifest not available' }));
         }
-        allowedIds = new Set(
-          (user.devices || []).map((d) => (typeof d === 'string' ? d : d?.deviceId)).filter(Boolean),
-        );
+        return;
       }
 
-      const list = Array.from(devices.values())
-        .filter((d) => !allowedIds || allowedIds.has(d.deviceId))
-        .map((d) => ({
-          deviceId: d.deviceId,
-          deviceName: d.deviceName,
-          platform: d.platform,
-          capabilities: d.capabilities,
-          displays: d.displays,
-          lanEndpoints: d.lanEndpoints,
-          tunnelUrl: d.tunnelUrl || null,
-          online: d.controlWs.readyState === WebSocket.OPEN,
-          lastSeenAt: d.lastSeenAt,
-        }));
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ devices: list }));
-      return;
-    }
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/api/updates/download/')) {
+        await handleUpdateDownload(req, res, url);
+        return;
+      }
 
-    await serveStatic(req, res);
+      if (req.method === 'GET' && (url.pathname === '/download' || url.pathname === '/download/')) {
+        const payload = localizeReleasePayload(await fetchLatestReleaseMeta(), resolveRequestOrigin(req));
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-cache',
+        });
+        res.end(renderDownloadPageHtml(payload));
+        return;
+      }
+
+      if (url.pathname === '/api/devices') {
+        const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
+        const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
+        const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+        const user = !publicDevices && !hasSecretAccess && token ? accounts.auth(token) : null;
+
+        let allowedIds = null;
+        if (!publicDevices && !hasSecretAccess) {
+          if (!user) {
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ devices: [] }));
+            return;
+          }
+          allowedIds = new Set(
+            (user.devices || []).map((d) => (typeof d === 'string' ? d : d?.deviceId)).filter(Boolean),
+          );
+        }
+
+        const list = Array.from(devices.values())
+          .filter((d) => !allowedIds || allowedIds.has(d.deviceId))
+          .map((d) => ({
+            deviceId: d.deviceId,
+            deviceName: d.deviceName,
+            platform: d.platform,
+            capabilities: d.capabilities,
+            displays: d.displays,
+            lanEndpoints: d.lanEndpoints,
+            tunnelUrl: d.tunnelUrl || null,
+            online: d.controlWs.readyState === WebSocket.OPEN,
+            lastSeenAt: d.lastSeenAt,
+          }));
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ devices: list }));
+        return;
+      }
+
+      await serveStatic(req, res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Bad Request' }));
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    }
   });
 
   httpServer.requestTimeout = 0;
@@ -961,7 +1123,13 @@ export function createRelayServer(options = {}) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
   httpServer.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url || '/', 'http://localhost');
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== '/ws') {
       socket.destroy();
       return;
@@ -991,7 +1159,9 @@ export function createRelayServer(options = {}) {
     }
   }
 
-  wss.on('connection', (ws, _req, url) => {
+  wss.on('connection', (ws, req, url) => {
+    ws.on('error', () => {});
+    const clientIp = resolveClientIp(req);
     ws.missedPongs = 0;
     ws.on('pong', () => {
       ws.missedPongs = 0;
@@ -1010,6 +1180,9 @@ export function createRelayServer(options = {}) {
         return;
       }
 
+      if (sess.agentSessionWs && sess.agentSessionWs !== ws) {
+        try { sess.agentSessionWs.close(4009, 'replaced by new agent session socket'); } catch {}
+      }
       sess.agentSessionWs = ws;
       sess.relayReady = true;
 
@@ -1020,18 +1193,25 @@ export function createRelayServer(options = {}) {
         }
       }
       sess.pendingFrames = [];
+      sess.pendingBytes = 0;
 
       sendJson(sess.controllerWs, { type: MSG.RELAY_READY, sessionId: sessionParam });
 
       ws.on('message', (data, isBinary) => {
         ws.missedPongs = 0;
         if (sess.controllerWs && sess.controllerWs.readyState === WebSocket.OPEN) {
-          sess.controllerWs.send(data, { binary: isBinary });
+          if (sess.controllerWs.bufferedAmount > 16 * 1024 * 1024) {
+            try { sess.controllerWs.close(1013, 'backpressure'); } catch {}
+          } else {
+            sess.controllerWs.send(data, { binary: isBinary });
+          }
         }
       });
 
       ws.on('close', () => {
-        cleanupSession(sessionParam, 'agent');
+        if (sess.agentSessionWs === ws) {
+          cleanupSession(sessionParam, 'agent');
+        }
       });
       return;
     }
@@ -1065,10 +1245,16 @@ export function createRelayServer(options = {}) {
           }
         }
 
+        const byteLen = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data || ''), 'utf8');
         if (sess.agentSessionWs && sess.agentSessionWs.readyState === WebSocket.OPEN) {
-          sess.agentSessionWs.send(data, { binary: isBinary });
-        } else if (sess.pendingFrames.length < 128) {
+          if (sess.agentSessionWs.bufferedAmount > 16 * 1024 * 1024) {
+            try { sess.agentSessionWs.close(1013, 'backpressure'); } catch {}
+          } else {
+            sess.agentSessionWs.send(data, { binary: isBinary });
+          }
+        } else if (sess.pendingFrames.length < 128 && (sess.pendingBytes || 0) + byteLen <= 4 * 1024 * 1024) {
           sess.pendingFrames.push({ data, isBinary });
+          sess.pendingBytes = (sess.pendingBytes || 0) + byteLen;
         }
         return;
       }
@@ -1093,6 +1279,9 @@ export function createRelayServer(options = {}) {
         if (!deviceId) {
           sendJson(ws, { type: MSG.ERROR, code: 'missing_device_id', error: 'deviceId is required' });
           return;
+        }
+        if (boundDeviceId && boundDeviceId !== deviceId && devices.get(boundDeviceId)?.controlWs === ws) {
+          devices.delete(boundDeviceId);
         }
         const existing = devices.get(deviceId);
         if (existing && existing.controlWs !== ws && existing.controlWs.readyState === WebSocket.OPEN) {
@@ -1150,6 +1339,14 @@ export function createRelayServer(options = {}) {
 
       // Controller initiates connection to a target deviceId
       if (msg.type === MSG.CONTROLLER_CONNECT) {
+        if (!checkRateLimit(rateLimits.wsConnect, clientIp, 30)) {
+          sendJson(ws, {
+            type: MSG.ERROR,
+            code: 'rate_limited',
+            error: '连接请求过于频繁，请稍后再试',
+          });
+          return;
+        }
         const targetId = String(msg.deviceId || '').trim();
         const dev = devices.get(targetId);
         if (!dev || dev.controlWs.readyState !== WebSocket.OPEN) {
@@ -1170,6 +1367,7 @@ export function createRelayServer(options = {}) {
           agentSessionWs: null,
           relayReady: false,
           pendingFrames: [],
+          pendingBytes: 0,
         });
 
         sendJson(ws, {
@@ -1276,6 +1474,7 @@ export function createRelayServer(options = {}) {
       }
       await new Promise((resolve) => wss.close(() => resolve()));
       await new Promise((resolve) => httpServer.close(() => resolve()));
+      await accounts.flush();
     },
   };
 }

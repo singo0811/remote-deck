@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 /**
  * Account store: password, email one-time code and WeChat openid logins all
@@ -10,17 +13,46 @@ import path from 'node:path';
 export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 3600 } = {}) {
   const dir = dataDir ? path.resolve(dataDir) : null;
   const file = dir ? path.join(dir, 'accounts.json') : null;
-  const signingSecret = secret || crypto.randomBytes(32).toString('hex');
+  const secretFile = dir ? path.join(dir, 'signing-secret') : null;
+  let signingSecret = String(secret || '').trim();
   let state = { users: {} };
   let saveTimer = null;
-  const emailCodes = new Map(); // email -> { code, exp, tries }
+  let saveSeq = 0;
+  let writeDirty = false;
+  let saveQueue = Promise.resolve();
+  const emailCodes = new Map(); // email -> { code, exp, sentAt, tries }
 
-  const hashPassword = (password, salt) => crypto.scryptSync(String(password), salt, 64).toString('hex');
+  const hashPassword = async (password, salt) => {
+    const derived = await scryptAsync(String(password), salt, 64);
+    return Buffer.from(derived).toString('hex');
+  };
 
   const isEmail = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || ''));
   const normalizeName = (value) => String(value || '').trim().toLowerCase();
 
+  async function ensureSigningSecret() {
+    if (signingSecret) return signingSecret;
+    if (secretFile) {
+      try {
+        const saved = (await fs.readFile(secretFile, 'utf8')).trim();
+        if (saved.length >= 32) {
+          signingSecret = saved;
+          return signingSecret;
+        }
+      } catch {}
+    }
+    signingSecret = crypto.randomBytes(32).toString('hex');
+    if (secretFile) {
+      try {
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(secretFile, `${signingSecret}\n`, { encoding: 'utf8', mode: 0o600 });
+      } catch {}
+    }
+    return signingSecret;
+  }
+
   async function load() {
+    await ensureSigningSecret();
     if (!file) return;
     try {
       const parsed = JSON.parse(await fs.readFile(file, 'utf8'));
@@ -28,20 +60,36 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     } catch {}
   }
 
-  function scheduleSave() {
-    if (!file) return;
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      try {
-        await fs.mkdir(dir, { recursive: true });
-        const tmp = `${file}.tmp`;
-        await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
-        await fs.rename(tmp, file);
-      } catch {}
-    }, 200);
+  async function writeSnapshot() {
+    if (!file || !writeDirty) return;
+    writeDirty = false;
+    await fs.mkdir(dir, { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}-${++saveSeq}`;
+    await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    await fs.rename(tmp, file);
   }
 
-  const sign = (payload) => crypto.createHmac('sha256', signingSecret).update(payload).digest('base64url');
+  function flush() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saveQueue = saveQueue.then(() => writeSnapshot().catch(() => {}));
+    return saveQueue;
+  }
+
+  function scheduleSave() {
+    if (!file) return;
+    writeDirty = true;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      void flush();
+    }, 200);
+    saveTimer.unref?.();
+  }
+
+  const sign = (payload) => {
+    if (!signingSecret) signingSecret = crypto.randomBytes(32).toString('hex');
+    return crypto.createHmac('sha256', signingSecret).update(payload).digest('base64url');
+  };
 
   function issueToken(username) {
     const body = Buffer.from(JSON.stringify({ u: username, exp: Date.now() + tokenTtlSec * 1000 })).toString('base64url');
@@ -91,7 +139,9 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       return this;
     },
 
-    register(username, password, code) {
+    flush,
+
+    async register(username, password, code) {
       const name = normalizeName(username);
       const pass = String(password || '');
       const emailAccount = isEmail(name);
@@ -116,10 +166,12 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
         emailCodes.delete(name);
       }
       const salt = crypto.randomBytes(16).toString('hex');
+      const hash = await hashPassword(pass, salt);
+      if (state.users[name]) return { ok: false, error: '账号已存在' };
       state.users[name] = {
         username: name,
         salt,
-        hash: hashPassword(pass, salt),
+        hash,
         email: emailAccount ? name : '',
         devices: [],
         createdAt: Date.now(),
@@ -128,11 +180,11 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       return { ok: true, token: issueToken(name), user: publicUser(state.users[name]) };
     },
 
-    login(username, password) {
+    async login(username, password) {
       const name = normalizeName(username);
       const user = state.users[name];
       if (!user || !user.hash) return { ok: false, error: '账号或密码错误' };
-      const hash = hashPassword(String(password || ''), user.salt);
+      const hash = await hashPassword(String(password || ''), user.salt);
       if (hash.length !== user.hash.length) return { ok: false, error: '账号或密码错误' };
       if (!crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(user.hash))) {
         return { ok: false, error: '账号或密码错误' };
@@ -150,8 +202,20 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     issueEmailCode(emailRaw) {
       const email = normalizeName(emailRaw);
       if (!isEmail(email)) return { ok: false, error: '邮箱格式不正确' };
+      const now = Date.now();
+      for (const [k, v] of emailCodes) {
+        if (now > v.exp) emailCodes.delete(k);
+      }
+      const prev = emailCodes.get(email);
+      if (prev && now - (prev.sentAt || 0) < 45_000) {
+        return { ok: false, error: '发送过于频繁，请稍后再试' };
+      }
+      if (emailCodes.size >= 5000) {
+        const oldestKey = emailCodes.keys().next().value;
+        if (oldestKey !== undefined) emailCodes.delete(oldestKey);
+      }
       const code = String(crypto.randomInt(100000, 1000000));
-      emailCodes.set(email, { code, exp: Date.now() + 10 * 60 * 1000, tries: 0 });
+      emailCodes.set(email, { code, exp: now + 10 * 60 * 1000, sentAt: now, tries: 0 });
       return { ok: true, email, code };
     },
 

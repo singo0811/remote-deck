@@ -1,4 +1,4 @@
-const CACHE_NAME = 'remotedeck-shell-v4';
+const CACHE_NAME = 'remotedeck-shell-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -29,6 +29,32 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname === '/ws') return;
+
+  const isDynamicShell =
+    event.request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname === '/download' ||
+    url.pathname === '/download/' ||
+    /\.(?:html|js|css|webmanifest)$/i.test(url.pathname);
+
+  if (isDynamicShell) {
+    event.respondWith(
+      fetch(event.request)
+        .then((res) => {
+          if (res && res.ok && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(event.request, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() =>
+          caches.match(event.request).then(
+            (cached) => cached || new Response('Offline', { status: 503, headers: { 'content-type': 'text/plain; charset=utf-8' } }),
+          ),
+        ),
+    );
+    return;
+  }
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

@@ -336,12 +336,19 @@ export class RemoteTransport {
 
     this.emitLog(`探测局域网地址 (${usable.map((u) => u.ip || u.wsUrl).join(', ')})...`);
     let authError = null;
+    let winnerChosen = false;
     try {
       const winner = await Promise.any(
         usable.map(async (c) => {
           const kind = c.kind === 'tailscale' ? 'tailscale' : 'lan';
           try {
-            return await this.#openAndAuthenticateWs(c.wsUrl, pin, kind, 1200);
+            const ch = await this.#openAndAuthenticateWs(c.wsUrl, pin, kind, 1200);
+            if (winnerChosen || this.closed) {
+              try { ch.close(); } catch {}
+              throw new Error('superseded candidate');
+            }
+            winnerChosen = true;
+            return ch;
           } catch (err) {
             if (isAuthFailure(err) && !authError) authError = err;
             throw err;
@@ -363,14 +370,39 @@ export class RemoteTransport {
       ws.binaryType = 'arraybuffer';
       this.signalingWs = ws;
 
+      const clearConnectTimer = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+      };
+
+      const doneResolve = () => {
+        if (!settled) {
+          settled = true;
+          clearConnectTimer();
+          resolve();
+        }
+      };
+
       const fail = (err) => {
+        clearConnectTimer();
         if (!settled) {
           settled = true;
           reject(err);
         }
       };
 
+      let connectTimer = setTimeout(() => {
+        fail(new Error('中继连接超时'));
+        try { ws.close(); } catch {}
+      }, 15000);
+
       ws.onopen = () => {
+        if (this.closed) {
+          try { ws.close(); } catch {}
+          return;
+        }
         ws.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId }));
       };
 
@@ -387,6 +419,7 @@ export class RemoteTransport {
       };
 
       ws.onmessage = async (ev) => {
+        if (this.closed) return;
         if (typeof ev.data !== 'string') {
           if (this.activeChannel?.ws === ws) {
             this.#handleBinary(ev.data);
@@ -405,22 +438,33 @@ export class RemoteTransport {
           this.emitLog(`收到路由候选: LAN=${msg.lanEndpoints?.length || 0}, ICE=${msg.iceServers?.length || 0}`);
 
           // 1. Race LAN / Tailscale direct first
-          const lanWinner = await this.#raceLanCandidates(msg.lanEndpoints, pin);
+          let lanWinner = null;
+          try {
+            lanWinner = await this.#raceLanCandidates(msg.lanEndpoints, pin);
+          } catch (err) {
+            if (isAuthFailure(err)) {
+              fail(err);
+              try { ws.close(); } catch {}
+              return;
+            }
+          }
           if (lanWinner) {
+            if (this.closed || this.activeChannel || this.signalingWs !== ws) {
+              try { lanWinner.close(); } catch {}
+              return;
+            }
             this.emitLog(`局域网连接成功 (${lanWinner.kind})`);
             this.#activateChannel(lanWinner);
             try { ws.close(); } catch {}
             this.signalingWs = null;
-            settled = true;
-            resolve();
+            doneResolve();
             return;
           }
 
           // 2. Try WebRTC P2P in background while keeping Relay ready
-          if (typeof RTCPeerConnection !== 'undefined' && this.signalingWs === ws) {
+          if (typeof RTCPeerConnection !== 'undefined' && this.signalingWs === ws && !this.closed) {
             this.#startWebRtcUpgrade(ws, msg.iceServers || [], pin, () => {
-              settled = true;
-              resolve();
+              doneResolve();
             });
           }
           return;
@@ -461,11 +505,16 @@ export class RemoteTransport {
         }
 
         if (msg.type === MSG.AUTH_PENDING && !this.activeChannel) {
+          clearConnectTimer();
           this.emitStatus('connecting', msg.message || '等待被控端确认允许连接...');
           return;
         }
 
         if (msg.type === MSG.AUTH_OK) {
+          if (this.closed) {
+            try { ws.close(); } catch {}
+            return;
+          }
           const relayChannel = {
             kind: 'relay',
             ws,
@@ -478,8 +527,7 @@ export class RemoteTransport {
           this.relayBackupChannel = relayChannel;
           if (!this.activeChannel) {
             this.#activateChannel(relayChannel);
-            settled = true;
-            resolve();
+            doneResolve();
           }
           return;
         }
@@ -493,6 +541,11 @@ export class RemoteTransport {
         if (msg.type === MSG.PEER_LEFT) {
           if (this.relayBackupChannel?.ws === ws) {
             this.relayBackupChannel = null;
+          }
+          if (!this.activeChannel && !settled) {
+            fail(new Error('目标设备暂未就绪，请稍后重试'));
+            try { ws.close(); } catch {}
+            return;
           }
           if (this.activeChannel?.ws === ws && !this.closed) {
             this.#handleUnexpectedDrop('远端连接已中断');

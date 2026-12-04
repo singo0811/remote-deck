@@ -264,7 +264,8 @@ test('E2E LAN direct: auth, real screen JPEG capture, PTY execution, and file CR
 });
 
 test('E2E WAN Relay + Signaling + WebRTC DataChannel P2P upgrade', async () => {
-  const relay = createRelayServer({ port: 0, host: '127.0.0.1', webDistDir });
+  const relaySecret = 'e2e-test-secret';
+  const relay = createRelayServer({ port: 0, host: '127.0.0.1', relaySecret, webDistDir });
   const bound = await relay.start();
   const relayHttp = `http://127.0.0.1:${bound.port}`;
   const relayWs = `ws://127.0.0.1:${bound.port}/ws`;
@@ -274,6 +275,7 @@ test('E2E WAN Relay + Signaling + WebRTC DataChannel P2P upgrade', async () => {
     lanHost: '127.0.0.1',
     discoveryPort: 0,
     relayUrl: relayWs,
+    relaySecret,
     deviceId: 'RD-8002-0002',
     pin: 'WANPIN99',
     deviceName: 'WAN-Host',
@@ -285,7 +287,9 @@ test('E2E WAN Relay + Signaling + WebRTC DataChannel P2P upgrade', async () => {
     // Wait for agent registration on relay
     let registered = false;
     for (let i = 0; i < 30; i++) {
-      const res = await fetch(`${relayHttp}/api/devices`);
+      const res = await fetch(`${relayHttp}/api/devices`, {
+        headers: { 'x-relay-secret': relaySecret },
+      });
       const body = await res.json();
       if (body.devices.some((d) => d.deviceId === 'RD-8002-0002')) {
         registered = true;

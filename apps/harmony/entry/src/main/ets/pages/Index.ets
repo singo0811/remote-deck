@@ -44,7 +44,7 @@ import { ThemeColors, getTheme } from '../theme/Theme';
 @Component
 struct Index {
   @StorageLink('pendingDeepLinkMode') pendingMode: string = '';
-  @StorageLink('pendingDeepLinkServer') pendingServer: string = '';
+  @StorageLink('pendingDeepLinkServer') @Watch('applyPendingDeepLink') pendingServer: string = '';
   @StorageLink('pendingDeepLinkDeviceId') pendingDeviceId: string = '';
   @StorageLink('pendingDeepLinkPin') pendingPin: string = '';
 
@@ -226,8 +226,13 @@ struct Index {
       clearTimeout(this.updateCheckTimer);
       this.updateCheckTimer = -1;
     }
+    if (this.toastTimer >= 0) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
     this.stopTsnetPolling();
     this.stopSharePolling();
+    this.stopShareDisplayWatch();
     tsnetBridge.shareStop();
     void this.stopShareBackgroundTask();
     this.client?.disconnect(true);
@@ -1205,10 +1210,11 @@ struct Index {
         break;
       }
     }
-    const next = this.displays[(idx + 1) % this.displays.length];
+    const nextIdx = (idx + 1) % this.displays.length;
+    const next = this.displays[nextIdx];
     this.activeDisplayId = next.id;
     this.client?.configScreen(next.id, getPresetByKey(this.qualityKey));
-    this.showToast(`已切换屏幕 ${idx + 1}`);
+    this.showToast(`已切换屏幕 ${nextIdx + 1}`);
   }
 
   private cycleLayoutOverride(): void {

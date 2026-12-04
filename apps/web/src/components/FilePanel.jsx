@@ -44,7 +44,7 @@ function CheckBox({ checked, onClick, label }) {
 
 const UPLOAD_CHUNK = 96 * 1024;
 
-export function FilePanel({ tier, transport, fsEventsRef, fsTick, onNotify, desktopApi }) {
+export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, onNotify, desktopApi }) {
   const dualSupported = Boolean(desktopApi?.localFsRoots && desktopApi?.localFsList);
 
   // Remote pane state
@@ -106,7 +106,6 @@ export function FilePanel({ tier, transport, fsEventsRef, fsTick, onNotify, desk
   };
 
   useEffect(() => {
-    sendFs(MSG.FS_ROOTS);
     if (dualSupported) {
       desktopApi.localFsRoots()
         .then((list) => {
@@ -118,6 +117,12 @@ export function FilePanel({ tier, transport, fsEventsRef, fsTick, onNotify, desk
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!transport || authSeq <= 0 || roots.length > 0) return;
+    sendFs(MSG.FS_ROOTS);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transport, authSeq]);
 
   const upsertTransfer = (id, patch) => {
     setTransfers((prev) => {
@@ -139,9 +144,8 @@ export function FilePanel({ tier, transport, fsEventsRef, fsTick, onNotify, desk
 
   useEffect(() => {
     const list = fsEventsRef.current;
-    if (lastSeqRef.current >= list.length) return;
-    const fresh = list.slice(lastSeqRef.current);
-    lastSeqRef.current = list.length;
+    if (!list?.length) return;
+    const fresh = list.splice(0);
 
     for (const msg of fresh) {
       if (msg.kind === 'download_chunk') {

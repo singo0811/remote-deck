@@ -159,11 +159,19 @@ export function ConnectView({
       const data = await listAccountDevices(token);
       if (data?.ok) {
         setAccountDevices(Array.isArray(data.devices) ? data.devices : []);
+      } else if (data?.status === 401) {
+        setAccountLoggedIn(false);
+        setAccountDevices([]);
       }
     } catch {}
   };
 
   const fetchLanDevices = async () => {
+    if (!desktopApi) {
+      setLanDevices([]);
+      setLoadingDevices(false);
+      return;
+    }
     setLoadingDevices(true);
     try {
       let selfId = '';
@@ -181,6 +189,8 @@ export function ConnectView({
         const rawList = data.devices || [];
         const list = selfId ? rawList.filter((d) => d.deviceId !== selfId) : rawList;
         setLanDevices(list);
+      } else {
+        setLanDevices([]);
       }
     } catch {
       setLanDevices([]);
@@ -222,7 +232,7 @@ export function ConnectView({
       clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostState.hostStatus?.deviceId, hostState.hostStatus?.deviceName, hostState.hostStatus?.relayUrl, railTab]);
+  }, [accountLoggedIn, hostState.hostStatus?.deviceId, hostState.hostStatus?.deviceName, hostState.hostStatus?.relayUrl]);
 
   const looksLikeAddress = (val) => {
     const s = String(val || '').trim().toLowerCase();
@@ -298,6 +308,7 @@ export function ConnectView({
       alias: req.alias,
       mac: req.mac,
       platform: req.platform,
+      savedPin: req.rememberPin ? req.pin : undefined,
       lastAt: Date.now(),
     });
     setBook(nextList);
@@ -461,9 +472,10 @@ export function ConnectView({
     } else {
       source = book.map((b) => {
         const lanMatch = onlineSet.get(b.deviceId);
+        const accOnline = accountDevices.some((a) => a.deviceId === b.deviceId && a.online);
         return {
           ...b,
-          online: Boolean(lanMatch),
+          online: Boolean(lanMatch || accOnline),
           lanEndpoints: lanMatch?.lanEndpoints || [],
           tunnelUrl: lanMatch?.tunnelUrl || '',
           mac: b.mac || lanMatch?.mac || '',
@@ -489,7 +501,7 @@ export function ConnectView({
     }
 
     return source;
-  }, [deviceSubTab, favoriteOnly, book, lanDevices, otherAccountDevices, searchQuery, selectedTag]);
+  }, [deviceSubTab, favoriteOnly, book, lanDevices, otherAccountDevices, accountDevices, searchQuery, selectedTag]);
 
   const hasHostColumn = Boolean(desktopApi && hostState.hostStatus);
 
@@ -499,7 +511,7 @@ export function ConnectView({
         {[
           ['home', '远程'],
           ['settings', '设置'],
-          ['phones', '手机'],
+          ...(desktopApi ? [['phones', '手机']] : []),
           ['account', '账号'],
         ].map(([id, label]) => (
           <button
@@ -920,7 +932,7 @@ export function ConnectView({
           />
         )}
 
-        {railTab === 'phones' && <PhoneMirrorPane />}
+        {desktopApi && railTab === 'phones' && <PhoneMirrorPane />}
 
         {railTab === 'account' && (
           <AccountPane
@@ -951,7 +963,7 @@ export function ConnectView({
               }
               const target = promptTarget;
               setPromptTarget(null);
-              launchConnect({ ...target, pin: cleanPin });
+              launchConnect({ ...target, pin: cleanPin, rememberPin: promptRemember });
             }}
           >
             <div className="modal-header">
@@ -997,6 +1009,7 @@ export function ConnectView({
               e.preventDefault();
               const nextBook = upsertDeviceRecord({
                 key: editModal.isNew ? undefined : editModal.key,
+                replaceEditable: true,
                 mode: editModal.directUrl.trim() ? 'direct' : 'auto',
                 deviceId: normalizeDeviceIdInput(editModal.deviceId),
                 directUrl: editModal.directUrl.trim(),
@@ -1029,7 +1042,7 @@ export function ConnectView({
                   placeholder="例如: 办公室主力机 / 测试服务器"
                 />
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+              <div className="form-two-col">
                 <div className="form-field">
                   <label>设备识别码 (ID)</label>
                   <input
@@ -1051,7 +1064,7 @@ export function ConnectView({
                   />
                 </div>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+              <div className="form-two-col">
                 <div className="form-field">
                   <label>无人值守密码 (可选)</label>
                   <input
@@ -1073,7 +1086,7 @@ export function ConnectView({
                   />
                 </div>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+              <div className="form-two-col">
                 <div className="form-field">
                   <label>MAC 地址 (Wake-on-LAN)</label>
                   <input

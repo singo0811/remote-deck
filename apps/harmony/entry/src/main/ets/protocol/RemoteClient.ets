@@ -254,6 +254,7 @@ export class RemoteClient {
   private pingTimer: number = -1;
   private statsTimer: number = -1;
   private lastPingSentMs: number = 0;
+  private lastRxMs: number = 0;
   private rttMs: number = 0;
   private bytesInWindow: number = 0;
   private framesInWindow: number = 0;
@@ -698,6 +699,14 @@ export class RemoteClient {
 
     if (mode === 'direct') {
       const auth = await this.connectDirectWithFallback(wsUrl, pin, extraEndpoints, fallbackUrl, false);
+      if (this.closed) {
+        try {
+          auth.ws.close();
+        } catch {
+          // Ignore close failure
+        }
+        return;
+      }
       this.activateWs(auth.ws, auth.kind, auth.info);
       return;
     }
@@ -880,15 +889,37 @@ export class RemoteClient {
       let relayAuthStarted = false;
       const ws = webSocket.createWebSocket();
       this.signalingWs = ws;
+      let connectTimer: number = -1;
+
+      const clearConnectTimer = () => {
+        if (connectTimer >= 0) {
+          clearTimeout(connectTimer);
+          connectTimer = -1;
+        }
+      };
 
       const fail = (err: Error) => {
         if (!settled) {
           settled = true;
+          clearConnectTimer();
+          if (this.signalingWs === ws) {
+            this.signalingWs = null;
+          }
+          try {
+            ws.close();
+          } catch {
+            // Ignore close failure
+          }
           reject(err);
         }
       };
 
+      connectTimer = setTimeout(() => {
+        fail(new Error(`连接中继服务器超时 (${relayWsUrl})`));
+      }, 15000);
+
       ws.on('open', () => {
+        if (settled || this.closed) return;
         const msg: OutMsgControllerConnect = {
           type: MsgType.CONTROLLER_CONNECT,
           deviceId,
@@ -904,16 +935,10 @@ export class RemoteClient {
         if (!settled) {
           fail(new Error('连接已关闭'));
         }
-        if (this.activeWs === ws && !this.closed) {
-          this.handleUnexpectedDrop('连接已断开');
-        }
       });
 
       ws.on('message', (_err: BusinessError, value: string | ArrayBuffer) => {
-        if (typeof value !== 'string') {
-          if (this.activeWs === ws) {
-            this.handleBinary(value);
-          }
+        if (settled || typeof value !== 'string') {
           return;
         }
         const msg = parseJsonObject(value);
@@ -925,22 +950,42 @@ export class RemoteClient {
           return;
         }
 
+        if (msgType === MsgType.PEER_LEFT) {
+          fail(new Error('目标设备已离线或离开中继会话'));
+          return;
+        }
+
         if (msgType === MsgType.ROUTE_CANDIDATES) {
           const endpoints = parseLanEndpoints(jsonArr(msg, 'lanEndpoints'));
           this.callbacks.onLog(`收到路由候选: LAN=${endpoints.length}`);
           if (endpoints.length > 0) {
             this.raceLanCandidates(endpoints, pin).then((winner) => {
-              if (winner && !this.activeWs && !this.closed) {
+              if (!winner) return;
+              if (!this.activeWs && !this.closed && !settled) {
+                clearConnectTimer();
+                settled = true;
+                this.signalingWs = null;
                 this.callbacks.onLog(`内网直连成功 (${winner.kind})`);
                 this.activateWs(winner.ws, winner.kind, winner.info);
+                try {
+                  ws.off('message');
+                  ws.off('close');
+                  ws.off('error');
+                } catch {
+                  // Ignore listener cleanup errors
+                }
                 try {
                   ws.close();
                 } catch {
                   // Close relay signaling socket after LAN win
                 }
-                this.signalingWs = null;
-                settled = true;
                 resolve();
+              } else {
+                try {
+                  winner.ws.close();
+                } catch {
+                  // Close late LAN winner after relay won or session closed
+                }
               }
             });
           }
@@ -963,11 +1008,18 @@ export class RemoteClient {
         }
 
         if (msgType === MsgType.AUTH_PENDING && !this.activeWs) {
+          clearConnectTimer();
+          connectTimer = setTimeout(() => {
+            fail(new Error('等待被控端确认超时'));
+          }, 28000);
           this.callbacks.onStatus('connecting', jsonStr(msg, 'message', '等待被控端确认允许连接...'));
           return;
         }
 
         if (msgType === MsgType.AUTH_OK && !this.activeWs) {
+          clearConnectTimer();
+          settled = true;
+          this.signalingWs = null;
           const vc = jsonAsObject(msg['videoCapabilities']);
           const info: AuthOkInfo = {
             deviceId: jsonStr(msg, 'deviceId'),
@@ -982,23 +1034,13 @@ export class RemoteClient {
             tunnelUrl: jsonStr(msg, 'tunnelUrl'),
           };
           this.activateWs(ws, 'relay', info);
-          settled = true;
           resolve();
           return;
         }
 
         if (msgType === MsgType.AUTH_ERROR && !this.activeWs) {
           fail(new Error(jsonStr(msg, 'error', '配对码错误')));
-          try {
-            ws.close();
-          } catch {
-            // Ignore
-          }
           return;
-        }
-
-        if (this.activeWs === ws) {
-          this.handleControlMessage(msg);
         }
       });
 
@@ -1017,13 +1059,23 @@ export class RemoteClient {
     clearTimeout(this.clickTimer);
     this.wasAuthenticated = true;
     this.reconnectAttempt = 0;
+    this.lastRxMs = Date.now();
     if (this.reconnectTimer >= 0) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = -1;
     }
 
+    try {
+      ws.off('message');
+      ws.off('close');
+      ws.off('error');
+    } catch {
+      // Ignore if listener removal is unsupported
+    }
+
     ws.on('message', (_err: BusinessError, value: string | ArrayBuffer) => {
       if (this.activeWs !== ws) return;
+      this.lastRxMs = Date.now();
       if (typeof value === 'string') {
         const msg = parseJsonObject(value);
         if (msg) {
@@ -1092,11 +1144,25 @@ export class RemoteClient {
           this.lastFallbackUrl,
           true
         );
+        if (this.closed) {
+          try {
+            auth.ws.close();
+          } catch {
+            // Ignore close failure
+          }
+          return;
+        }
         this.activateWs(auth.ws, auth.kind, auth.info);
       } else {
         await this.connectViaRelay(wsUrl, this.lastDeviceId, this.lastPin);
       }
-    } catch {
+    } catch (err) {
+      const msg = (err as Error)?.message || '';
+      if (this.isAuthRejection(msg)) {
+        this.wasAuthenticated = false;
+        this.callbacks.onStatus('disconnected', msg);
+        return;
+      }
       if (!this.closed) {
         this.scheduleReconnect();
       }
@@ -1105,12 +1171,18 @@ export class RemoteClient {
 
   private startTelemetry(): void {
     this.stopTelemetry();
+    this.lastRxMs = Date.now();
     this.sendPing();
     this.pingTimer = setInterval(() => {
       this.sendPing();
     }, 2000);
 
     this.statsTimer = setInterval(() => {
+      if (this.activeWs && !this.closed && this.lastRxMs > 0 && Date.now() - this.lastRxMs > 12000) {
+        this.callbacks.onLog('心跳超时 (12s 无数据)，准备重连...');
+        this.handleUnexpectedDrop('连接心跳超时');
+        return;
+      }
       this.callbacks.onTelemetry({
         rttMs: this.rttMs,
         fps: this.framesInWindow,
@@ -1131,6 +1203,7 @@ export class RemoteClient {
       clearInterval(this.statsTimer);
       this.statsTimer = -1;
     }
+    this.lastRxMs = 0;
   }
 
   private sendPing(): void {
@@ -1400,7 +1473,7 @@ export class RemoteClient {
   }
 
   requestKeyFrame(): void {
-    if (this.codecMode === 'h264') {
+    if (this.codecMode === 'h264' || this.codecMode === 'hevc') {
       const msg: OutMsgForceKey = { type: MsgType.SCREEN_CONFIG, forceKey: true };
       this.sendJson(msg);
     } else {

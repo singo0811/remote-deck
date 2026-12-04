@@ -378,7 +378,7 @@ export function RemoteCanvas({
     const { dx, dy } = relAccumRef.current;
     if (dx !== 0 || dy !== 0) {
       relAccumRef.current = { dx: 0, dy: 0 };
-      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move_rel', dx, dy });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move_rel', dx, dy });
     }
   };
 
@@ -403,7 +403,7 @@ export function RemoteCanvas({
     if (elapsed >= 12) {
       clearPendingMouseMove();
       lastMoveSentRef.current = now;
-      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: pos.x, y: pos.y });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: pos.x, y: pos.y });
       return;
     }
     pendingMoveRef.current = pos;
@@ -414,7 +414,7 @@ export function RemoteCanvas({
         pendingMoveRef.current = null;
         if (latest) {
           lastMoveSentRef.current = performance.now();
-          transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: latest.x, y: latest.y });
+          transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: latest.x, y: latest.y });
         }
       }, Math.max(1, Math.ceil(12 - elapsed)));
     }
@@ -427,12 +427,12 @@ export function RemoteCanvas({
     clearPendingMouseMove();
     if (document.pointerLockElement === canvasRef.current) {
       flushPendingRelMove();
-      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: buttonName(e.button) });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: buttonName(e.button) });
       return;
     }
     focusIme(false);
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
-    transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', x, y, button: buttonName(e.button) });
+    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', x, y, button: buttonName(e.button) });
   };
 
   const handleMouseUp = (e) => {
@@ -440,11 +440,11 @@ export function RemoteCanvas({
     clearPendingMouseMove();
     if (document.pointerLockElement === canvasRef.current) {
       flushPendingRelMove();
-      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: buttonName(e.button) });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: buttonName(e.button) });
       return;
     }
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
-    transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: buttonName(e.button) });
+    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: buttonName(e.button) });
   };
 
   const handleWheel = (e) => {
@@ -462,7 +462,7 @@ export function RemoteCanvas({
     if (!canControl) return;
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
     const deltaY = Math.max(-240, Math.min(240, Math.round(-e.deltaY)));
-    transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', x, y, deltaY });
+    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', x, y, deltaY });
   };
 
   // Desktop keyboard handler
@@ -471,7 +471,7 @@ export function RemoteCanvas({
     const vk = eventToVk(e);
     if (!vk) return;
     e.preventDefault();
-    transport.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code: e.code });
+    transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code: e.code });
   };
 
   const handleKeyUp = (e) => {
@@ -479,7 +479,7 @@ export function RemoteCanvas({
     const vk = eventToVk(e);
     if (!vk) return;
     e.preventDefault();
-    transport.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code: e.code });
+    transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code: e.code });
   };
 
   // Touch helpers & handlers (Direct Touch default + Pointer/Trackpad + Focal Pinch Zoom)
@@ -565,7 +565,7 @@ export function RemoteCanvas({
       wheelPendingRef.current = 0;
       const delta = Math.max(-240, Math.min(240, Math.round(px * 3)));
       if (delta !== 0) {
-        transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', deltaY: delta });
+        transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', deltaY: delta });
       }
     }, 12);
   };
@@ -597,7 +597,7 @@ export function RemoteCanvas({
       clearLongTimer();
       const prev = gestureRef.current;
       if (prev?.buttonDown) {
-        transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
+        transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
       }
       const [a, b] = touches;
       const dist = Math.max(10, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY));
@@ -657,10 +657,10 @@ export function RemoteCanvas({
             const { x, y } = clientToNormalized(g.startX, g.startY);
             virtualCursorRef.current = { x, y };
             setCursorUi({ x, y });
-            transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'right' });
+            transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'right' });
             showRippleAtClient(g.startX, g.startY, '#A78BFA');
           } else {
-            transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' });
+            transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' });
             showRippleAtCursor('#A78BFA');
           }
         }, 420);
@@ -732,9 +732,9 @@ export function RemoteCanvas({
             const { x, y } = clientToNormalized(g.startX, g.startY);
             virtualCursorRef.current = { x, y };
             setCursorUi({ x, y });
-            transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', x, y, button: 'left' });
+            transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', x, y, button: 'left' });
           } else {
-            transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: 'left' });
+            transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: 'left' });
           }
         }
       }
@@ -749,11 +749,11 @@ export function RemoteCanvas({
           const now = performance.now();
           if (now - lastMoveSentRef.current >= 16) {
             lastMoveSentRef.current = now;
-            transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x, y });
+            transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x, y });
           }
         } else {
           const gain = 1.5;
-          transport.sendJson({
+          transport?.sendJson({
             type: MSG.INPUT_MOUSE,
             action: 'move_rel',
             dx: Math.round(dx * gain),
@@ -779,7 +779,7 @@ export function RemoteCanvas({
         }
       } else {
         const gain = 1.55;
-        transport.sendJson({
+        transport?.sendJson({
           type: MSG.INPUT_MOUSE,
           action: 'move_rel',
           dx: Math.round(dx * gain),
@@ -807,10 +807,10 @@ export function RemoteCanvas({
       if (!g.moved && Date.now() - g.startAt < 320) {
         if (touchMode === 'direct') {
           const { x, y } = clientToNormalized(g.lastMidX, g.lastMidY);
-          transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'right' });
+          transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'right' });
           showRippleAtClient(g.lastMidX, g.lastMidY, '#A78BFA');
         } else {
-          transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' });
+          transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' });
           showRippleAtCursor('#A78BFA');
         }
         g.moved = true;
@@ -823,7 +823,7 @@ export function RemoteCanvas({
 
     clearLongTimer();
     if (g.buttonDown) {
-      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
       if (dragLock) setDragLock(false);
       gestureRef.current = null;
       return;
@@ -833,10 +833,10 @@ export function RemoteCanvas({
       if (!g.moved && Date.now() - g.startAt < 320) {
         if (touchMode === 'direct') {
           const { x, y } = clientToNormalized(g.lastMidX, g.lastMidY);
-          transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'right' });
+          transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'right' });
           showRippleAtClient(g.lastMidX, g.lastMidY, '#A78BFA');
         } else {
-          transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' });
+          transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' });
           showRippleAtCursor('#A78BFA');
         }
       }
@@ -850,10 +850,10 @@ export function RemoteCanvas({
         const { x, y } = clientToNormalized(g.startX, g.startY);
         virtualCursorRef.current = { x, y };
         setCursorUi({ x, y });
-        transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'left' });
+        transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', x, y, button: 'left' });
         showRippleAtClient(g.startX, g.startY, '#3B82F6');
       } else {
-        transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'left' });
+        transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'left' });
         showRippleAtCursor('#3B82F6');
       }
       gestureRef.current = { lastTapAt: now, lastTapX: g.startX, lastTapY: g.startY };
@@ -866,7 +866,7 @@ export function RemoteCanvas({
   const handleTouchCancel = () => {
     clearLongTimer();
     if (gestureRef.current?.buttonDown) {
-      transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
       if (dragLock) setDragLock(false);
     }
     gestureRef.current = null;
@@ -880,7 +880,7 @@ export function RemoteCanvas({
       shift: Boolean(mods.shift || stickyMods.shift),
       meta: Boolean(mods.meta || stickyMods.meta),
     };
-    transport.sendJson({ type: MSG.INPUT_HOTKEY, vk, mods: merged });
+    transport?.sendJson({ type: MSG.INPUT_HOTKEY, vk, mods: merged });
     if (stickyMods.ctrl || stickyMods.alt || stickyMods.shift || stickyMods.meta) {
       setStickyMods({ ctrl: false, alt: false, shift: false, meta: false });
     }
@@ -933,7 +933,7 @@ export function RemoteCanvas({
     const text = el.value;
     if (!text) return;
     el.value = '';
-    transport.sendJson({ type: MSG.INPUT_TEXT, text });
+    transport?.sendJson({ type: MSG.INPUT_TEXT, text });
   };
 
   const handleImeKeyDown = (e) => {
@@ -943,7 +943,7 @@ export function RemoteCanvas({
     const specialVk = SPECIAL_KEY_VK[e.key];
     if (specialVk && !hasMod) {
       e.preventDefault();
-      transport.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: specialVk });
+      transport?.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: specialVk });
       return;
     }
     if (hasMod) {
@@ -958,7 +958,7 @@ export function RemoteCanvas({
   const sendTextToHost = (e) => {
     e.preventDefault();
     if (!canControl || !textInput) return;
-    transport.sendJson({ type: MSG.INPUT_TEXT, text: textInput });
+    transport?.sendJson({ type: MSG.INPUT_TEXT, text: textInput });
     setTextInput('');
     onNotify?.('已发送文本到远端光标');
   };
@@ -1205,7 +1205,7 @@ export function RemoteCanvas({
                 <button
                   type="button"
                   className="dock-btn"
-                  onClick={() => transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' })}
+                  onClick={() => transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' })}
                 >
                   右键
                 </button>
@@ -1348,7 +1348,7 @@ export function RemoteCanvas({
             <button
               type="button"
               className="dock-btn"
-              onClick={() => transport.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' })}
+              onClick={() => transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'click', button: 'right' })}
             >
               右键
             </button>

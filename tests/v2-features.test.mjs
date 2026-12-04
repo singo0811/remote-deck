@@ -12,7 +12,7 @@ import {
   computeChallengeProof,
   normalizeMacAddress,
 } from '../packages/shared/src/index.mjs';
-import { HostAgent } from '../packages/host-agent/src/agent.mjs';
+import { HostAgent, FileService } from '../packages/host-agent/src/agent.mjs';
 import { classifyPhoneStreamError, connectPhoneH264Stream } from '../packages/host-agent/src/phone-bridge.mjs';
 import { createRelayServer } from '../packages/relay-server/src/server.mjs';
 import { RemoteTransport } from '../apps/web/src/lib/transport.js';
@@ -581,6 +581,112 @@ test('HostAgent static server handles case-mismatched webDistDir with no-store h
       const backslashRes = await fetchRaw('/%5c..%5csecret.txt');
       assert.equal(backslashRes.status, 403);
       assert.equal(backslashRes.body.includes('top-secret'), false);
+    }
+  } finally {
+    await agent.stop();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('HostAgent omits pin across CORS/tunnel, fixes tunnel endpoint, isolates unauth WS, and hardens FileService', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-sec-test-'));
+  const allowedDir = path.join(tmpRoot, 'allowed');
+  const outsideDir = path.join(tmpRoot, 'outside');
+  await fs.mkdir(allowedDir, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(allowedDir, 'ok.txt'), 'ok-data', 'utf8');
+  await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'secret-data', 'utf8');
+
+  const agent = new HostAgent({
+    lanPort: 0,
+    lanHost: '127.0.0.1',
+    discoveryPort: 0,
+    deviceId: 'RD-7777-8888',
+    pin: 'PIN77889',
+    deviceName: 'SecHost',
+    allowedRoots: [allowedDir],
+    configPath: path.join(tmpRoot, 'identity.json'),
+    nativeBridge: new MockNativeBridge(),
+  });
+
+  try {
+    const status = await agent.start();
+    const base = `http://127.0.0.1:${status.lanPort}`;
+
+    // Cross-origin GET /api/info omits pin and withholds ACA-Origin
+    const crossInfoRes = await fetch(`${base}/api/info`, { headers: { Origin: 'https://evil.example' } });
+    assert.equal(crossInfoRes.status, 200);
+    assert.equal(crossInfoRes.headers.get('access-control-allow-origin'), null);
+    const crossInfo = await crossInfoRes.json();
+    assert.equal('pin' in crossInfo, false);
+
+    // Reverse-proxy / Cloudflare Tunnel header omits pin on /api/info and blocks POST /api/host/*
+    const cfInfo = await (await fetch(`${base}/api/info`, { headers: { 'cf-ray': 'abc-ray' } })).json();
+    assert.equal('pin' in cfInfo, false);
+
+    const cfHostPost = await fetch(`${base}/api/host/security`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-ray': 'abc-ray' },
+      body: JSON.stringify({ requireApproval: true }),
+    });
+    assert.equal(cfHostPost.status, 403);
+
+    // Simple-request text/plain CSRF blocked
+    const csrfPost = await fetch(`${base}/api/host/security`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ requireApproval: true }),
+    });
+    assert.equal(csrfPost.status, 403);
+
+    // POST /api/host/tunnel disabling quick tunnel no longer throws synchronous .catch TypeError
+    const tunPost = await fetch(`${base}/api/host/tunnel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(tunPost.status, 200);
+    const tunJson = await tunPost.json();
+    assert.equal(tunJson.ok, true);
+
+    // Unauthenticated WS does not increment activeSessions or receive host chat messages
+    const unauthWs = new WebSocket(`ws://127.0.0.1:${status.lanPort}/ws`);
+    const unauthMsgs = [];
+    await new Promise((resolve) => unauthWs.once('open', resolve));
+    unauthWs.on('message', (d, isBin) => {
+      if (!isBin) unauthMsgs.push(JSON.parse(d.toString('utf8')));
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(agent.getHostStatus().activeSessions, 0);
+    agent.sendHostChat('secret host chat');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(unauthMsgs.some((m) => m.type === MSG.CHAT_MESSAGE), false);
+    unauthWs.close();
+
+    // FileService rejects invalid/dot filenames safely and ignores symlinks/junctions in streamZip
+    const files = new FileService({ allowedRoots: [allowedDir] });
+    await assert.rejects(() => files.startUpload({ transferId: 'bad1', dirPath: allowedDir, fileName: '..' }));
+    if (process.platform === 'win32') {
+      await files.startUpload({ transferId: 'badwin', dirPath: allowedDir, fileName: 'bad*name?.txt' });
+      await new Promise((r) => setTimeout(r, 50));
+      await assert.rejects(() => files.finishUpload('badwin'));
+    }
+
+    let junctionCreated = false;
+    try {
+      await fs.symlink(outsideDir, path.join(allowedDir, 'escape-link'), process.platform === 'win32' ? 'junction' : 'dir');
+      junctionCreated = true;
+    } catch {}
+    const zipChunks = [];
+    const zipSummary = await files.streamZip([allowedDir], 'z1', async (_meta, chunk) => {
+      zipChunks.push(Buffer.from(chunk));
+      return true;
+    });
+    assert.equal(zipSummary.files, 1);
+    const zipText = Buffer.concat(zipChunks).toString('utf8');
+    assert.ok(zipText.includes('ok.txt'));
+    if (junctionCreated) {
+      assert.equal(zipText.includes('secret.txt'), false);
     }
   } finally {
     await agent.stop();

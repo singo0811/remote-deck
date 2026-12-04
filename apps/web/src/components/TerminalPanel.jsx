@@ -46,7 +46,7 @@ function defaultShellFor(platform) {
   return typeof navigator !== 'undefined' && navigator.userAgent.includes('Win') ? 'powershell' : 'bash';
 }
 
-export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick, remotePlatform = '' }) {
+export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyTick, remotePlatform = '' }) {
   const [termId] = useState(() => `term-${Math.random().toString(36).slice(2, 8)}`);
   const [shell, setShell] = useState(() => defaultShellFor(remotePlatform));
   const shellTouchedRef = useRef(false);
@@ -148,13 +148,13 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick, remotePl
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tier]);
 
-  // Re-open the shell once the terminal exists.
+  // Re-open the shell once the terminal exists and transport is authenticated.
   useEffect(() => {
     const term = termRef.current;
-    if (!term || openedRef.current) return undefined;
+    if (!term || openedRef.current || !transport || authSeq <= 0) return undefined;
     openedRef.current = true;
     setStatus('连接中');
-    transportRef.current?.sendJson({
+    transport.sendJson({
       type: MSG.PTY_OPEN,
       id: termIdRef.current,
       shell,
@@ -162,18 +162,18 @@ export function TerminalPanel({ tier, transport, ptyEventsRef, ptyTick, remotePl
       rows: term.rows || (tier === 'phone' ? 20 : 30),
     });
     return () => {
-      transportRef.current?.sendJson({ type: MSG.PTY_CLOSE, id: termIdRef.current });
+      openedRef.current = false;
+      transport.sendJson({ type: MSG.PTY_CLOSE, id: termIdRef.current });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [transport, authSeq]);
 
   // Stream PTY output into the terminal emulator (full ANSI/VT support).
   useEffect(() => {
     const events = ptyEventsRef.current || [];
     const term = termRef.current;
-    while (lastSeqRef.current < events.length) {
-      const ev = events[lastSeqRef.current];
-      lastSeqRef.current += 1;
+    if (!events.length) return;
+    for (const ev of events.splice(0)) {
       if (ev.id !== termIdRef.current) continue;
       if (ev.kind === 'opened') {
         setStatus('已连接');

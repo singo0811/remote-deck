@@ -67,6 +67,8 @@ export function SessionWorkspace({
   const [dropUploadProgress, setDropUploadProgress] = useState(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [recording, setRecording] = useState(false);
+  const [transportInst, setTransportInst] = useState(null);
+  const [authSeq, setAuthSeq] = useState(0);
 
   const recorderRef = useRef(null);
   const recordedChunksRef = useRef([]);
@@ -340,12 +342,23 @@ export function SessionWorkspace({
           });
         }
         if (audioEnabledRef.current && authInfo.permissions?.audio !== false) {
-          t.sendJson({ type: MSG.AUDIO_START });
+          RemoteAudioPlayer.supportedOpus()
+            .then((opusOk) => {
+              if (transportRef.current === t && !t.closed && audioEnabledRef.current) {
+                t.sendJson({ type: MSG.AUDIO_START, codec: opusOk ? 'opus' : 'ima_adpcm' });
+              }
+            })
+            .catch(() => {
+              if (transportRef.current === t && !t.closed && audioEnabledRef.current) {
+                t.sendJson({ type: MSG.AUDIO_START });
+              }
+            });
         }
         if (clipSyncRef.current && authInfo.permissions?.control !== false) {
           t.sendJson({ type: MSG.CLIPBOARD_WATCH, enabled: true });
         }
         maybeAutoCodec();
+        setAuthSeq((n) => n + 1);
       },
       onScreenFrame: (meta, jpegBytes) => {
         if (meta?.video || meta?.unchanged) {
@@ -405,7 +418,7 @@ export function SessionWorkspace({
           a.href = url;
           a.download = rec.fileName;
           a.click();
-          URL.revokeObjectURL(url);
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
           notify(`已下载: ${rec.fileName}`);
         }
       },
@@ -492,6 +505,7 @@ export function SessionWorkspace({
       },
     });
     transportRef.current = t;
+    setTransportInst(t);
 
     t.connect({
       mode: config.mode || 'auto',
@@ -517,6 +531,24 @@ export function SessionWorkspace({
         window.clearTimeout(thumbTimerRef.current);
         thumbTimerRef.current = 0;
       }
+      if (h264WatchdogRef.current) {
+        window.clearTimeout(h264WatchdogRef.current);
+        h264WatchdogRef.current = 0;
+      }
+      if (framePaintRafRef.current) {
+        window.cancelAnimationFrame(framePaintRafRef.current);
+        framePaintRafRef.current = 0;
+      }
+      dropUploadCancelRef.current = true;
+      if (dropUploadAckRef.current) {
+        try { dropUploadAckRef.current({ ok: false, error: '会话已关闭' }); } catch {}
+        dropUploadAckRef.current = null;
+      }
+      for (const resolveFn of dropRootsWaitersRef.current.splice(0)) {
+        try { resolveFn([]); } catch {}
+      }
+      downloadsRef.current.clear();
+      frameQueueRef.current = [];
       captureThumbnailNow(true);
       try {
         if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -524,6 +556,10 @@ export function SessionWorkspace({
         }
       } catch {}
       t.disconnect(true);
+      if (transportRef.current === t) {
+        transportRef.current = null;
+        setTransportInst(null);
+      }
       audioRef.current?.destroy();
       videoRef.current?.reset();
     };
@@ -704,7 +740,7 @@ export function SessionWorkspace({
           a.href = url;
           a.download = `RemoteDeck-${sessionInfo?.deviceId || 'record'}-${Date.now()}.webm`;
           a.click();
-          URL.revokeObjectURL(url);
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
           notify('已保存本地录屏 (.webm)');
         }
       };
@@ -939,7 +975,7 @@ export function SessionWorkspace({
             <RemoteCanvas
               tier={tier}
               isTouch={isTouch}
-              transport={transportRef.current}
+              transport={transportInst}
               frameRef={latestFrameRef}
               frameQueueRef={frameQueueRef}
               frameTick={frameTick}
@@ -968,7 +1004,8 @@ export function SessionWorkspace({
           <div style={{ width: '44%', minWidth: '320px', borderLeft: '1px solid var(--border)', display: 'flex' }}>
             <TerminalPanel
               tier={tier}
-              transport={transportRef.current}
+              transport={transportInst}
+              authSeq={authSeq}
               ptyEventsRef={ptyEventsRef}
               ptyTick={ptyTick}
               remotePlatform={sessionInfo?.platform}
@@ -980,7 +1017,8 @@ export function SessionWorkspace({
           <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
             <TerminalPanel
               tier={tier}
-              transport={transportRef.current}
+              transport={transportInst}
+              authSeq={authSeq}
               ptyEventsRef={ptyEventsRef}
               ptyTick={ptyTick}
               remotePlatform={sessionInfo?.platform}
@@ -992,7 +1030,8 @@ export function SessionWorkspace({
           <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
             <FilePanel
               tier={tier}
-              transport={transportRef.current}
+              transport={transportInst}
+              authSeq={authSeq}
               fsEventsRef={fsEventsRef}
               fsTick={fsTick}
               onNotify={notify}

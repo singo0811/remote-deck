@@ -44,6 +44,7 @@ function resolveInitialHotWeb() {
       active?.dir &&
       active?.version &&
       existsSync(path.join(active.dir, 'index.html')) &&
+      existsSync(path.join(active.dir, 'app.js')) &&
       compareSemver(active.version, appVersion) > 0 &&
       compareSemver(appVersion, active.minNativeVersion || appVersion) >= 0
     ) {
@@ -51,6 +52,18 @@ function resolveInitialHotWeb() {
     }
   } catch {}
   return { dir: bundledWebDistDir, version: appVersion };
+}
+
+async function rollbackHotWeb() {
+  try {
+    await fs.rm(path.join(hotWebBaseDir, 'active.json'), { force: true });
+  } catch {}
+  webDistDir = bundledWebDistDir;
+  if (agent) {
+    agent.setWebDistDir(bundledWebDistDir);
+  } else if (reusedHostStatus) {
+    await callReusedHost('hot-web', { dir: bundledWebDistDir }).catch(() => {});
+  }
 }
 
 const initialHotWeb = resolveInitialHotWeb();
@@ -97,12 +110,22 @@ if (gpuDisabledMode) {
   writeDesktopLog('[startup] software GPU mode active');
 }
 
-function triggerGpuFallbackRelaunch(reason) {
+let gpuFallbackTriggered = false;
+async function triggerGpuFallbackRelaunch(reason) {
   try {
     mkdirSync(path.dirname(gpuFallbackPath), { recursive: true });
     writeFileSync(gpuFallbackPath, JSON.stringify({ disableGpu: true, reason, ts: Date.now() }, null, 2), 'utf8');
   } catch {}
   writeDesktopLog(`[gpu-fallback] relaunching with --disable-gpu (${reason})`);
+  isQuitting = true;
+  quitFinalizing = true;
+  stopReusedStatusPolling();
+  syncPowerSaveBlocker(0);
+  const owned = agent;
+  agent = null;
+  if (owned) {
+    await owned.stop().catch(() => {});
+  }
   const nextArgs = process.argv.slice(1).filter((a) => a !== '--disable-gpu');
   nextArgs.push('--disable-gpu');
   app.relaunch({ args: nextArgs });
@@ -121,14 +144,13 @@ if (isHeadlessInstance || isSmokeTest) {
 }
 
 let gpuCrashCount = 0;
-let gpuFallbackTriggered = false;
 app.on('child-process-gone', (_ev, details) => {
   writeDesktopLog(`[child-process-gone] type=${details?.type} reason=${details?.reason} exitCode=${details?.exitCode}`);
   if (details?.type === 'GPU' && details?.reason !== 'clean-exit') {
     gpuCrashCount += 1;
     if (!gpuDisabledMode && !isSmokeTest && !isHeadlessInstance && gpuCrashCount >= 2 && !gpuFallbackTriggered) {
       gpuFallbackTriggered = true;
-      triggerGpuFallbackRelaunch(`child-gpu:${details.reason || 'unknown'}`);
+      void triggerGpuFallbackRelaunch(`child-gpu:${details.reason || 'unknown'}`);
     }
   }
 });
@@ -202,7 +224,37 @@ async function refreshReusedStatus(port) {
   } catch {}
 }
 let isQuitting = false;
+let quitFinalizing = false;
 let updater = null;
+
+function safeOpenExternal(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      shell.openExternal(parsed.toString());
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function stopOwnedAgentAndQuit(useExit = false) {
+  isQuitting = true;
+  quitFinalizing = true;
+  stopReusedStatusPolling();
+  syncPowerSaveBlocker(0);
+  if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+    sessionPillWindow.destroy();
+    sessionPillWindow = null;
+  }
+  const owned = agent;
+  agent = null;
+  if (owned) {
+    await owned.stop().catch(() => {});
+  }
+  if (useExit) app.exit(0);
+  else app.quit();
+}
 let notifiedReadyVersion = '';
 let settingsPath = '';
 let desktopSettings = {
@@ -554,8 +606,21 @@ async function loadSettings() {
 
 async function saveSettings() {
   if (!settingsPath) return;
-  await fs.mkdir(path.dirname(settingsPath), { recursive: true });
-  await fs.writeFile(settingsPath, JSON.stringify(desktopSettings, null, 2), 'utf8');
+  try {
+    await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+    await fs.writeFile(settingsPath, JSON.stringify(desktopSettings, null, 2), 'utf8');
+  } catch (err) {
+    if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+      const fallbackPath = path.join(app.getPath('userData'), 'settings.json');
+      if (settingsPath !== fallbackPath) {
+        settingsPath = fallbackPath;
+        await fs.mkdir(path.dirname(fallbackPath), { recursive: true });
+        await fs.writeFile(fallbackPath, JSON.stringify(desktopSettings, null, 2), 'utf8');
+        return;
+      }
+    }
+    throw err;
+  }
 }
 
 function syncSessionPill(status) {
@@ -811,54 +876,27 @@ async function startHostAgent() {
       },
       onApproveSession: async ({ channel }) => {
         if (isSmokeTest) return true;
-        const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+        const win = !isHeadlessInstance && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
         if (win) showMainWindow();
+        const boxOpts = {
+          type: 'question',
+          buttons: ['允许远程控制', '拒绝'],
+          defaultId: 0,
+          cancelId: 1,
+          title: 'RemoteDeck 连接请求',
+          message: '检测到新的远程设备请求控制本机',
+          detail: `连接方式: ${channel === 'webrtc' ? 'P2P 直连' : channel === 'relay' ? '外网中继' : '局域网直连'}`,
+          noLink: true,
+        };
         const result = await Promise.race([
-          dialog.showMessageBox(win, {
-            type: 'question',
-            buttons: ['允许远程控制', '拒绝'],
-            defaultId: 0,
-            cancelId: 1,
-            title: 'RemoteDeck 连接请求',
-            message: '检测到新的远程设备请求控制本机',
-            detail: `连接方式: ${channel === 'webrtc' ? 'P2P 直连' : channel === 'relay' ? '外网中继' : '局域网直连'}`,
-            noLink: true,
-          }),
+          win ? dialog.showMessageBox(win, boxOpts) : dialog.showMessageBox(boxOpts),
           new Promise((resolve) => setTimeout(() => resolve({ response: 1 }), 25000)),
         ]);
         return result.response === 0;
       },
     });
 
-  // The LAN port must stay stable: phones cache the host address and the tsnet
-  // tunnel forwards to it. A previous instance may still be releasing the port
-  // when the boot-service watchdog starts us, so retry before giving up.
-  if (preferredPort === 0) {
-    agent = makeAgent(0);
-    return await agent.start();
-  }
-
-  const retryDelays = [250, 500, 750, 1000, 1000, 1000, 1000, 1000];
-  let lastErr = null;
-  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-    const candidate = makeAgent(preferredPort);
-    try {
-      const status = await candidate.start();
-      agent = candidate;
-      return status;
-    } catch (err) {
-      lastErr = err;
-      await candidate.stop().catch(() => {});
-      if (!err || err.code !== 'EADDRINUSE') throw err;
-      const delay = retryDelays[attempt];
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-  }
-
-  // Still busy: if the occupant is another RemoteDeck host on this machine, run
-  // as a UI client of it instead of becoming an undiscoverable ghost host.
-  const other = await probeLocalHost(preferredPort);
-  if (other && other.deviceId) {
+  const enterReusedHost = async (other) => {
     console.warn(
       `[remote-deck] port ${preferredPort} is already served by RemoteDeck host ` +
         `${other.deviceId}; this instance will show its UI instead of starting a second agent.`,
@@ -876,6 +914,40 @@ async function startHostAgent() {
     }, 4000);
     reusedStatusTimer.unref?.();
     return reusedHostStatus;
+  };
+
+  // The LAN port must stay stable: phones cache the host address and the tsnet
+  // tunnel forwards to it. Probe immediately on EADDRINUSE so GUI windows
+  // launched while the boot service owns the port connect without stalling.
+  if (preferredPort === 0) {
+    agent = makeAgent(0);
+    return await agent.start();
+  }
+
+  const retryDelays = [250, 500, 750, 1000, 1000];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    const candidate = makeAgent(preferredPort);
+    try {
+      const status = await candidate.start();
+      agent = candidate;
+      return status;
+    } catch (err) {
+      lastErr = err;
+      await candidate.stop().catch(() => {});
+      if (!err || err.code !== 'EADDRINUSE') throw err;
+      const other = await probeLocalHost(preferredPort);
+      if (other && other.deviceId) {
+        return await enterReusedHost(other);
+      }
+      const delay = retryDelays[attempt];
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+
+  const other = await probeLocalHost(preferredPort);
+  if (other && other.deviceId) {
+    return await enterReusedHost(other);
   }
 
   console.warn(
@@ -941,17 +1013,28 @@ function registerIpc() {
     if (typeof cfg?.authKey === 'string') {
       desktopSettings.tsnetAuthKey = cfg.authKey.trim();
     }
-    agent?.setTsnetConfig({
-      enabled: desktopSettings.tsnetEnabled,
-      authKey: desktopSettings.tsnetAuthKey,
-    });
+    if (!agent && reusedHostStatus) {
+      await callReusedHost('tsnet', {
+        enabled: desktopSettings.tsnetEnabled,
+        authKey: desktopSettings.tsnetAuthKey,
+      });
+    } else {
+      agent?.setTsnetConfig({
+        enabled: desktopSettings.tsnetEnabled,
+        authKey: desktopSettings.tsnetAuthKey,
+      });
+    }
     await saveSettings();
     return currentStatus();
   });
   ipcMain.handle('rd:logout-tsnet', async () => {
     desktopSettings.tsnetEnabled = false;
     desktopSettings.tsnetAuthKey = '';
-    agent?.logoutTsnet();
+    if (!agent && reusedHostStatus) {
+      await callReusedHost('tsnet-logout', {});
+    } else {
+      agent?.logoutTsnet();
+    }
     await saveSettings();
     return currentStatus();
   });
@@ -1111,10 +1194,17 @@ function registerIpc() {
   ipcMain.handle('rd:set-tunnel-config', async (_ev, cfg) => {
     desktopSettings.tunnelToken = String(cfg?.token || '').trim();
     desktopSettings.tunnelHostname = String(cfg?.hostname || '').trim();
-    agent?.setTunnelConfig({
-      token: desktopSettings.tunnelToken,
-      hostname: desktopSettings.tunnelHostname,
-    });
+    if (!agent && reusedHostStatus) {
+      await callReusedHost('tunnel-config', {
+        token: desktopSettings.tunnelToken,
+        hostname: desktopSettings.tunnelHostname,
+      });
+    } else {
+      agent?.setTunnelConfig({
+        token: desktopSettings.tunnelToken,
+        hostname: desktopSettings.tunnelHostname,
+      });
+    }
     await saveSettings();
     return currentStatus();
   });
@@ -1125,12 +1215,7 @@ function registerIpc() {
   }));
   ipcMain.handle('rd:get-admin-autostart', () => {
     if (process.platform !== 'win32') return false;
-    try {
-      execFileSync('schtasks', ['/Query', '/TN', AUTOSTART_TASK], { stdio: 'ignore', windowsHide: true });
-      return true;
-    } catch {
-      return false;
-    }
+    return taskExists(AUTOSTART_TASK);
   });
   ipcMain.handle('rd:set-admin-autostart', async (_ev, enabled) => {
     if (process.platform !== 'win32') return false;
@@ -1162,12 +1247,7 @@ function registerIpc() {
           ]);
         }
       }
-      try {
-        execFileSync('schtasks', ['/Query', '/TN', AUTOSTART_TASK], { stdio: 'ignore', windowsHide: true });
-        return true;
-      } catch {
-        return false;
-      }
+      return taskExists(AUTOSTART_TASK);
     } catch {
       return false;
     }
@@ -1186,7 +1266,7 @@ function registerIpc() {
       installed: taskExists(BOOT_TASK) || running,
       running,
       mode,
-      elevated: Boolean(agent?.elevated),
+      elevated: Boolean(currentStatus()?.elevated),
       exeAvailable: Boolean(resolveSvcExe()),
     };
   });
@@ -1203,7 +1283,7 @@ function registerIpc() {
         JSON.stringify(
           {
             appPath: process.execPath,
-            args: mode === 'system' ? ['--secure-desktop'] : [],
+            args: mode === 'system' ? ['--secure-desktop'] : ['--headless'],
             restart: true,
             systemSession: mode === 'system',
           },
@@ -1213,34 +1293,58 @@ function registerIpc() {
         'utf8',
       );
 
-    const stagedSvcExe = path.join(p.dir, 'remote-deck-svc.exe');
-      let targetSvcExe = stagedSvcExe;
+      const stagedSvcExe = path.join(p.dir, 'remote-deck-svc.exe');
+      const sameSvcPath = path.resolve(svcExe).toLowerCase() === path.resolve(stagedSvcExe).toLowerCase();
+      let directCopied = false;
       try {
-        await fs.copyFile(svcExe, stagedSvcExe);
-      } catch {
-        try {
-          await fs.access(stagedSvcExe);
-        } catch {
-          targetSvcExe = svcExe;
+        try { execFileSync('schtasks', ['/End', '/TN', BOOT_TASK], { stdio: 'ignore', windowsHide: true }); } catch {}
+        try { execFileSync('taskkill', ['/IM', 'remote-deck-svc.exe', '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
+        if (!sameSvcPath) {
+          await fs.copyFile(svcExe, stagedSvcExe);
         }
-      }
+        directCopied = true;
+      } catch {}
 
-    const args = `--config "${p.config}"${mode === 'system' ? ' --system-session' : ''}`;
+      const targetSvcExe = directCopied || existsSync(stagedSvcExe) ? stagedSvcExe : svcExe;
+      const args = `--config "${p.config}"${mode === 'system' ? ' --system-session' : ''}`;
       const xml = bootTaskXml(targetSvcExe, args);
       const xmlPath = path.join(app.getPath('temp'), `remotedeck-boot-${Date.now()}.xml`);
       await fs.writeFile(xmlPath, Buffer.from(`\ufeff${xml}`, 'utf16le'));
       try {
-        try {
-          execFileSync('schtasks', ['/Create', '/TN', BOOT_TASK, '/XML', xmlPath, '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          execFileSync('schtasks', ['/Run', '/TN', BOOT_TASK], { stdio: 'ignore', windowsHide: true });
-        } catch {
-          await runElevatedBat([
+        let needElevated = true;
+        if (directCopied) {
+          try {
+            try {
+              execFileSync(
+                'icacls',
+                [stagedSvcExe, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '*S-1-5-32-544:(F)', '*S-1-5-32-545:(RX)'],
+                { stdio: 'ignore', windowsHide: true },
+              );
+            } catch {}
+            execFileSync('schtasks', ['/Create', '/TN', BOOT_TASK, '/XML', xmlPath, '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            execFileSync('schtasks', ['/Run', '/TN', BOOT_TASK], { stdio: 'ignore', windowsHide: true });
+            needElevated = false;
+          } catch {
+            needElevated = true;
+          }
+        }
+        if (needElevated) {
+          const cmds = [
+            `schtasks /End /TN "${BOOT_TASK}" || ver >nul`,
+            `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
+          ];
+          if (!sameSvcPath) {
+            cmds.push(`copy /Y "${svcExe}" "${stagedSvcExe}"`);
+          }
+          cmds.push(
+            `icacls "${stagedSvcExe}" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)"`,
             `schtasks /Create /TN "${BOOT_TASK}" /XML "${xmlPath}" /F`,
             `schtasks /Run /TN "${BOOT_TASK}"`,
-          ]);
+          );
+          await runElevatedBat(cmds);
         }
       } finally {
         await fs.rm(xmlPath, { force: true }).catch(() => {});
@@ -1303,8 +1407,7 @@ function registerIpc() {
   ipcMain.handle('rd:update-open-release', () => {
     const st = updater?.getState();
     const url = st?.downloadPageUrl || st?.releaseUrl || `https://github.com/${DEFAULT_GITHUB_REPO}/releases`;
-    shell.openExternal(url);
-    return true;
+    return safeOpenExternal(url);
   });
   ipcMain.handle('rd:update-set-auto', async (_ev, enabled) => {
     desktopSettings.autoUpdate = Boolean(enabled);
@@ -1312,18 +1415,20 @@ function registerIpc() {
     return updater ? updater.setAutoUpdate(desktopSettings.autoUpdate) : null;
   });
   ipcMain.handle('rd:relaunch-safe-gpu', async () => {
-    isQuitting = true;
-    stopReusedStatusPolling();
-    syncPowerSaveBlocker(0);
-    await agent?.stop().catch(() => {});
-    triggerGpuFallbackRelaunch('manual');
+    await triggerGpuFallbackRelaunch('manual');
     return true;
   });
 }
 
+app.on('window-all-closed', (e) => {
+  if (!isQuitting && !isSmokeTest) {
+    e.preventDefault();
+  }
+});
+
 if (gotLock) {
   app.on('second-instance', () => {
-    showMainWindow();
+    if (!isHeadlessInstance) showMainWindow();
   });
 
   app.whenReady().then(async () => {
@@ -1342,9 +1447,13 @@ if (gotLock) {
       return r.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws$/i, '');
     },
     onStateChange: (st) => broadcastUpdateState(st),
-    onHotWebApplied: ({ dir }) => {
+    onHotWebApplied: async ({ dir }) => {
       webDistDir = dir;
-      agent?.setWebDistDir(dir);
+      if (agent) {
+        agent.setWebDistDir(dir);
+      } else if (reusedHostStatus) {
+        await callReusedHost('hot-web', { dir });
+      }
     },
     onReloadForHotUpdate: () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1352,15 +1461,7 @@ if (gotLock) {
       }
     },
     onBeforeQuitForUpdate: async () => {
-      isQuitting = true;
-      stopReusedStatusPolling();
-      syncPowerSaveBlocker(0);
-      if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
-        sessionPillWindow.destroy();
-        sessionPillWindow = null;
-      }
-      await agent?.stop().catch(() => {});
-      app.quit();
+      await stopOwnedAgentAndQuit(false);
     },
   });
   registerIpc();
@@ -1372,6 +1473,10 @@ if (gotLock) {
     app.setAppUserModelId('com.remotedeck.desktop');
   }
   app.setName('RemoteDeck');
+
+  if (isHeadlessInstance && !isSmokeTest) {
+    return;
+  }
 
   const iconPath = path.join(__dirname, '..', 'assets', 'remotedeck.ico');
   const hasIco = existsSync(iconPath);
@@ -1391,7 +1496,7 @@ if (gotLock) {
     height: 820,
     minWidth: 380,
     minHeight: 560,
-    show: !isSmokeTest && !isHeadlessInstance,
+    show: !isSmokeTest,
     frame: process.platform !== 'win32',
     backgroundColor: '#f4f5f7',
     title: 'RemoteDeck',
@@ -1417,7 +1522,7 @@ if (gotLock) {
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    safeOpenExternal(url);
     return { action: 'deny' };
   });
 
@@ -1453,7 +1558,10 @@ if (gotLock) {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
     const safeTargetLit = JSON.stringify(targetUrl).replace(/</g, '\\u003c');
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RemoteDeck</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f4f5f7;color:#1f2329;font-family:"Microsoft YaHei UI",system-ui,sans-serif;padding:24px;box-sizing:border-box}.card{max-width:460px;width:100%;background:#fff;border-radius:12px;padding:24px;box-shadow:0 6px 24px rgba(15,23,42,.08)}h2{margin:0 0 8px;font-size:18px}p{margin:0 0 12px;font-size:13px;color:#64748b;line-height:1.6}pre{margin:0 0 16px;padding:10px;border-radius:8px;background:#f8fafc;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto}.row{display:flex;gap:10px;flex-wrap:wrap}button{padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;color:#1f2329;cursor:pointer;font-size:13px}button.primary{background:#2563eb;border-color:#2563eb;color:#fff}</style></head><body><div class="card"><h2>${esc(reasonTitle)}</h2><p>窗口页面未能正常显示，可尝试重新连接本地界面或关闭硬件加速后重启。</p><pre>${esc(detailText)}</pre><div class="row"><button class="primary" id="btn-retry">重新加载</button><button id="btn-gpu">关闭硬件加速并重启</button></div></div><script>document.getElementById('btn-retry').onclick=function(){location.href=${safeTargetLit};};var g=document.getElementById('btn-gpu');if(window.remoteDeckDesktop&&window.remoteDeckDesktop.relaunchSafeGpu){g.onclick=function(){window.remoteDeckDesktop.relaunchSafeGpu();};}else{g.style.display='none';}</script></body></html>`;
+    const dragBarHtml = process.platform === 'win32'
+      ? '<div class="titlebar"><span>RemoteDeck</span><button type="button" id="btn-win-close" title="关闭窗口">关闭</button></div>'
+      : '';
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RemoteDeck</title><style>body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:#f4f5f7;color:#1f2329;font-family:"Microsoft YaHei UI",system-ui,sans-serif;box-sizing:border-box}.titlebar{height:38px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;-webkit-app-region:drag;background:#e9edf3;font-size:13px;font-weight:600;user-select:none}.titlebar button{-webkit-app-region:no-drag;padding:4px 10px;font-size:12px}.wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}.card{max-width:460px;width:100%;background:#fff;border-radius:12px;padding:24px;box-shadow:0 6px 24px rgba(15,23,42,.08)}h2{margin:0 0 8px;font-size:18px}p{margin:0 0 12px;font-size:13px;color:#64748b;line-height:1.6}pre{margin:0 0 16px;padding:10px;border-radius:8px;background:#f8fafc;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto}.row{display:flex;gap:10px;flex-wrap:wrap}button{padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;color:#1f2329;cursor:pointer;font-size:13px}button.primary{background:#2563eb;border-color:#2563eb;color:#fff}</style></head><body>${dragBarHtml}<div class="wrap"><div class="card"><h2>${esc(reasonTitle)}</h2><p>窗口页面未能正常显示，可尝试重新连接本地界面或关闭硬件加速后重启。</p><pre>${esc(detailText)}</pre><div class="row"><button class="primary" id="btn-retry">重新加载</button><button id="btn-gpu">关闭硬件加速并重启</button></div></div></div><script>document.getElementById('btn-retry').onclick=function(){location.href=${safeTargetLit};};var c=document.getElementById('btn-win-close');if(c){c.onclick=function(){window.close();};}var g=document.getElementById('btn-gpu');if(window.remoteDeckDesktop&&window.remoteDeckDesktop.relaunchSafeGpu){g.onclick=function(){window.remoteDeckDesktop.relaunchSafeGpu();};}else{g.style.display='none';}</script></body></html>`;
     mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
   };
 
@@ -1492,10 +1600,7 @@ if (gotLock) {
     }
     if (!gpuDisabledMode && !isSmokeTest && !isHeadlessInstance && !gpuFallbackTriggered) {
       gpuFallbackTriggered = true;
-      isQuitting = true;
-      stopReusedStatusPolling();
-      syncPowerSaveBlocker(0);
-      triggerGpuFallbackRelaunch(`render-gone:${details?.reason || 'unknown'}`);
+      void triggerGpuFallbackRelaunch(`render-gone:${details?.reason || 'unknown'}`);
       return;
     }
     loadRecoveryPage('渲染进程异常退出', `原因: ${details?.reason || 'unknown'}`);
@@ -1516,8 +1621,23 @@ if (gotLock) {
             return { len, bootErr: window.__rdBootError || null, ready: document.readyState };
           })()`,
         );
+        if (probe && probe.len > 0) {
+          loadFailCount = 0;
+          renderCrashCount = 0;
+          blankDomRetried = false;
+          return;
+        }
         if (probe && probe.len === 0) {
           writeDesktopLog(`[blank-dom] root empty ready=${probe.ready} err=${probe.bootErr || 'none'}`);
+          if (webDistDir !== bundledWebDistDir) {
+            writeDesktopLog('[hot-web] blank DOM detected; rolling back to bundled Web UI');
+            await rollbackHotWeb();
+            try {
+              await mainWindow.webContents.session.clearCache();
+            } catch {}
+            mainWindow.webContents.reloadIgnoringCache();
+            return;
+          }
           if (!blankDomRetried) {
             blankDomRetried = true;
             try {
@@ -1568,9 +1688,7 @@ if (gotLock) {
       ])`,
     );
     console.log('SMOKE_TEST_OK:', JSON.stringify(check));
-    isQuitting = true;
-    await agent.stop();
-    app.quit();
+    await stopOwnedAgentAndQuit(false);
   }
   }).catch((err) => {
     const msg = err?.stack || err?.message || String(err);
@@ -1589,7 +1707,7 @@ if (gotLock) {
   });
 }
 
-app.on('before-quit', async () => {
+app.on('before-quit', (e) => {
   isQuitting = true;
   stopReusedStatusPolling();
   syncPowerSaveBlocker(0);
@@ -1597,7 +1715,8 @@ app.on('before-quit', async () => {
     sessionPillWindow.destroy();
     sessionPillWindow = null;
   }
-  if (agent) {
-    await agent.stop().catch(() => {});
+  if (agent && !quitFinalizing) {
+    e.preventDefault();
+    void stopOwnedAgentAndQuit(true);
   }
 });

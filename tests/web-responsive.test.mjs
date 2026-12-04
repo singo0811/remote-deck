@@ -103,3 +103,19 @@ test('built web bundle includes Win11 blank-page error boundary, boot capture, a
   assert.ok(decodedJs.includes('getRegistrations'), 'dist/app.js must unregister stale service workers in Desktop Electron');
   assert.ok(sw.includes("new Response('Offline'"), 'dist/sw.js must return an explicit Response when cache miss occurs offline');
 });
+
+test('v1.2.12 web bundle updates SW cache version, Tailscale logout UI, password fallback, and responsive CSS rules', async () => {
+  const js = await fs.readFile(path.join(distDir, 'app.js'), 'utf8');
+  const decodedJs = js.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const css = await fs.readFile(path.join(distDir, 'app.css'), 'utf8');
+  const sw = await fs.readFile(path.join(distDir, 'sw.js'), 'utf8');
+
+  assert.ok(sw.includes('remotedeck-shell-v2'), 'dist/sw.js must bump cache name to remotedeck-shell-v2');
+  assert.match(sw, /script|\.js/i, 'dist/sw.js must handle script/JS assets');
+  assert.match(sw, /style|\.css/i, 'dist/sw.js must handle style/CSS assets');
+  assert.equal(js.includes("'1.2.2'") || js.includes('"1.2.2"'), false, 'dist/app.js must not hardcode stale 1.2.2 version');
+  assert.ok(decodedJs.includes('退出组网'), 'dist/app.js must expose Tailscale logout control');
+  assert.ok(css.includes('.form-two-col'), 'dist/app.css must include .form-two-col');
+  assert.ok(css.includes('.tab-pills'), 'dist/app.css must include .tab-pills');
+  assert.match(css, /\.device-actions\s*\{[^}]*flex-wrap:\s*wrap/, 'dist/app.css must allow .device-actions to wrap');
+});

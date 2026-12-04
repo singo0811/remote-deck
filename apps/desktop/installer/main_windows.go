@@ -346,20 +346,41 @@ func waitForPidExit(pid int) {
 	_, _ = syscall.WaitForSingleObject(h, 12000)
 }
 
+func buildAsyncRemoveCmd(dir string) *exec.Cmd {
+	cmd := exec.Command("cmd.exe")
+	cmd.Env = append(os.Environ(), "RD_RM_DIR="+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000,
+		CmdLine:       `cmd.exe /c "ping 127.0.0.1 -n 3 >nul & rd /s /q "%RD_RM_DIR%" >nul 2>&1 & if exist "%RD_RM_DIR%" (ping 127.0.0.1 -n 6 >nul & rd /s /q "%RD_RM_DIR%" >nul 2>&1)"`,
+	}
+	return cmd
+}
+
 func scheduleAsyncRemoveDir(dir string) {
 	if strings.TrimSpace(dir) == "" {
 		return
 	}
-	cmd := exec.Command(
-		"cmd.exe",
-		"/c",
-		fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & rd /s /q "%s" >nul 2>&1 & if exist "%s" (ping 127.0.0.1 -n 6 >nul & rd /s /q "%s" >nul 2>&1)`, dir, dir, dir),
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000,
-	}
+	cmd := buildAsyncRemoveCmd(dir)
 	_ = cmd.Start()
+}
+
+func isUnsafeOverwriteDir(dir string) bool {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, "RemoteDeck.exe")); err == nil {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, "resources", "app")); err == nil {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	return len(entries) > 0
 }
 
 func retireExistingDir(destDir string) bool {
@@ -752,8 +773,12 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 
 	if !opts.ExtractOnly {
 		report(83, "正在停止旧版本进程...")
+		_ = runHidden("schtasks", "/End", "/TN", "RemoteDeckBoot")
+		_ = runHidden("taskkill", "/IM", "remote-deck-svc.exe", "/T", "/F")
 		_ = runHidden("taskkill", "/IM", "RemoteDeck.exe", "/T", "/F")
 		_ = runHidden("taskkill", "/IM", "remote-native.exe", "/T", "/F")
+		_ = runHidden("taskkill", "/IM", "remote-tsnet.exe", "/T", "/F")
+		_ = runHidden("taskkill", "/IM", "cloudflared.exe", "/T", "/F")
 		time.Sleep(500 * time.Millisecond)
 	}
 
@@ -1162,6 +1187,10 @@ func runWithProgressUI(opts installOpts) error {
 				vol := filepath.VolumeName(chosen)
 				if chosen == "" || !filepath.IsAbs(chosen) || len(vol) < 2 || vol[1] != ':' {
 					showErrorDialog("安装目录无效", `请输入或选择有效的本地磁盘路径，例如 D:\RemoteDeck`)
+					return 0
+				}
+				if isUnsafeOverwriteDir(chosen) {
+					showErrorDialog("所选目录非空", `该文件夹已包含其他文件。请选择空文件夹或在路径末尾加上 \RemoteDeck`)
 					return 0
 				}
 				setWindowTextString(hwndEdit, chosen)

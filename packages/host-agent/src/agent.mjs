@@ -181,17 +181,29 @@ function makePinnedLookup(ip) {
 }
 
 /** Read a small JSON request body. */
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let raw = '';
+    let settled = false;
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk) => {
+      if (settled) return;
       raw += chunk;
-      if (raw.length > 1024 * 1024) {
+      if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        const err = new Error('body too large');
+        err.statusCode = 413;
+        settled = true;
         req.destroy();
-        reject(new Error('body too large'));
+        reject(err);
       }
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       if (!raw) {
         resolve({});
         return;
@@ -202,7 +214,12 @@ function readJsonBody(req) {
         reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        finishErr(new Error('request aborted'));
+      }
+    });
+    req.on('error', finishErr);
   });
 }
 
@@ -689,7 +706,7 @@ export class HostAgent {
     const lanEndpoints = this.getLanEndpoints();
     let activeSessions = 0;
     for (const s of this.sessions) {
-      if (!s.isSuperseded?.()) activeSessions += 1;
+      if (s.isAuthenticated?.() && !s.isSuperseded?.()) activeSessions += 1;
     }
     return {
       deviceId: this.deviceId,
@@ -777,7 +794,7 @@ export class HostAgent {
       ts: Date.now(),
     };
     for (const s of this.sessions) {
-      if (!s.isSuperseded?.() && s.transport.isOpen()) s.sendJson(payload);
+      if (s.isAuthenticated?.() && !s.isSuperseded?.() && s.transport.isOpen()) s.sendJson(payload);
     }
     return payload;
   }
@@ -970,8 +987,16 @@ export class HostAgent {
     this.relayUrl = cleanUrl;
     this.relaySecret = cleanSecret;
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.relayHedgeTimer);
     clearInterval(this.heartbeatTimer);
+    if (!this.relayUrl) {
+      clearInterval(this.relayWatchdog);
+    }
     this.relayConnected = false;
+    for (const sock of this.relaySockets || []) {
+      try { sock.terminate?.(); } catch {}
+    }
+    this.relaySockets?.clear?.();
     if (this.relayWs) {
       try {
         this.relayWs.close();
@@ -1154,7 +1179,14 @@ export class HostAgent {
       return;
     }
     const url = new URL(req.url || '/', 'http://localhost');
-    let relPath = decodeURIComponent(url.pathname);
+    let relPath = '/';
+    try {
+      relPath = decodeURIComponent(url.pathname);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
     if (relPath === '/') relPath = '/index.html';
     const baseDir = path.resolve(this.webDistDir);
     const resolved = path.resolve(baseDir, `.${relPath}`);
@@ -1191,287 +1223,354 @@ export class HostAgent {
   }
 
   async #startLanServer() {
+    const hasProxyHeaders = (req) =>
+      Boolean(
+        req.headers['cf-ray'] ||
+          req.headers['cf-connecting-ip'] ||
+          req.headers['x-forwarded-for'] ||
+          req.headers['forwarded'],
+      );
+    const isDirectLoopback = (req) => {
+      const remoteIp = req.socket?.remoteAddress || '';
+      const loopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+      return loopback && !hasProxyHeaders(req);
+    };
+    const isSameOriginBrowser = (req) => {
+      const origin = req.headers.origin;
+      if (!origin) return true;
+      try {
+        return new URL(origin).host === req.headers.host;
+      } catch {
+        return false;
+      }
+    };
+    const isJsonContentType = (req) =>
+      /^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || '').trim());
+    const isValidHttpPin = (candidate) => {
+      if (!this.pin && !this.permanentPin) return true;
+      const clean = String(candidate || '').trim();
+      const upper = clean.toUpperCase();
+      const tempOk =
+        (this.passwordMode === 'temp' || this.passwordMode === 'both') &&
+        Boolean(this.pin) &&
+        upper === this.pin.toUpperCase();
+      const permOk =
+        (this.passwordMode === 'permanent' || this.passwordMode === 'both') &&
+        Boolean(this.permanentPin) &&
+        (clean === this.permanentPin || upper === this.permanentPin.toUpperCase());
+      return tempOk || permOk;
+    };
+
     this.httpServer = http.createServer(async (req, res) => {
-      res.setHeader('access-control-allow-origin', '*');
-      res.setHeader('access-control-allow-methods', 'GET, OPTIONS');
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      const url = new URL(req.url || '/', 'http://localhost');
-      // Same gate the phone-control POST routes use: loopback (the packaged
-      // desktop window) is trusted, everything else must present the pairing
-      // PIN. /api/phones/frame returns a live screenshot of the mirrored phone,
-      // so leaving it open let any LAN peer — or any web page, since CORS is * —
-      // grab phone frames.
-      const isLoopbackIp = () => {
-        const remoteIp = req.socket?.remoteAddress || '';
-        return remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-      };
-      const allowPrivileged = () => {
-        if (isLoopbackIp() || !this.pin) return true;
-        const headerPin = String(req.headers['x-remotedeck-pin'] || '').trim().toUpperCase();
-        return headerPin === this.pin;
-      };
-      const forbid = () => {
-        res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
-      };
-      if (url.pathname === '/api/info' || url.pathname === '/api/health') {
-        const baseInfo = {
-          ok: true,
-          service: 'remote-deck-host',
-          deviceId: this.deviceId,
-          deviceName: this.deviceName,
-          platform: process.platform,
-          permissions: this.permissions,
-          displays: this.displays,
-          lanEndpoints: this.getLanEndpoints(),
-          tunnelUrl: this.tunnelUrl,
-          relayUrl: this.relayUrl,
-          relayConnected: Boolean(this.relayConnected),
-          relayState: this.relayWs ? this.relayWs.readyState : -1,
-          relayError: this.lastRelayError || '',
-          pin: this.pin,
-          passwordMode: this.passwordMode,
-          hasPermanentPin: Boolean(this.permanentPin),
-          mac: this.mac || '',
+      try {
+        const sameOrigin = isSameOriginBrowser(req);
+        if (req.headers.origin && sameOrigin) {
+          res.setHeader('access-control-allow-origin', req.headers.origin);
+          res.setHeader('vary', 'Origin');
+          res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+          res.setHeader('access-control-allow-headers', 'Content-Type, X-RemoteDeck-Pin');
+        }
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const url = new URL(req.url || '/', 'http://localhost');
+        const directLoopback = isDirectLoopback(req);
+        const allowPrivileged = () => {
+          if (directLoopback && sameOrigin) return true;
+          return isValidHttpPin(req.headers['x-remotedeck-pin']);
         };
-        const payload = isLoopbackIp() ? { ...this.getHostStatus(), ...baseInfo } : baseInfo;
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(payload));
-        return;
-      }
-      // Control plane for a second, window-only instance on the same machine:
-      // it has no agent of its own, so it drives the host that owns the port.
-      if (url.pathname.startsWith('/api/host/') && req.method === 'POST') {
-        const body = await readJsonBody(req).catch(() => ({}));
-        // Loopback only: this is the desktop UI of the same user session.
-        const peer = req.socket?.remoteAddress || '';
-        if (!/^(127\.|::1$|::ffff:127\.)/.test(peer)) return forbid();
-        if (url.pathname === '/api/host/permissions') {
-          const next = this.setPermissions(body.permissions || {});
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, permissions: next }));
-          return;
-        }
-        if (url.pathname === '/api/host/pin') {
-          const pin = await this.regeneratePin();
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, pin }));
-          return;
-        }
-        if (url.pathname === '/api/host/security') {
-          if (typeof body.requireApproval === 'boolean') this.requireApproval = body.requireApproval;
-          if (typeof body.autoRotatePin === 'boolean') this.autoRotatePin = body.autoRotatePin;
-          if (body.deviceName !== undefined) await this.setDeviceName(body.deviceName);
-          if (body.permanentPassword !== undefined || body.passwordMode !== undefined) {
-            await this.setPermanentPassword(body.permanentPassword, body.passwordMode);
-          } else {
-            this.#notifyStatus();
-          }
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, status: this.getHostStatus() }));
-          return;
-        }
-        if (url.pathname === '/api/host/chat') {
-          const payload = this.sendHostChat(body.text, body.sender);
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: Boolean(payload), message: payload }));
-          return;
-        }
-        if (url.pathname === '/api/host/disconnect-all') {
-          const out = this.disconnectAllSessions();
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(out));
-          return;
-        }
-        if (url.pathname === '/api/host/wol') {
-          try {
-            const out = await this.sendWakeOnLan(body.mac, body.broadcast, body.port);
-            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify(out));
-          } catch (err) {
-            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: err?.message || 'Wake-on-LAN failed' }));
-          }
-          return;
-        }
-        if (url.pathname === '/api/host/relay') {
-          this.relayUrl = String(body.relayUrl || '');
-          this.relaySecret = String(body.relaySecret || '');
-          this.#connectRelay();
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, relayUrl: this.relayUrl }));
-          return;
-        }
-        if (url.pathname === '/api/host/tunnel') {
-          const enabled = Boolean(body.enabled);
-          await this.setQuickTunnel(enabled).catch(() => {});
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, tunnelUrl: this.tunnelUrl }));
-          return;
-        }
-        if (url.pathname === '/api/host/privacy') {
-          try {
-            await this.setPrivacy(Boolean(body.enabled));
-            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: true, status: this.getHostStatus() }));
-          } catch (err) {
-            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: err?.message || '隐私黑屏开关失败', status: this.getHostStatus() }));
-          }
-          return;
-        }
-        res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'Unknown host action' }));
-        return;
-      }
-      if (url.pathname === '/api/devices') {
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({
-          service: 'remote-deck-host',
-          devices: [{
+        const forbid = () => {
+          res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+        };
+        if (url.pathname === '/api/info' || url.pathname === '/api/health') {
+          const baseInfo = {
+            ok: true,
+            service: 'remote-deck-host',
             deviceId: this.deviceId,
             deviceName: this.deviceName,
             platform: process.platform,
+            permissions: this.permissions,
             displays: this.displays,
             lanEndpoints: this.getLanEndpoints(),
             tunnelUrl: this.tunnelUrl,
+            relayUrl: this.relayUrl,
+            relayConnected: Boolean(this.relayConnected),
+            relayState: this.relayWs ? this.relayWs.readyState : -1,
+            relayError: this.lastRelayError || '',
+            passwordMode: this.passwordMode,
+            hasPermanentPin: Boolean(this.permanentPin),
             mac: this.mac || '',
-            online: true,
-          }],
-        }));
-        return;
-      }
-      if (url.pathname === '/api/lan-devices') {
-        // This endpoint makes the host actively scan the LAN, so it must not be
-        // usable as a free "scan my network" service by any random web page the
-        // operator happens to visit: browsers can only read the reply when CORS
-        // allows it, so omit that header for foreign origins. Native clients
-        // (phone app, CLI, MCP) are unaffected because CORS does not apply.
-        const origin = req.headers.origin;
-        if (origin) {
-          let sameOrigin = false;
+          };
+          const payload = directLoopback && sameOrigin ? { ...this.getHostStatus(), ...baseInfo, pin: this.pin } : baseInfo;
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(payload));
+          return;
+        }
+        // Control plane for a second, window-only instance on the same machine:
+        // it has no agent of its own, so it drives the host that owns the port.
+        if (url.pathname.startsWith('/api/host/') && req.method === 'POST') {
+          if (!directLoopback || !sameOrigin || !isJsonContentType(req)) return forbid();
+          let body = {};
           try {
-            sameOrigin = new URL(origin).host === req.headers.host;
-          } catch {}
-          if (!sameOrigin) {
-            res.removeHeader('access-control-allow-origin');
+            body = await readJsonBody(req, 64 * 1024);
+          } catch (err) {
+            const status = err?.statusCode === 413 ? 413 : 400;
+            res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'Invalid JSON' }));
+            return;
           }
-        }
-        const now = Date.now();
-        if (now - (this.lastLanScanAt || 0) < 3000) {
-          res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: '扫描过于频繁，请稍后再试' }));
+          if (url.pathname === '/api/host/permissions') {
+            const next = this.setPermissions(body.permissions || {});
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, permissions: next }));
+            return;
+          }
+          if (url.pathname === '/api/host/pin') {
+            const pin = await this.regeneratePin();
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, pin }));
+            return;
+          }
+          if (url.pathname === '/api/host/security') {
+            if (typeof body.requireApproval === 'boolean') this.requireApproval = body.requireApproval;
+            if (typeof body.autoRotatePin === 'boolean') this.autoRotatePin = body.autoRotatePin;
+            if (body.deviceName !== undefined) await this.setDeviceName(body.deviceName);
+            if (body.permanentPassword !== undefined || body.passwordMode !== undefined) {
+              await this.setPermanentPassword(body.permanentPassword, body.passwordMode);
+            } else {
+              this.#notifyStatus();
+            }
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, status: this.getHostStatus() }));
+            return;
+          }
+          if (url.pathname === '/api/host/chat') {
+            const payload = this.sendHostChat(body.text, body.sender);
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: Boolean(payload), message: payload }));
+            return;
+          }
+          if (url.pathname === '/api/host/disconnect-all') {
+            const out = this.disconnectAllSessions();
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(out));
+            return;
+          }
+          if (url.pathname === '/api/host/wol') {
+            try {
+              const out = await this.sendWakeOnLan(body.mac, body.broadcast, body.port);
+              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify(out));
+            } catch (err) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: err?.message || 'Wake-on-LAN failed' }));
+            }
+            return;
+          }
+          if (url.pathname === '/api/host/relay') {
+            this.setRelayConfig({
+              relayUrl: String(body.relayUrl || ''),
+              relaySecret: String(body.relaySecret || ''),
+            });
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, relayUrl: this.relayUrl }));
+            return;
+          }
+          if (url.pathname === '/api/host/tunnel') {
+            const enabled = Boolean(body.enabled);
+            this.setQuickTunnel(enabled);
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, tunnelUrl: this.tunnelUrl }));
+            return;
+          }
+          if (url.pathname === '/api/host/tsnet') {
+            const st = this.setTsnetConfig({
+              enabled: body.enabled,
+              authKey: body.authKey,
+            });
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, tsnet: st }));
+            return;
+          }
+          if (url.pathname === '/api/host/tsnet-logout') {
+            const st = this.logoutTsnet();
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, tsnet: st }));
+            return;
+          }
+          if (url.pathname === '/api/host/tunnel-config') {
+            const out = this.setTunnelConfig({
+              token: body.token,
+              hostname: body.hostname,
+            });
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, ...out }));
+            return;
+          }
+          if (url.pathname === '/api/host/hot-web') {
+            const nextDir = String(body.dir || '').trim();
+            if (!nextDir) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Missing dir' }));
+              return;
+            }
+            const resolvedDir = path.resolve(nextDir);
+            const stHtml = await fs.stat(path.join(resolvedDir, 'index.html')).catch(() => null);
+            const stJs = await fs.stat(path.join(resolvedDir, 'app.js')).catch(() => null);
+            if (!stHtml?.isFile() || !stJs?.isFile()) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Invalid hot-web bundle dir' }));
+              return;
+            }
+            this.setWebDistDir(resolvedDir);
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, dir: this.webDistDir }));
+            return;
+          }
+          if (url.pathname === '/api/host/privacy') {
+            try {
+              await this.setPrivacy(Boolean(body.enabled));
+              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: true, status: this.getHostStatus() }));
+            } catch (err) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: err?.message || '隐私黑屏开关失败', status: this.getHostStatus() }));
+            }
+            return;
+          }
+          res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Unknown host action' }));
           return;
         }
-        this.lastLanScanAt = now;
-        const peers = await this.discoverOtherLanDevices(750);
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({
-          service: 'remote-deck-host',
-          devices: peers,
-        }));
-        return;
-      }
-      if (url.pathname === '/api/phones' && req.method === 'GET') {
-        if (!allowPrivileged()) { forbid(); return; }
-        const devices = await listConnectedPhones();
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, devices }));
-        return;
-      }
-      if (url.pathname === '/api/phones/frame' && req.method === 'GET') {
-        if (!allowPrivileged()) { forbid(); return; }
-        try {
-          const serial = url.searchParams.get('serial') || '';
-          const frame = await capturePhoneFrame(serial);
-          res.writeHead(200, {
-            'content-type': 'image/jpeg',
-            'cache-control': 'no-store',
-            'x-phone-width': String(frame.width || 0),
-            'x-phone-height': String(frame.height || 0),
-          });
-          res.end(frame.buffer);
-        } catch (err) {
-          res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: err?.message || 'capture failed' }));
-        }
-        return;
-      }
-      if (url.pathname === '/api/phones/connect' && req.method === 'POST') {
-        const remoteIp = req.socket?.remoteAddress || '';
-        const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-        const headerPin = String(req.headers['x-remotedeck-pin'] || '').trim().toUpperCase();
-        if (!isLoopback && this.pin && headerPin !== this.pin) {
-          res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+        if (url.pathname === '/api/devices') {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            service: 'remote-deck-host',
+            devices: [{
+              deviceId: this.deviceId,
+              deviceName: this.deviceName,
+              platform: process.platform,
+              displays: this.displays,
+              lanEndpoints: this.getLanEndpoints(),
+              tunnelUrl: this.tunnelUrl,
+              mac: this.mac || '',
+              online: true,
+            }],
+          }));
           return;
         }
-        const chunks = [];
-        for await (const ch of req) chunks.push(ch);
-        let body = {};
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        } catch {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
+        if (url.pathname === '/api/lan-devices') {
+          const now = Date.now();
+          if (now - (this.lastLanScanAt || 0) < 3000) {
+            res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '扫描过于频繁，请稍后再试' }));
+            return;
+          }
+          this.lastLanScanAt = now;
+          const peers = await this.discoverOtherLanDevices(750);
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            service: 'remote-deck-host',
+            devices: peers,
+          }));
           return;
         }
-        try {
-          const result = await connectWirelessPhone(body.target || '');
+        if (url.pathname === '/api/phones' && req.method === 'GET') {
+          if (!allowPrivileged()) { forbid(); return; }
           const devices = await listConnectedPhones();
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ...result, devices }));
-        } catch (err) {
-          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: err?.message || 'wireless connect failed' }));
-        }
-        return;
-      }
-      if (url.pathname === '/api/phones/input' && req.method === 'POST') {
-        const remoteIp = req.socket?.remoteAddress || '';
-        const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-        const headerPin = String(req.headers['x-remotedeck-pin'] || '').trim().toUpperCase();
-        if (!isLoopback && this.pin && headerPin !== this.pin) {
-          res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+          res.end(JSON.stringify({ ok: true, devices }));
           return;
         }
-        const chunks = [];
-        for await (const ch of req) chunks.push(ch);
-        let body = {};
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        } catch {
+        if (url.pathname === '/api/phones/frame' && req.method === 'GET') {
+          if (!allowPrivileged()) { forbid(); return; }
+          try {
+            const serial = url.searchParams.get('serial') || '';
+            const frame = await capturePhoneFrame(serial);
+            res.writeHead(200, {
+              'content-type': 'image/jpeg',
+              'cache-control': 'no-store',
+              'x-phone-width': String(frame.width || 0),
+              'x-phone-height': String(frame.height || 0),
+            });
+            res.end(frame.buffer);
+          } catch (err) {
+            res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'capture failed' }));
+          }
+          return;
+        }
+        if (url.pathname === '/api/phones/connect' && req.method === 'POST') {
+          if (!allowPrivileged() || !isJsonContentType(req)) { forbid(); return; }
+          let body = {};
+          try {
+            body = await readJsonBody(req, 64 * 1024);
+          } catch (err) {
+            const status = err?.statusCode === 413 ? 413 : 400;
+            res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'Invalid JSON' }));
+            return;
+          }
+          try {
+            const result = await connectWirelessPhone(body.target || '');
+            const devices = await listConnectedPhones();
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ...result, devices }));
+          } catch (err) {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'wireless connect failed' }));
+          }
+          return;
+        }
+        if (url.pathname === '/api/phones/input' && req.method === 'POST') {
+          if (!allowPrivileged() || !isJsonContentType(req)) { forbid(); return; }
+          let body = {};
+          try {
+            body = await readJsonBody(req, 64 * 1024);
+          } catch (err) {
+            const status = err?.statusCode === 413 ? 413 : 400;
+            res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'Invalid JSON' }));
+            return;
+          }
+          try {
+            const result = await sendPhoneInput(body.serial || '', body);
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(result));
+          } catch (err) {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'phone input failed' }));
+          }
+          return;
+        }
+        await this.#serveStatic(req, res);
+      } catch (err) {
+        if (!res.headersSent) {
           res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
-          return;
+          res.end(JSON.stringify({ ok: false, error: err?.message || 'Bad Request' }));
+        } else if (!res.writableEnded) {
+          res.destroy();
         }
-        try {
-          const result = await sendPhoneInput(body.serial || '', body);
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(result));
-        } catch (err) {
-          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: err?.message || 'phone input failed' }));
-        }
-        return;
       }
-      await this.#serveStatic(req, res);
     });
 
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
     this.httpServer.on('upgrade', (req, socket, head) => {
       socket.setNoDelay?.(true);
-      const url = new URL(req.url || '/', 'http://localhost');
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://localhost');
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (url.pathname === '/ws/phone-stream') {
-        const remoteIp = req.socket?.remoteAddress || '';
-        const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-        const qPin = String(url.searchParams.get('pin') || '').trim().toUpperCase();
-        if (!isLoopback && this.pin && qPin !== this.pin) {
+        const directLoopback = isDirectLoopback(req) && isSameOriginBrowser(req);
+        const qPin = String(url.searchParams.get('pin') || '').trim();
+        if (!directLoopback && !isValidHttpPin(qPin)) {
           socket.destroy();
           return;
         }
@@ -1708,7 +1807,19 @@ export class HostAgent {
     this.relayAttempts = (this.relayAttempts || 0) + 1;
 
     const target = normalizeRelayWsUrl(this.relayUrl);
-    const secure = target.startsWith('wss:');
+    let parsedTarget;
+    try {
+      parsedTarget = new URL(target);
+      if (parsedTarget.protocol !== 'ws:' && parsedTarget.protocol !== 'wss:') {
+        throw new Error('unsupported protocol');
+      }
+    } catch {
+      this.lastRelayError = 'Invalid relay URL';
+      this.relayConnected = false;
+      this.#notifyStatus();
+      return;
+    }
+    const secure = parsedTarget.protocol === 'wss:';
     // TLS 1.2 ceiling: some networks drop the TLS 1.3 handshake outright, which
     // is exactly the "有网却连不上" symptom. Plain ws:// (local relay) has no TLS.
     if (secure && !this.relayAgent) {
@@ -1874,7 +1985,13 @@ export class HostAgent {
     const entry = this.#prepareRtcPeer(sessionId, iceServers);
 
     // 2. Open dedicated relay session data WebSocket for seamless fallback
-    const u = new URL(normalizeRelayWsUrl(this.relayUrl));
+    let u;
+    try {
+      u = new URL(normalizeRelayWsUrl(this.relayUrl));
+    } catch {
+      if (entry) this.#closeRtcPeer(sessionId);
+      return;
+    }
     u.searchParams.set('role', 'agent-session');
     u.searchParams.set('sessionId', sessionId);
     u.searchParams.set('deviceId', this.deviceId);
@@ -1912,7 +2029,16 @@ export class HostAgent {
         }
       }
     });
-    sessionWs.on('error', () => {});
+    sessionWs.on('close', () => {
+      if (entry && !entry.rtcAuthed && this.rtcPeers.get(sessionId) === entry) {
+        this.#closeRtcPeer(sessionId);
+      }
+    });
+    sessionWs.on('error', () => {
+      if (entry && !entry.rtcAuthed && this.rtcPeers.get(sessionId) === entry) {
+        this.#closeRtcPeer(sessionId);
+      }
+    });
   }
 
   #prepareRtcPeer(sessionId, iceServers) {
@@ -2138,6 +2264,8 @@ export class HostAgent {
       idleRefine: false,
     };
     const ownedPtys = new Set();
+    const ownedUploads = new Set();
+    let authTimer = null;
 
     const clearStreamTimer = () => {
       if (!streamTimer) return;
@@ -2182,6 +2310,13 @@ export class HostAgent {
       start: () => {
         this.sessions.add(session);
         this.#notifyStatus();
+        clearTimeout(authTimer);
+        authTimer = setTimeout(() => {
+          if (!authenticated && !awaitingApproval && transport.isOpen()) {
+            try { session.close(); } catch {}
+          }
+        }, 20000);
+        authTimer.unref?.();
         session.sendJson({
           type: MSG.AUTH_CHALLENGE,
           nonce,
@@ -2206,10 +2341,16 @@ export class HostAgent {
         streamConfig.codec = 'jpeg';
       },
       dispose: () => {
+        clearTimeout(authTimer);
+        authTimer = null;
         session.stopScreen();
         session.closeVideoTransport?.();
         session.phoneStream?.close();
         session.phoneStream = null;
+        for (const tid of ownedUploads) {
+          this.files.closeUpload(tid);
+        }
+        ownedUploads.clear();
         if (!this.sessions.has(session)) return;
         const wasAuthed = authenticated;
         this.sessions.delete(session);
@@ -2254,6 +2395,7 @@ export class HostAgent {
                 await this.files.appendUploadChunk(transferId, env.payload);
               }
               if (done) {
+                ownedUploads.delete(transferId);
                 // Always answer with a correlated upload_done so the client can
                 // tell success from a remote write failure (disk full, perms).
                 try {
@@ -2343,6 +2485,8 @@ export class HostAgent {
                 transport.setChunking?.(true);
               }
               authenticated = true;
+              clearTimeout(authTimer);
+              authTimer = null;
               const displays = await this.refreshDisplays();
               session.sendJson({
                 type: MSG.AUTH_OK,
@@ -3278,19 +3422,26 @@ export class HostAgent {
             } else if (msg.type === MSG.FS_WRITE_TEXT) {
               const res = await this.files.writeText(msg.path, msg.content);
               session.sendJson({ type: MSG.FS_RESULT, reqId: msg.reqId, op: 'write_text', ...res });
-            } else if (msg.type === MSG.FS_DOWNLOAD) {
-              const transferId = msg.transferId || `dl-${Date.now()}`;
-              await this.files.streamDownload(msg.path, transferId, (meta, chunk) => {
-                if (!transport.isOpen()) return;
+            } else if (msg.type === MSG.FS_DOWNLOAD || msg.type === MSG.FS_ZIP_DOWNLOAD) {
+              const isZip = msg.type === MSG.FS_ZIP_DOWNLOAD;
+              const transferId = msg.transferId || `${isZip ? 'zip' : 'dl'}-${Date.now()}`;
+              const emitFileChunk = async (meta, chunk) => {
+                let waitedMs = 0;
+                while (transport.isOpen() && (transport.getBufferedAmount?.() || 0) > 1024 * 1024 && waitedMs < 15000) {
+                  await new Promise((r) => setTimeout(r, 15));
+                  waitedMs += 15;
+                }
+                if (!transport.isOpen()) return false;
                 transport.sendBinary(encodeBinaryEnvelope(FRAME_KIND.FILE_DOWN, meta, chunk));
-              });
-            } else if (msg.type === MSG.FS_ZIP_DOWNLOAD) {
-              const transferId = msg.transferId || `zip-${Date.now()}`;
-              await this.files.streamZip(msg.paths || [msg.path], transferId, (meta, chunk) => {
-                if (!transport.isOpen()) return;
-                transport.sendBinary(encodeBinaryEnvelope(FRAME_KIND.FILE_DOWN, meta, chunk));
-              });
+                return true;
+              };
+              if (isZip) {
+                await this.files.streamZip(msg.paths || [msg.path], transferId, emitFileChunk);
+              } else {
+                await this.files.streamDownload(msg.path, transferId, emitFileChunk);
+              }
             } else if (msg.type === MSG.FS_UPLOAD_START) {
+              const tid = String(msg.transferId || '');
               const res = await this.files.startUpload({
                 transferId: msg.transferId,
                 dirPath: msg.dirPath,
@@ -3298,6 +3449,7 @@ export class HostAgent {
                 total: msg.total || 0,
                 offset: msg.offset || 0,
               });
+              if (tid) ownedUploads.add(tid);
               // The client correlates on transferId (it sends no reqId here) and
               // needs the resume offset back, otherwise it stalls waiting for an
               // ack that never matches and re-sends bytes from 0.
@@ -3311,6 +3463,7 @@ export class HostAgent {
                 path: res.path,
               });
             } else if (msg.type === MSG.FS_UPLOAD_END) {
+              ownedUploads.delete(String(msg.transferId || ''));
               const res = await this.files.finishUpload(msg.transferId);
               session.sendJson({ type: MSG.FS_RESULT, reqId: msg.reqId, op: 'upload_done', transferId: msg.transferId, ...res });
             }
@@ -3459,7 +3612,7 @@ export class HostAgent {
             ts: Number(msg.ts) || Date.now(),
           };
           for (const s of this.sessions) {
-            if (!s.isSuperseded?.() && s.transport.isOpen()) s.sendJson(payload);
+            if (s.isAuthenticated?.() && !s.isSuperseded?.() && s.transport.isOpen()) s.sendJson(payload);
           }
           this.onChatMessage?.(payload);
           return;

@@ -4,7 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER } from './Protocol';
 
-export const CURRENT_VERSION: string = '1.2.11';
+export const CURRENT_VERSION: string = '1.2.12';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
 
 const HOT_CONFIG_PREFS = 'remotedeck_hot_config';
@@ -151,34 +151,68 @@ function toHotConfig(manifest: HotManifestPayload | null | undefined, versionFal
   };
 }
 
-function parseSemverParts(ver: string): number[] | null {
-  const clean = ver.trim().replace(/^v/i, '');
+interface SemverInfo {
+  core: number[];
+  pre: string[];
+}
+
+function parseSemverInfo(ver: string): SemverInfo | null {
+  const clean = ver.trim().replace(/^v/i, '').split('+')[0];
   if (clean.length === 0) return null;
-  const core = clean.split('-')[0];
-  const rawSegs = core.split('.');
-  const out: number[] = [];
+  const dashIdx = clean.indexOf('-');
+  const coreStr = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+  const preStr = dashIdx >= 0 ? clean.slice(dashIdx + 1) : '';
+  const rawSegs = coreStr.split('.');
+  const core: number[] = [];
   for (let i = 0; i < rawSegs.length; i++) {
+    if (!/^\d+$/.test(rawSegs[i])) return null;
     const n = Number.parseInt(rawSegs[i], 10);
     if (Number.isNaN(n) || n < 0) return null;
-    out.push(n);
+    core.push(n);
   }
-  while (out.length < 3) out.push(0);
-  return out;
+  while (core.length < 3) core.push(0);
+  const pre = preStr.length > 0 ? preStr.split('.') : [];
+  return { core, pre };
+}
+
+function comparePrerelease(a: string[], b: string[]): number {
+  if (a.length === 0 && b.length === 0) return 0;
+  if (a.length === 0) return 1;
+  if (b.length === 0) return -1;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= a.length) return -1;
+    if (i >= b.length) return 1;
+    const sa = a[i];
+    const sb = b[i];
+    const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : -1;
+    const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : -1;
+    if (na >= 0 && nb >= 0) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na >= 0) {
+      return -1;
+    } else if (nb >= 0) {
+      return 1;
+    } else if (sa !== sb) {
+      return sa > sb ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 export function compareSemver(a: string, b: string): number {
-  const pa = parseSemverParts(a);
-  const pb = parseSemverParts(b);
+  const pa = parseSemverInfo(a);
+  const pb = parseSemverInfo(b);
   if (!pa && !pb) return 0;
   if (!pa) return -1;
   if (!pb) return 1;
-  const len = Math.max(pa.length, pb.length);
+  const len = Math.max(pa.core.length, pb.core.length);
   for (let i = 0; i < len; i++) {
-    const va = i < pa.length ? pa[i] : 0;
-    const vb = i < pb.length ? pb[i] : 0;
+    const va = i < pa.core.length ? pa.core[i] : 0;
+    const vb = i < pb.core.length ? pb.core[i] : 0;
     if (va !== vb) return va > vb ? 1 : -1;
   }
-  return 0;
+  return comparePrerelease(pa.pre, pb.pre);
 }
 
 async function fetchJsonText(url: string, accept: string, timeoutMs: number = 8000): Promise<string> {

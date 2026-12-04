@@ -954,3 +954,88 @@ test('relay returns local updates metadata non-blocking and serves ETag / Last-M
   assert.equal(staleRes.status, 200);
   assert.equal(await staleRes.text(), 'REMOTE-DECK-RANGE-IFRANGE-TEST');
 });
+
+test('updater rejects unsafe asset names, missing sha256, and keeps hot-ready across background checks', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-upd-sec-'));
+  const hotDir = path.join(tmpRoot, 'hot-web');
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {}));
+
+  const pickedUnsafe = pickReleaseAssets({
+    version: '1.2.9',
+    windows: { name: '../evil.exe', url: 'https://example.invalid/evil.exe', size: 10, sha256: 'a'.repeat(64) },
+  });
+  assert.equal(pickedUnsafe.windows, null);
+
+  const webZip = buildZipBuffer([
+    { name: 'index.html', data: Buffer.from('<!doctype html><div id="root"></div>', 'utf8') },
+    { name: 'app.js', data: Buffer.from('console.log("hot 1.2.2");', 'utf8') },
+  ]);
+  const webSha = crypto.createHash('sha256').update(webZip).digest('hex');
+
+  let baseUrl = '';
+  let mode = 'no-sha';
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/api/updates/latest') {
+      if (mode === 'no-sha') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            version: '1.2.2',
+            windows: { name: 'RemoteDeck-1.2.2-Setup-win-x64.exe', url: `${baseUrl}/setup.exe`, size: 10 },
+            hotManifest: { version: '1.2.2', minNativeVersion: '1.2.2' },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: '1.2.2',
+          webHot: { name: 'RemoteDeck-1.2.2-web-hot.zip', url: `${baseUrl}/web.zip`, size: webZip.length, sha256: webSha },
+          hotManifest: { version: '1.2.2', minNativeVersion: '1.2.0', webHotSha256: webSha },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/web.zip') {
+      res.writeHead(200, { 'content-length': webZip.length });
+      res.end(webZip);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const noShaUpdater = createDesktopUpdater({
+    currentVersion: '1.2.0',
+    tempDir: tmpRoot,
+    getRelayBaseUrl: () => baseUrl,
+  });
+  await noShaUpdater.check();
+  const dlNoSha = await noShaUpdater.download();
+  assert.equal(dlNoSha.status, 'error');
+  assert.match(dlNoSha.error, /SHA-256/);
+
+  mode = 'hot';
+  const hotUpdater = createDesktopUpdater({
+    currentVersion: '1.2.0',
+    hotWebDir: hotDir,
+    tempDir: path.join(tmpRoot, 'u2'),
+    getRelayBaseUrl: () => baseUrl,
+    onReloadForHotUpdate: () => {},
+  });
+  await hotUpdater.check();
+  const ready = await hotUpdater.download();
+  assert.equal(ready.status, 'hot-ready');
+
+  const recheck = await hotUpdater.check();
+  assert.equal(recheck.status, 'hot-ready');
+  const installed = await hotUpdater.installAndRestart();
+  assert.equal(installed.ok, true);
+  assert.equal(hotUpdater.getState().status, 'up-to-date');
+});

@@ -13,6 +13,19 @@ export function isSafeReleaseAsset(name) {
   );
 }
 
+function sanitizeAsset(asset) {
+  if (!asset || typeof asset !== 'object') return null;
+  const cleanName = String(asset.name || '').trim();
+  if (!isSafeReleaseAsset(cleanName)) return null;
+  return {
+    ...asset,
+    name: cleanName,
+    url: String(asset.url || ''),
+    size: Number(asset.size || 0),
+    sha256: String(asset.sha256 || '').trim().toLowerCase(),
+  };
+}
+
 function normalizeVersionParts(ver) {
   const clean = String(ver || '').trim().replace(/^v/i, '');
   if (!clean) return null;
@@ -76,12 +89,12 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
       releaseUrl: String(releaseJson.releaseUrl || `https://github.com/${repo}/releases`),
       downloadPageUrl: String(releaseJson.downloadPageUrl || ''),
       publishedAt: String(releaseJson.publishedAt || ''),
-      checksumsUrl: '',
-      hotManifestUrl: '',
+      checksumsUrl: String(releaseJson.checksumsUrl || ''),
+      hotManifestUrl: String(releaseJson.hotManifestUrl || ''),
       hotManifest: releaseJson.hotManifest || null,
-      windows: releaseJson.windows || null,
-      webHot: releaseJson.webHot || null,
-      harmony: releaseJson.harmony || null,
+      windows: sanitizeAsset(releaseJson.windows),
+      webHot: sanitizeAsset(releaseJson.webHot),
+      harmony: sanitizeAsset(releaseJson.harmony),
     };
   }
 
@@ -91,12 +104,12 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
 
   const toAsset = (a) =>
     a
-      ? {
+      ? sanitizeAsset({
           name: String(a.name || ''),
           url: String(a.browser_download_url || a.url || ''),
           size: Number(a.size || 0),
           sha256: String(a.sha256 || '').toLowerCase(),
-        }
+        })
       : null;
 
   const checksumsAsset = assets.find((a) => /^SHA256SUMS(\.txt)?$/i.test(String(a?.name || '')));
@@ -165,29 +178,35 @@ export function pickReleaseFromHotManifest(
     checksumsUrl: `${dlBase}/SHA256SUMS.txt`,
     hotManifestUrl: `${dlBase}/hot-manifest.json`,
     hotManifest,
-    windows: winName
-      ? {
-          name: winName,
-          url: `${dlBase}/${winName}`,
-          size: Number(hotManifest.windowsExeSize || 0),
-          sha256: resolveSha(winName, hotManifest.windowsExeSha256),
-        }
-      : null,
-    webHot: webHotName
-      ? {
-          name: webHotName,
-          url: `${dlBase}/${webHotName}`,
-          size: Number(hotManifest.webHotSize || 0),
-          sha256: resolveSha(webHotName, hotManifest.webHotSha256),
-        }
-      : null,
-    harmony: harmonyName
-      ? {
-          name: harmonyName,
-          url: `${dlBase}/${harmonyName}`,
-          size: Number(hotManifest.harmonySize || 0),
-          sha256: resolveSha(harmonyName, hotManifest.harmonySha256),
-        }
-      : null,
+    windows: sanitizeAsset(
+      winName
+        ? {
+            name: winName,
+            url: `${dlBase}/${winName}`,
+            size: Number(hotManifest.windowsExeSize || 0),
+            sha256: resolveSha(winName, hotManifest.windowsExeSha256),
+          }
+        : null,
+    ),
+    webHot: sanitizeAsset(
+      webHotName
+        ? {
+            name: webHotName,
+            url: `${dlBase}/${webHotName}`,
+            size: Number(hotManifest.webHotSize || 0),
+            sha256: resolveSha(webHotName, hotManifest.webHotSha256),
+          }
+        : null,
+    ),
+    harmony: sanitizeAsset(
+      harmonyName
+        ? {
+            name: harmonyName,
+            url: `${dlBase}/${harmonyName}`,
+            size: Number(hotManifest.harmonySize || 0),
+            sha256: resolveSha(harmonyName, hotManifest.harmonySha256),
+          }
+        : null,
+    ),
   };
 }

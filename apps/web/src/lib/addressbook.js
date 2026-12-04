@@ -130,9 +130,10 @@ export function saveAddressBook(items) {
 export function upsertDeviceRecord(entry) {
   const current = loadAddressBook();
   const incoming = normalizeRecord(entry);
+  const replaceEditable = Boolean(entry?.replaceEditable);
   const idx = current.findIndex((item) => {
     if (item.key === incoming.key) return true;
-    if (incoming.deviceId && item.deviceId === incoming.deviceId && item.mode === incoming.mode) return true;
+    if (incoming.deviceId && item.deviceId === incoming.deviceId) return true;
     return false;
   });
 
@@ -141,13 +142,15 @@ export function upsertDeviceRecord(entry) {
     const merged = normalizeRecord({
       ...prev,
       ...incoming,
-      alias: incoming.alias || prev.alias,
-      note: incoming.note || prev.note,
-      tags: incoming.tags.length > 0 ? incoming.tags : prev.tags,
+      alias: replaceEditable ? incoming.alias : (incoming.alias || prev.alias),
+      note: replaceEditable ? incoming.note : (incoming.note || prev.note),
+      tags: replaceEditable ? incoming.tags : (incoming.tags.length > 0 ? incoming.tags : prev.tags),
       favorite: entry.favorite !== undefined ? Boolean(entry.favorite) : prev.favorite,
-      savedPin: incoming.savedPin || prev.savedPin,
-      mac: incoming.mac || prev.mac,
-      broadcastIp: incoming.broadcastIp || prev.broadcastIp,
+      savedPin: replaceEditable
+        ? incoming.savedPin
+        : (entry.savedPin !== undefined ? incoming.savedPin : (incoming.savedPin || prev.savedPin)),
+      mac: replaceEditable ? incoming.mac : (incoming.mac || prev.mac),
+      broadcastIp: replaceEditable ? incoming.broadcastIp : (incoming.broadcastIp || prev.broadcastIp),
       name: incoming.name || prev.name,
       lastAt: entry.lastAt !== undefined ? entry.lastAt : (incoming.lastAt || prev.lastAt),
     });

@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
+import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { buildZipBuffer } from '@remote-deck/shared';
@@ -183,13 +184,14 @@ export class FileService {
         if (bytesRead <= 0) break;
         const nextOffset = offset + bytesRead;
         const done = nextOffset >= st.size;
-        await emitChunk({
+        const cont = await emitChunk({
           transferId,
           fileName: path.basename(target),
           offset,
           total: st.size,
           done,
         }, buf.subarray(0, bytesRead));
+        if (cont === false) break;
         offset = nextOffset;
       }
     } finally {
@@ -199,29 +201,43 @@ export class FileService {
 
   async startUpload({ transferId, dirPath, fileName, total = 0, offset = 0 }) {
     const dir = this.assertAllowed(dirPath);
-    const safeName = path.basename(String(fileName || 'upload.bin'));
+    const rawName = String(fileName || 'upload.bin').trim();
+    const safeName = path.basename(rawName);
+    if (!safeName || safeName === '.' || safeName === '..' || rawName === '.' || rawName === '..') {
+      throw new Error('Invalid upload filename');
+    }
     const destPath = this.assertAllowed(path.join(dir, safeName));
+    if (this.activeUploads.has(transferId)) {
+      this.closeUpload(transferId);
+    }
     await fs.mkdir(dir, { recursive: true });
     const resumeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    let keep = 0;
+    let flags = 'w';
     if (resumeOffset > 0) {
       // Resume: keep the bytes already received and continue appending.
       const existing = await fs.stat(destPath).catch(() => null);
-      const keep = existing ? Math.min(existing.size, resumeOffset) : 0;
+      keep = existing ? Math.min(existing.size, resumeOffset) : 0;
       await fs.truncate(destPath, keep).catch(() => {});
-      const stream = createWriteStream(destPath, { flags: 'a' });
-      this.activeUploads.set(transferId, { destPath, stream, written: keep, total });
-      return { transferId, path: destPath, offset: keep };
+      flags = 'a';
     }
-    const stream = createWriteStream(destPath);
-    this.activeUploads.set(transferId, { destPath, stream, written: 0, total });
-    return { transferId, path: destPath, offset: 0 };
+    const stream = createWriteStream(destPath, { flags });
+    const entry = { destPath, stream, written: keep, total, error: null };
+    stream.on('error', (err) => {
+      entry.error = err;
+      if (this.activeUploads.get(transferId) === entry) {
+        this.activeUploads.delete(transferId);
+      }
+    });
+    this.activeUploads.set(transferId, entry);
+    return { transferId, path: destPath, offset: keep };
   }
 
   async #collectZipEntries(targets, baseRoot, out, state) {
     for (const target of targets) {
       const full = this.assertAllowed(target);
-      const st = await fs.stat(full).catch(() => null);
-      if (!st) continue;
+      const st = await fs.lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         const children = await fs.readdir(full).catch(() => []);
         for (const child of children) {
@@ -275,7 +291,8 @@ export class FileService {
     while (offset < total) {
       const end = Math.min(total, offset + DOWNLOAD_CHUNK_BYTES);
       const done = end >= total;
-      await emitChunk({ transferId, fileName, offset, total, done, zipped: true }, zip.subarray(offset, end));
+      const cont = await emitChunk({ transferId, fileName, offset, total, done, zipped: true }, zip.subarray(offset, end));
+      if (cont === false) break;
       offset = end;
     }
     return { fileName, size: total, files: entries.length, truncated: state.truncated };
@@ -284,6 +301,7 @@ export class FileService {
   async appendUploadChunk(transferId, chunk) {
     const entry = this.activeUploads.get(transferId);
     if (!entry) throw new Error(`Unknown upload transferId: ${transferId}`);
+    if (entry.error) throw entry.error;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     await new Promise((resolve, reject) => {
       entry.stream.write(buf, (err) => (err ? reject(err) : resolve()));
@@ -296,10 +314,33 @@ export class FileService {
     const entry = this.activeUploads.get(transferId);
     if (!entry) throw new Error(`Unknown upload transferId: ${transferId}`);
     this.activeUploads.delete(transferId);
+    if (entry.error) throw entry.error;
+    if (entry.stream.writableFinished) {
+      return { path: entry.destPath, size: entry.written };
+    }
     await new Promise((resolve, reject) => {
-      entry.stream.end((err) => (err ? reject(err) : resolve()));
+      const onFinish = () => {
+        entry.stream.off('error', onError);
+        resolve();
+      };
+      const onError = (err) => {
+        entry.stream.off('finish', onFinish);
+        reject(err);
+      };
+      entry.stream.once('finish', onFinish);
+      entry.stream.once('error', onError);
+      entry.stream.end();
     });
     return { path: entry.destPath, size: entry.written };
+  }
+
+  closeUpload(transferId) {
+    const entry = this.activeUploads.get(transferId);
+    if (!entry) return;
+    this.activeUploads.delete(transferId);
+    try {
+      entry.stream.destroy();
+    } catch {}
   }
 
   closeAllUploads() {

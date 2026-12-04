@@ -59,6 +59,7 @@ interface AccountDevice {
 
 interface ApiResult {
   ok?: boolean;
+  status?: number;
   token?: string;
   error?: string;
   user?: AccountUser;
@@ -84,7 +85,13 @@ async function request(
     if (body !== null) options.extraData = JSON.stringify(body);
     const res = await req.request(url, options);
     const text = typeof res.result === 'string' ? res.result : '';
-    return JSON.parse(text) as ApiResult;
+    try {
+      const parsed = JSON.parse(text) as ApiResult;
+      parsed.status = res.responseCode;
+      return parsed;
+    } catch {
+      return { ok: false, status: res.responseCode, error: `HTTP ${res.responseCode || 0}` };
+    }
   } catch (err) {
     const msg = (err as Error)?.message ?? '网络错误';
     const failed: ApiResult = { ok: false, error: msg };
@@ -244,7 +251,7 @@ export struct AccountPane {
       }
       this.applyUser(saved, res);
       this.startTimers();
-    } else {
+    } else if (res.status === 401) {
       this.token = '';
       await this.writePref(TOKEN_KEY, '');
     }

@@ -290,6 +290,15 @@ export struct ScreenPane {
     }
     tsnetBridge.videoDestroy();
     this.clearLongTimer();
+    if (this.wheelTimer !== -1) {
+      clearTimeout(this.wheelTimer);
+      this.wheelTimer = -1;
+    }
+    if (this.momentumTimer !== -1) {
+      clearTimeout(this.momentumTimer);
+      this.momentumTimer = -1;
+    }
+    this.scrollVelocityY = 0;
     if (this.rippleTimer >= 0) {
       clearTimeout(this.rippleTimer);
       this.rippleTimer = -1;
@@ -749,7 +758,13 @@ export struct ScreenPane {
           }
         }
 
-        if (!this.moved || !this.canControl || !this.client) return;
+        if (!this.moved) return;
+        if (!this.canControl || !this.client) {
+          if (this.zoom > 1.04) {
+            this.applyClampedPan(this.panX + dx, this.panY + dy, this.zoom);
+          }
+          return;
+        }
 
         if (this.dragStartButtonDown) {
           const now = Date.now();
@@ -979,20 +994,6 @@ export struct ScreenPane {
                   .fontSize(13)
                   .fontColor('#8B909A')
               }
-            }
-
-            if (this.frameMeta !== null && this.frameMeta.echoX >= 0) {
-              // DEBUG crosshair: where the host received the pointer
-              Stack() {
-                Text('+')
-                  .fontSize(22)
-                  .fontColor('#FF3B30')
-              }
-              .position({
-                x: this.getRenderedImageRect().x + this.frameMeta.echoX * this.getRenderedImageRect().w - 9,
-                y: this.getRenderedImageRect().y + this.frameMeta.echoY * this.getRenderedImageRect().h - 13,
-              })
-              .hitTestBehavior(HitTestMode.None)
             }
 
             if ((this.videoActive || this.pixelMap !== null) && this.cursorShape !== null && this.cursorShape.png.length > 0) {

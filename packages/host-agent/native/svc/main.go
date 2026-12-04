@@ -11,11 +11,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -37,6 +39,7 @@ var (
 	procDestroyEnvironmentBlock      = userenv.NewProc("DestroyEnvironmentBlock")
 	procCloseHandle                  = kernel32.NewProc("CloseHandle")
 	procWaitForSingleObject          = kernel32.NewProc("WaitForSingleObject")
+	procTerminateProcess             = kernel32.NewProc("TerminateProcess")
 	procGetExitCodeProcess           = kernel32.NewProc("GetExitCodeProcess")
 	procCreateToolhelp32Snapshot     = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW              = kernel32.NewProc("Process32FirstW")
@@ -44,11 +47,12 @@ var (
 )
 
 const (
-	tokenAssignPrimary   = 0x0001
-	tokenDuplicate       = 0x0002
-	tokenQuery           = 0x0008
-	tokenAdjustDefault   = 0x0080
-	tokenAdjustSessionID = 0x0100
+	tokenAssignPrimary    = 0x0001
+	tokenDuplicate        = 0x0002
+	tokenQuery            = 0x0008
+	tokenAdjustPrivileges = 0x0020
+	tokenAdjustDefault    = 0x0080
+	tokenAdjustSessionID  = 0x0100
 	securityImpersonation = 2
 	tokenPrimary          = 1
 	startfUseShowWindow   = 0x00000001
@@ -57,6 +61,7 @@ const (
 	th32csSnapProcess     = 0x00000002
 	invalidHandle         = ^uintptr(0)
 	infinite              = 0xFFFFFFFF
+	waitTimeout           = 0x00000102
 )
 
 type startupInfoW struct {
@@ -123,18 +128,35 @@ func sysLogPath() string {
 	return filepath.Join(dir, "svc.log")
 }
 
+func filterAllowedArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		switch a {
+		case "--secure-desktop", "--headless", "--disable-gpu":
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 func loadConfig() (launcherConfig, error) {
 	var cfg launcherConfig
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return cfg, err
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	clean := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	if err := json.Unmarshal(clean, &cfg); err != nil {
 		return cfg, err
 	}
-	if cfg.AppPath == "" {
+	cfg.AppPath = filepath.Clean(strings.TrimSpace(cfg.AppPath))
+	if cfg.AppPath == "" || cfg.AppPath == "." {
 		return cfg, fmt.Errorf("appPath is empty in %s", cfgPath)
 	}
+	if !strings.EqualFold(filepath.Base(cfg.AppPath), "RemoteDeck.exe") {
+		return cfg, fmt.Errorf("unexpected appPath executable %q in %s", cfg.AppPath, cfgPath)
+	}
+	cfg.Args = filterAllowedArgs(cfg.Args)
 	return cfg, nil
 }
 
@@ -149,7 +171,6 @@ func enableTcbPrivilege() {
 	type luid struct{ Low, High uint32 }
 	type tokenPrivileges struct {
 		Count uint32
-		_     uint32
 		Priv  [1]struct {
 			Luid       luid
 			Attributes uint32
@@ -166,7 +187,7 @@ func enableTcbPrivilege() {
 	}
 	hProc, _, _ := procGetCurrent.Call()
 	var tok uintptr
-	if r, _, _ := procOpen.Call(hProc, tokenAdjustDefault|tokenQuery, uintptr(unsafe.Pointer(&tok))); r == 0 {
+	if r, _, _ := procOpen.Call(hProc, tokenAdjustPrivileges|tokenQuery, uintptr(unsafe.Pointer(&tok))); r == 0 {
 		return
 	}
 	defer procCloseHandle.Call(tok)
@@ -324,14 +345,20 @@ func watch(cfg launcherConfig, asSystem bool) {
 	enableTcbPrivilege()
 
 	var proc uintptr
+	var runningSid uint32
+	runningAppPath := ""
+	runningArgsKey := ""
+	var launchedAt time.Time
 	failures := 0
+	backoffSec := 2
+
 	for {
 		sid := activeConsoleSession()
-		if sid == 0xFFFFFFFF {
-			time.Sleep(5 * time.Second)
-			continue
-		}
 		if proc == 0 {
+			if sid == 0xFFFFFFFF {
+				time.Sleep(5 * time.Second)
+				continue
+			}
 			if fresh, err := loadConfig(); err == nil && fresh.AppPath != "" {
 				cfg = fresh
 			}
@@ -343,23 +370,60 @@ func watch(cfg launcherConfig, asSystem bool) {
 				continue
 			}
 			proc = h
+			runningSid = sid
+			runningAppPath = cfg.AppPath
+			runningArgsKey = strings.Join(cfg.Args, "\x00")
+			launchedAt = time.Now()
 			failures = 0
 			logf("agent started in session %d (pid %d)", sid, pid)
 		}
 
-		// Wait up to 5s for the child to exit, then re-check the session.
+		// Wait up to 5s for the child to exit, then re-check the session and config.
 		r, _, _ := procWaitForSingleObject.Call(proc, 5000)
 		if r == 0 { // WAIT_OBJECT_0 -> exited
 			var code uint32
 			procGetExitCodeProcess.Call(proc, uintptr(unsafe.Pointer(&code)))
 			procCloseHandle.Call(proc)
 			proc = 0
-			logf("agent exited with code %d, restarting", code)
+			if !launchedAt.IsZero() && time.Since(launchedAt) < 10*time.Second {
+				if backoffSec < 30 {
+					backoffSec *= 2
+					if backoffSec > 30 {
+						backoffSec = 30
+					}
+				}
+			} else {
+				backoffSec = 2
+			}
+			logf("agent exited with code %d, restarting in %ds", code, backoffSec)
+			if fresh, err := loadConfig(); err == nil {
+				cfg = fresh
+			}
 			if !cfg.Restart {
 				logf("restart disabled; watchdog idle")
 				return
 			}
-			time.Sleep(2 * time.Second)
+			time.Sleep(time.Duration(backoffSec) * time.Second)
+			continue
+		}
+
+		if r == waitTimeout {
+			fresh, err := loadConfig()
+			freshArgsKey := strings.Join(fresh.Args, "\x00")
+			configChanged := err == nil && fresh.AppPath != "" &&
+				(!strings.EqualFold(fresh.AppPath, runningAppPath) || freshArgsKey != runningArgsKey)
+			sessionChanged := sid != 0xFFFFFFFF && sid != runningSid
+			if configChanged || sessionChanged {
+				logf("reloading agent (configChanged=%v, sessionChanged=%v, oldSid=%d, newSid=%d)", configChanged, sessionChanged, runningSid, sid)
+				if configChanged {
+					cfg = fresh
+				}
+				procTerminateProcess.Call(proc, 0)
+				procWaitForSingleObject.Call(proc, 3000)
+				procCloseHandle.Call(proc)
+				proc = 0
+				backoffSec = 2
+			}
 		}
 	}
 }
