@@ -4,6 +4,6 @@
     "project": "cs-project-pcuueeti",
     "region": "us-central1",
     "verifyPath": "/api/health",
-    "allowUnauthenticated": false
+    "allowUnauthenticated": true
   }
 }

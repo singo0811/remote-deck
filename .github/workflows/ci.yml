@@ -1,0 +1,50 @@
+name: RemoteDeck CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: remote-deck-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Web Build, Headless Tests & Relay Container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install workspace dependencies
+        run: npm install
+
+      - name: Build Web PWA bundle
+        run: npm run build
+
+      - name: Run headless test suite (59 tests)
+        run: >
+          node --test
+          tests/rtc-video.test.mjs
+          tests/screen-delivery.test.mjs
+          tests/shared.test.mjs
+          tests/stream-params.test.mjs
+          tests/updater.test.mjs
+          tests/v1214-fixes.test.mjs
+          tests/v2-features.test.mjs
+          tests/web-responsive.test.mjs
+
+      - name: Verify Cloud Run Relay Docker image build
+        run: docker build -t remote-deck:ci .
