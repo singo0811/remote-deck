@@ -69,4 +69,13 @@ jobs:
         run: npm run build
 
       - name: Run Windows Desktop Updater tests
-        run: node --test tests/updater.test.mjs
+        shell: pwsh
+        run: |
+          $ciTmp = Join-Path $env:GITHUB_WORKSPACE ".ci-tmp"
+          New-Item -ItemType Directory -Path $ciTmp -Force | Out-Null
+          $env:TEMP = $ciTmp
+          $env:TMP = $ciTmp
+          try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Bypass -Force"
+          } catch {}
+          node --test tests/updater.test.mjs
