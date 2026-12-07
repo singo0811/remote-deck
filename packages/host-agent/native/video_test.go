@@ -228,3 +228,31 @@ func TestEncoderCrfMovesWithQuality(t *testing.T) {
 		t.Fatalf("crf endpoints wrong: %d %d", encoderCrf(30), encoderCrf(95))
 	}
 }
+
+func TestResolveTargetKbpsAndHysteresis(t *testing.T) {
+	if got := resolveTargetKbps(1920, 1080, 30, 80, 200); got != 500 {
+		t.Fatalf("expected min clamp 500, got %d", got)
+	}
+	if got := resolveTargetKbps(1920, 1080, 30, 80, 45000); got != 45000 {
+		t.Fatalf("expected explicit 45000, got %d", got)
+	}
+	if got := resolveTargetKbps(1920, 1080, 30, 80, 99999); got != 60000 {
+		t.Fatalf("expected max clamp 60000, got %d", got)
+	}
+	auto := encoderTargetKbps(1920, 1080, 30, 80)
+	if got := resolveTargetKbps(1920, 1080, 30, 80, 0); got != auto {
+		t.Fatalf("expected fallback %d, got %d", auto, got)
+	}
+	if bitrateChangedEnough(10000, 11000) {
+		t.Fatal("10% delta must not trigger encoder restart")
+	}
+	if !bitrateChangedEnough(10000, 12000) {
+		t.Fatal("20% delta must trigger encoder restart")
+	}
+	if !bitrateChangedEnough(0, 5000) {
+		t.Fatal("zero baseline must trigger start")
+	}
+	if encoderSharpCrf(96) > 12 || encoderSharpCrf(100) != 10 {
+		t.Fatalf("unexpected sharp CRF at q96/100: %d / %d", encoderSharpCrf(96), encoderSharpCrf(100))
+	}
+}

@@ -63,8 +63,8 @@ func TestEncoderBitrateAndStopSafe(t *testing.T) {
 	}
 	for _, tc := range cases {
 		kbps := encoderTargetKbps(tc.w, tc.h, tc.fps, tc.q)
-		if kbps < 800 || kbps > 14000 {
-			t.Fatalf("encoderTargetKbps(%+v) = %d out of [800, 14000]", tc, kbps)
+		if kbps < 800 || kbps > 45000 {
+			t.Fatalf("encoderTargetKbps(%+v) = %d out of [800, 45000]", tc, kbps)
 		}
 		crf := encoderSharpCrf(tc.q)
 		if crf < 12 || crf > 32 {

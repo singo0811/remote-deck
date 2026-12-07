@@ -221,19 +221,26 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
   }
   const webHotSha256 = await sha256File(webHotZip);
 
-  runCmd('node', ['apps/harmony/scripts/build-hap.mjs']);
   const signedHap = path.join(repoRoot, 'dist/RemoteDeck-harmony/RemoteDeck-entry-default-signed.hap');
   const unsignedHap = path.join(repoRoot, 'dist/RemoteDeck-harmony/RemoteDeck-entry-default-unsigned.hap');
   const hapOut = path.join(installersDir, `RemoteDeck-${version}-harmony.hap`);
 
-  if (existsSync(signedHap)) {
-    await fs.copyFile(signedHap, hapOut);
-    console.log(`Copied signed HarmonyOS HAP -> ${hapOut}`);
-  } else if (allowUnsignedHap && existsSync(unsignedHap)) {
+  if (allowUnsignedHap) {
+    runCmd('node', ['apps/harmony/scripts/build-hap.mjs', '--unsigned']);
+    if (!existsSync(unsignedHap)) {
+      throw new Error(`Unsigned HarmonyOS HAP missing at ${unsignedHap}`);
+    }
     await fs.copyFile(unsignedHap, hapOut);
-    console.warn(`WARNING: Signed HAP missing; copied unsigned HAP -> ${hapOut}`);
+    console.warn(`WARNING: Built and copied unsigned HarmonyOS HAP (--allow-unsigned-hap) -> ${hapOut}`);
   } else {
-    throw new Error(`Signed HarmonyOS HAP missing at ${signedHap}. Configure signing in DevEco Studio or pass --allow-unsigned-hap.`);
+    await fs.rm(signedHap, { force: true });
+    runCmd('node', ['apps/harmony/scripts/build-hap.mjs']);
+    if (existsSync(signedHap)) {
+      await fs.copyFile(signedHap, hapOut);
+      console.log(`Copied signed HarmonyOS HAP -> ${hapOut}`);
+    } else {
+      throw new Error(`Signed HarmonyOS HAP missing at ${signedHap}. Configure signing in DevEco Studio or pass --allow-unsigned-hap.`);
+    }
   }
 
   const setupExeName = `RemoteDeck-${version}-Setup-win-x64.exe`;

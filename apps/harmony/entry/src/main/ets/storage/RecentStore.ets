@@ -18,6 +18,16 @@ const KEY_TSNET_ENABLED = 'tsnet_enabled';
 const KEY_TSNET_AUTH_KEY = 'tsnet_auth_key';
 const KEY_THEME_DARK = 'theme_is_dark';
 const KEY_PRIVACY_ACCEPTED = 'privacy_accepted';
+const KEY_STREAM_PREFS = 'stream_prefs_v2';
+
+export interface SavedStreamPrefs {
+  qualityKey: string;
+  resolutionKey: string;
+  fps: number;
+  targetKbps: number;
+  idleRefine: boolean;
+  codec: string;
+}
 
 function parseStoredEndpoints(arr: Object[]): LanEndpoint[] {
   const out: LanEndpoint[] = [];
@@ -310,6 +320,48 @@ export class RecentStore {
     if (!this.pref) return;
     try {
       await this.pref.put(KEY_PRIVACY_ACCEPTED, accepted);
+      await this.pref.flush();
+    } catch {}
+  }
+
+  async loadStreamPrefs(): Promise<SavedStreamPrefs> {
+    const defaults: SavedStreamPrefs = {
+      qualityKey: 'auto',
+      resolutionKey: 'native',
+      fps: 30,
+      targetKbps: 0,
+      idleRefine: true,
+      codec: 'h264',
+    };
+    if (!this.pref) return defaults;
+    try {
+      const raw = await this.pref.get(KEY_STREAM_PREFS, '') as string;
+      if (!raw) return defaults;
+      const obj = JSON.parse(raw) as Record<string, Object>;
+      if (!obj || typeof obj !== 'object') return defaults;
+      const qKey = jsonStr(obj, 'qualityKey', 'auto');
+      const rKey = jsonStr(obj, 'resolutionKey', 'native');
+      const fpsVal = jsonNum(obj, 'fps', 30);
+      const kbpsVal = jsonNum(obj, 'targetKbps', 0);
+      const idleVal = jsonBool(obj, 'idleRefine', true);
+      const codecVal = jsonStr(obj, 'codec', 'h264');
+      return {
+        qualityKey: qKey === 'balanced' ? 'hd' : qKey,
+        resolutionKey: rKey || 'native',
+        fps: fpsVal > 0 ? fpsVal : 30,
+        targetKbps: kbpsVal >= 0 ? kbpsVal : 0,
+        idleRefine: idleVal,
+        codec: codecVal === 'hevc' || codecVal === 'jpeg' ? codecVal : 'h264',
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  async saveStreamPrefs(prefs: SavedStreamPrefs): Promise<void> {
+    if (!this.pref) return;
+    try {
+      await this.pref.put(KEY_STREAM_PREFS, JSON.stringify(prefs));
       await this.pref.flush();
     } catch {}
   }

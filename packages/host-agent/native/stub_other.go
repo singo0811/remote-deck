@@ -23,14 +23,21 @@ import (
 	"time"
 )
 
+type displayModeOption struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
+	Freq   int `json:"freq"`
+}
+
 type displayInfo struct {
-	ID      int    `json:"id"`
-	Name    string `json:"name"`
-	Left    int    `json:"left"`
-	Top     int    `json:"top"`
-	Width   int    `json:"width"`
-	Height  int    `json:"height"`
-	Primary bool   `json:"primary"`
+	ID      int                 `json:"id"`
+	Name    string              `json:"name"`
+	Left    int                 `json:"left"`
+	Top     int                 `json:"top"`
+	Width   int                 `json:"width"`
+	Height  int                 `json:"height"`
+	Primary bool                `json:"primary"`
+	Modes   []displayModeOption `json:"modes,omitempty"`
 }
 
 var (
@@ -664,6 +671,8 @@ func videoCapabilities() map[string]any {
 func setDisplayMode(_, _, _ int) (map[string]any, error) {
 	return nil, fmt.Errorf("display mode switching is only supported on Windows")
 }
+
+func configureHiddenCmd(_ *exec.Cmd) {}
 
 func restoreAllDisplayModes() {}
 

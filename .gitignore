@@ -41,8 +41,13 @@ tsnet-state/
 profile-data/
 *.pem
 *.p12
+*.csr
+*.cer
+*.p7b
+*.app
 *.jks
 *.keystore
+/material/
 
 # logs / temp
 *.log

@@ -93,6 +93,7 @@ func startFfmpegVideoCmd(args []string, withStdin bool, w, h, fps, kbps int) err
 func startFfmpegVideoCmdWithOpts(args []string, withStdin bool, w, h, fps, kbps int, codec string, chroma444 bool) error {
 	normCodec := normalizeVideoCodec(codec)
 	cmd := exec.Command("ffmpeg", args...)
+	configureHiddenCmd(cmd)
 	stderr := &boundedBuffer{}
 	cmd.Stderr = stderr
 	var stdin io.WriteCloser
@@ -153,9 +154,6 @@ func startFfmpegVideoCmdWithOpts(args []string, withStdin bool, w, h, fps, kbps 
 }
 
 // encoderTargetKbps derives a bitrate from the requested quality and pixel rate.
-// One hardcoded bitrate for every preset was why "超清" looked soft on a large
-// display and why "流畅" still saturated a WAN link: the resolution changed but
-// the encoder's budget never did.
 func encoderTargetKbps(w, h, fps, quality int) int {
 	if w <= 0 || h <= 0 || fps <= 0 {
 		return 2500
@@ -163,19 +161,48 @@ func encoderTargetKbps(w, h, fps, quality int) int {
 	if quality < 30 {
 		quality = 30
 	}
-	if quality > 95 {
-		quality = 95
+	if quality > 100 {
+		quality = 100
 	}
-	// bits per pixel per frame: ~0.032 (thin) .. ~0.115 (sharp without choking WAN/P2P)
-	bpp := 0.032 + float64(quality-30)/65.0*0.083
+	// bits per pixel per frame: 0.032 (thin) .. 0.200 at q=95 .. 0.220 at q=100.
+	var bpp float64
+	if quality <= 95 {
+		bpp = 0.032 + float64(quality-30)/65.0*0.168
+	} else {
+		bpp = 0.200 + float64(quality-95)/5.0*0.020
+	}
 	kbps := float64(w) * float64(h) * float64(fps) * bpp / 1000.0
 	if kbps < 800 {
 		kbps = 800
 	}
-	if kbps > 14000 {
-		kbps = 14000
+	if kbps > 45000 {
+		kbps = 45000
 	}
 	return int(kbps)
+}
+
+func resolveTargetKbps(w, h, fps, quality, explicitKbps int) int {
+	if explicitKbps > 0 {
+		if explicitKbps < 500 {
+			return 500
+		}
+		if explicitKbps > 60000 {
+			return 60000
+		}
+		return explicitKbps
+	}
+	return encoderTargetKbps(w, h, fps, quality)
+}
+
+func bitrateChangedEnough(prevKbps, nextKbps int) bool {
+	if prevKbps <= 0 || nextKbps <= 0 {
+		return true
+	}
+	diff := nextKbps - prevKbps
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff*100 >= prevKbps*15
 }
 
 // encoderCrf maps the UI quality (30..95) onto an x264/NVENC quality level
@@ -190,38 +217,43 @@ func encoderCrf(quality int) int {
 	return 32 - int(float64(quality-30)/65.0*16.0)
 }
 
-// encoderSharpCrf maps UI quality (30..95) onto a sharp yet bounded CRF/CQ (32..12)
-// so normal presets (balanced/auto ~78-80) stay around CRF 17-18 without 500 KB+ bursts.
+// encoderSharpCrf maps UI quality (30..100) onto a sharp yet bounded CRF/CQ (32..10).
 func encoderSharpCrf(quality int) int {
 	if quality < 30 {
 		quality = 30
 	}
+	if quality > 100 {
+		quality = 100
+	}
 	if quality > 95 {
-		quality = 95
+		crf := 12 - ((quality - 95) * 2 / 5)
+		if crf < 10 {
+			return 10
+		}
+		return crf
 	}
 	return 32 - int(float64(quality-30)/65.0*20.0)
 }
 
 func startVideoEncoderIfNeeded(w, h, fps, quality int) error {
-	return startVideoEncoderIfNeededWithOpts(w, h, fps, quality, "h264", false)
+	return startVideoEncoderIfNeededWithBitrate(w, h, fps, quality, 0, "h264", false)
 }
 
 func startVideoEncoderIfNeededWithOpts(w, h, fps, quality int, codec string, chroma444 bool) error {
+	return startVideoEncoderIfNeededWithBitrate(w, h, fps, quality, 0, codec, chroma444)
+}
+
+func startVideoEncoderIfNeededWithBitrate(w, h, fps, quality, explicitKbps int, codec string, chroma444 bool) error {
 	normCodec := normalizeVideoCodec(codec)
 	videoMu.Lock()
-	target := encoderTargetKbps(w, h, fps, quality)
-	need := !videoRunning.Load() || videoW != w || videoH != h || videoFPS != fps || videoKbps != target || videoCodec != normCodec || videoChroma444 != chroma444
+	target := resolveTargetKbps(w, h, fps, quality, explicitKbps)
+	need := !videoRunning.Load() || videoW != w || videoH != h || videoFPS != fps || bitrateChangedEnough(videoKbps, target) || videoCodec != normCodec || videoChroma444 != chroma444
 	prevW, prevH, prevKbps := videoW, videoH, videoKbps
 	videoMu.Unlock()
 	if !need {
 		return nil
 	}
-	// Emit why the encoder restarted: a restart costs a keyframe, so a per-frame
-	// restart looks like a keyframe storm on the wire.
-	err := startVideoEncoderWithOpts(w, h, fps, quality, normCodec, chroma444)
-	// Report after the fact: the encoder name is only known once start runs, and
-	// knowing whether we fell back to software x264 is the first question when the
-	// stream feels heavy.
+	err := startVideoEncoderWithBitrate(w, h, fps, quality, explicitKbps, normCodec, chroma444)
 	videoMu.Lock()
 	name := videoEncoderName
 	videoMu.Unlock()

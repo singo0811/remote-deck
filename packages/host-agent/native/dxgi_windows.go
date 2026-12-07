@@ -13,11 +13,14 @@ import (
 )
 
 var (
-	d3d11                 = syscall.NewLazyDLL("d3d11.dll")
-	procD3D11CreateDevice = d3d11.NewProc("D3D11CreateDevice")
+	d3d11                  = syscall.NewLazyDLL("d3d11.dll")
+	procD3D11CreateDevice  = d3d11.NewProc("D3D11CreateDevice")
+	dxgiDll                = syscall.NewLazyDLL("dxgi.dll")
+	procCreateDXGIFactory1 = dxgiDll.NewProc("CreateDXGIFactory1")
 )
 
 var (
+	iidIDXGIFactory1   = guid{0x770aae78, 0xf26f, 0x4dba, [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}}
 	iidIDXGIDevice     = guid{0x54ec77fa, 0x1377, 0x44e6, [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}
 	iidIDXGIAdapter    = guid{0x2411e7e1, 0x12ac, 0x4ccf, [8]byte{0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0}}
 	iidIDXGIOutput1    = guid{0x00cddea8, 0x939b, 0x4b83, [8]byte{0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}}
@@ -25,6 +28,7 @@ var (
 )
 
 const (
+	d3dDriverTypeUnknown       = 0
 	d3dDriverTypeHardware      = 1
 	d3d11CreateDeviceBgra      = 0x20
 	d3d11SdkVersion            = 7
@@ -121,69 +125,141 @@ func (d *dxgiCapturer) ensureInit(disp displayInfo) error {
 		return err
 	}
 
+	var matchedAdapter uintptr
+	var matchedOut1 uintptr
+	if procCreateDXGIFactory1.Find() == nil {
+		var factory uintptr
+		hrFac, _, _ := procCreateDXGIFactory1.Call(uintptr(unsafe.Pointer(&iidIDXGIFactory1)), uintptr(unsafe.Pointer(&factory)))
+		if int32(hrFac) >= 0 && factory != 0 {
+			for aIdx := uint32(0); aIdx < 16 && matchedOut1 == 0; aIdx++ {
+				var adapter1 uintptr
+				hrA, _, _ := syscall.SyscallN(comMethod(factory, 12), factory, uintptr(aIdx), uintptr(unsafe.Pointer(&adapter1))) // EnumAdapters1
+				if int32(hrA) < 0 || adapter1 == 0 {
+					break
+				}
+				for oIdx := uint32(0); oIdx < 16; oIdx++ {
+					var outPtr uintptr
+					hrO, _, _ := syscall.SyscallN(comMethod(adapter1, 7), adapter1, uintptr(oIdx), uintptr(unsafe.Pointer(&outPtr))) // EnumOutputs
+					if int32(hrO) < 0 || outPtr == 0 {
+						break
+					}
+					var desc dxgiOutputDesc
+					hrDesc, _, _ := syscall.SyscallN(comMethod(outPtr, 7), outPtr, uintptr(unsafe.Pointer(&desc))) // GetDesc
+					if int32(hrDesc) >= 0 && desc.AttachedToDesktop != 0 &&
+						int(desc.DesktopCoordinates.Left) == disp.Left &&
+						int(desc.DesktopCoordinates.Top) == disp.Top &&
+						int(desc.DesktopCoordinates.Right-desc.DesktopCoordinates.Left) == disp.Width &&
+						int(desc.DesktopCoordinates.Bottom-desc.DesktopCoordinates.Top) == disp.Height {
+						var out1 uintptr
+						hrQ, _, _ := syscall.SyscallN(comMethod(outPtr, 0), outPtr, uintptr(unsafe.Pointer(&iidIDXGIOutput1)), uintptr(unsafe.Pointer(&out1)))
+						comRelease(outPtr)
+						if int32(hrQ) >= 0 && out1 != 0 {
+							matchedOut1 = out1
+							matchedAdapter = adapter1
+						}
+						break
+					}
+					comRelease(outPtr)
+				}
+				if matchedAdapter == 0 {
+					comRelease(adapter1)
+				}
+			}
+			comRelease(factory)
+		}
+	}
+
 	var dev, ctx uintptr
 	var featLevel uint32
-	hr, _, _ := procD3D11CreateDevice.Call(
-		0,
-		d3dDriverTypeHardware,
-		0,
-		d3d11CreateDeviceBgra,
-		0,
-		0,
-		d3d11SdkVersion,
-		uintptr(unsafe.Pointer(&dev)),
-		uintptr(unsafe.Pointer(&featLevel)),
-		uintptr(unsafe.Pointer(&ctx)),
-	)
+	var hr uintptr
+	if matchedAdapter != 0 {
+		// Pass D3D_DRIVER_TYPE_UNKNOWN (0) whenever specifying an explicit IDXGIAdapter.
+		hr, _, _ = procD3D11CreateDevice.Call(
+			matchedAdapter,
+			d3dDriverTypeUnknown,
+			0,
+			d3d11CreateDeviceBgra,
+			0,
+			0,
+			d3d11SdkVersion,
+			uintptr(unsafe.Pointer(&dev)),
+			uintptr(unsafe.Pointer(&featLevel)),
+			uintptr(unsafe.Pointer(&ctx)),
+		)
+		comRelease(matchedAdapter)
+	} else {
+		hr, _, _ = procD3D11CreateDevice.Call(
+			0,
+			d3dDriverTypeHardware,
+			0,
+			d3d11CreateDeviceBgra,
+			0,
+			0,
+			d3d11SdkVersion,
+			uintptr(unsafe.Pointer(&dev)),
+			uintptr(unsafe.Pointer(&featLevel)),
+			uintptr(unsafe.Pointer(&ctx)),
+		)
+	}
 	if int32(hr) < 0 || dev == 0 || ctx == 0 {
+		if matchedOut1 != 0 {
+			comRelease(matchedOut1)
+		}
+		if ctx != 0 {
+			comRelease(ctx)
+		}
+		if dev != 0 {
+			comRelease(dev)
+		}
 		d.disabledTill = time.Now().Add(10 * time.Second)
 		return fmt.Errorf("D3D11CreateDevice hr=0x%x", uint32(hr))
 	}
 
-	var dxgiDev uintptr
-	hr, _, _ = syscall.SyscallN(comMethod(dev, 0), dev, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))
-	if int32(hr) < 0 || dxgiDev == 0 {
-		comRelease(ctx)
-		comRelease(dev)
-		d.disabledTill = time.Now().Add(10 * time.Second)
-		return fmt.Errorf("QI IDXGIDevice failed: 0x%x", uint32(hr))
-	}
-
-	var adapter uintptr
-	hr, _, _ = syscall.SyscallN(comMethod(dxgiDev, 6), dxgiDev, uintptr(unsafe.Pointer(&iidIDXGIAdapter)), uintptr(unsafe.Pointer(&adapter))) // GetParent
-	comRelease(dxgiDev)
-	if int32(hr) < 0 || adapter == 0 {
-		comRelease(ctx)
-		comRelease(dev)
-		d.disabledTill = time.Now().Add(10 * time.Second)
-		return fmt.Errorf("GetParent IDXGIAdapter failed: 0x%x", uint32(hr))
-	}
-
-	var matchedOut1 uintptr
-	for idx := uint32(0); idx < 16; idx++ {
-		var outPtr uintptr
-		hr, _, _ = syscall.SyscallN(comMethod(adapter, 7), adapter, uintptr(idx), uintptr(unsafe.Pointer(&outPtr))) // EnumOutputs
-		if int32(hr) < 0 || outPtr == 0 {
-			break
+	if matchedOut1 == 0 {
+		var dxgiDev uintptr
+		hr, _, _ = syscall.SyscallN(comMethod(dev, 0), dev, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))
+		if int32(hr) < 0 || dxgiDev == 0 {
+			comRelease(ctx)
+			comRelease(dev)
+			d.disabledTill = time.Now().Add(10 * time.Second)
+			return fmt.Errorf("QI IDXGIDevice failed: 0x%x", uint32(hr))
 		}
-		var desc dxgiOutputDesc
-		hrDesc, _, _ := syscall.SyscallN(comMethod(outPtr, 7), outPtr, uintptr(unsafe.Pointer(&desc))) // GetDesc
-		if int32(hrDesc) >= 0 && desc.AttachedToDesktop != 0 {
-			if int(desc.DesktopCoordinates.Left) == disp.Left && int(desc.DesktopCoordinates.Top) == disp.Top &&
-				int(desc.DesktopCoordinates.Right-desc.DesktopCoordinates.Left) == disp.Width &&
-				int(desc.DesktopCoordinates.Bottom-desc.DesktopCoordinates.Top) == disp.Height {
-				var out1 uintptr
-				hrQ, _, _ := syscall.SyscallN(comMethod(outPtr, 0), outPtr, uintptr(unsafe.Pointer(&iidIDXGIOutput1)), uintptr(unsafe.Pointer(&out1)))
-				comRelease(outPtr)
-				if int32(hrQ) >= 0 && out1 != 0 {
-					matchedOut1 = out1
-				}
+
+		var adapter uintptr
+		hr, _, _ = syscall.SyscallN(comMethod(dxgiDev, 6), dxgiDev, uintptr(unsafe.Pointer(&iidIDXGIAdapter)), uintptr(unsafe.Pointer(&adapter))) // GetParent
+		comRelease(dxgiDev)
+		if int32(hr) < 0 || adapter == 0 {
+			comRelease(ctx)
+			comRelease(dev)
+			d.disabledTill = time.Now().Add(10 * time.Second)
+			return fmt.Errorf("GetParent IDXGIAdapter failed: 0x%x", uint32(hr))
+		}
+
+		for idx := uint32(0); idx < 16; idx++ {
+			var outPtr uintptr
+			hr, _, _ = syscall.SyscallN(comMethod(adapter, 7), adapter, uintptr(idx), uintptr(unsafe.Pointer(&outPtr))) // EnumOutputs
+			if int32(hr) < 0 || outPtr == 0 {
 				break
 			}
+			var desc dxgiOutputDesc
+			hrDesc, _, _ := syscall.SyscallN(comMethod(outPtr, 7), outPtr, uintptr(unsafe.Pointer(&desc))) // GetDesc
+			if int32(hrDesc) >= 0 && desc.AttachedToDesktop != 0 {
+				if int(desc.DesktopCoordinates.Left) == disp.Left && int(desc.DesktopCoordinates.Top) == disp.Top &&
+					int(desc.DesktopCoordinates.Right-desc.DesktopCoordinates.Left) == disp.Width &&
+					int(desc.DesktopCoordinates.Bottom-desc.DesktopCoordinates.Top) == disp.Height {
+					var out1 uintptr
+					hrQ, _, _ := syscall.SyscallN(comMethod(outPtr, 0), outPtr, uintptr(unsafe.Pointer(&iidIDXGIOutput1)), uintptr(unsafe.Pointer(&out1)))
+					comRelease(outPtr)
+					if int32(hrQ) >= 0 && out1 != 0 {
+						matchedOut1 = out1
+					}
+					break
+				}
+			}
+			comRelease(outPtr)
 		}
-		comRelease(outPtr)
+		comRelease(adapter)
 	}
-	comRelease(adapter)
 
 	if matchedOut1 == 0 {
 		comRelease(ctx)

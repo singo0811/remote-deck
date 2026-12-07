@@ -11,9 +11,13 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { IS_AGC_RELEASE } from '../protocol/AppChannel';
 import {
   AuthOkInfo,
+  BITRATE_PRESETS,
+  BitratePreset,
   ChatMessageItem,
   DEFAULT_SERVER,
   DisplayInfo,
+  DisplayModeOption,
+  FPS_PRESETS,
   FileItem,
   FileRoot,
   LanEndpoint,
@@ -22,8 +26,14 @@ import {
   OutMsgSimple,
   QUALITY_PRESETS,
   QualityPreset,
+  RESOLUTION_PRESETS,
   RecentDeviceItem,
   RemoteDeviceInfo,
+  ResolutionPreset,
+  SCENE_PRESETS,
+  ScenePreset,
+  StreamConfigOptions,
+  StreamStateInfo,
   TelemetryInfo,
   parseConnectUrl,
   toHttpBase,
@@ -108,6 +118,13 @@ struct Index {
   @State displays: DisplayInfo[] = [];
   @State activeDisplayId: number = 0;
   @State qualityKey: string = 'auto';
+  @State qualitySheetOpen: boolean = false;
+  @State resolutionKey: string = 'native';
+  @State targetFps: number = 30;
+  @State targetKbps: number = 0;
+  @State idleRefine: boolean = true;
+  @State streamState: StreamStateInfo | null = null;
+  @State displayModeModified: boolean = false;
   @State codecMode: string = 'h264';
   @State audioEnabled: boolean = false;
   @State clipSync: boolean = false;
@@ -682,6 +699,13 @@ struct Index {
   private async loadInitialState(): Promise<void> {
     const store = RecentStore.getInstance();
     this.isDarkTheme = await store.loadThemeDark();
+    const streamPrefs = await store.loadStreamPrefs();
+    this.qualityKey = streamPrefs.qualityKey;
+    this.resolutionKey = streamPrefs.resolutionKey;
+    this.targetFps = streamPrefs.fps;
+    this.targetKbps = streamPrefs.targetKbps;
+    this.idleRefine = streamPrefs.idleRefine;
+    this.codecMode = streamPrefs.codec;
     this.privacyAccepted = await store.loadPrivacyAccepted();
     this.privacyChecked = true;
     this.recentDevices = await store.loadRecent();
@@ -743,7 +767,9 @@ struct Index {
           this.activeTab = 'screen';
           this.pixelMap = null;
           this.videoActive = false;
-          this.codecMode = 'h264';
+          this.qualitySheetOpen = false;
+          this.streamState = null;
+          this.displayModeModified = false;
           this.frameMeta = null;
           this.cursorShape = null;
           this.audioEnabled = false;
@@ -820,10 +846,13 @@ struct Index {
         }
 
         const preset = getPresetByKey(this.qualityKey);
-        if (auth.permissions.view) {
-          this.client?.startScreen(this.activeDisplayId, preset);
+        if (this.codecMode === 'hevc' && auth.hevcSupported !== true) {
+          this.codecMode = 'h264';
         }
-        this.codecMode = this.client?.getCodec() || 'h264';
+        if (auth.permissions.view) {
+          this.client?.startScreen(this.activeDisplayId, preset, this.currentStreamOptions(false));
+        }
+        this.codecMode = this.client?.getCodec() || this.codecMode;
         if (this.audioEnabled && auth.permissions.audio !== false) {
           this.client?.startAudio();
         }
@@ -876,6 +905,20 @@ struct Index {
       },
       onAudioFrame: (sampleRate: number, channels: number, pcm: Uint8Array) => {
         this.audioPlayer.pushPcm(sampleRate, channels, pcm);
+      },
+      onStreamState: (info: StreamStateInfo) => {
+        this.streamState = info;
+      },
+      onDisplaysUpdate: (displays: DisplayInfo[]) => {
+        this.displays = displays;
+      },
+      onDisplayModeResult: (ok: boolean, width: number, height: number, restored: boolean, err: string) => {
+        if (ok) {
+          this.displayModeModified = !restored;
+          this.showToast(restored ? '已恢复远端显示器原始分辨率' : `远端已切换为 ${width}x${height}`);
+        } else if (err.length > 0) {
+          this.showToast(`分辨率切换失败: ${err}`);
+        }
       },
       onPtyOpened: (id: string, mode: string) => {
         if (id.length > 0 && id !== this.termId) return;
@@ -1368,7 +1411,9 @@ struct Index {
   private handleDisconnect(): void {
     this.pixelMap = null;
     this.videoActive = false;
-    this.codecMode = 'h264';
+    this.qualitySheetOpen = false;
+    this.streamState = null;
+    this.displayModeModified = false;
     this.frameMeta = null;
     this.cursorShape = null;
     this.reconnectBanner = '';
@@ -1492,6 +1537,79 @@ struct Index {
     this.showToast('正在拉取远端剪贴板...');
   }
 
+  private currentStreamOptions(forceKey: boolean = false): StreamConfigOptions {
+    return {
+      resolutionKey: this.resolutionKey,
+      fps: this.targetFps,
+      targetKbps: this.targetKbps,
+      idleRefine: this.idleRefine,
+      codec: this.codecMode,
+      forceKey,
+    };
+  }
+
+  private persistStreamSettings(): void {
+    void RecentStore.getInstance().saveStreamPrefs({
+      qualityKey: this.qualityKey,
+      resolutionKey: this.resolutionKey,
+      fps: this.targetFps,
+      targetKbps: this.targetKbps,
+      idleRefine: this.idleRefine,
+      codec: this.codecMode,
+    });
+  }
+
+  private applyStreamSettings(toastText: string = '', forceKey: boolean = true): void {
+    this.persistStreamSettings();
+    const preset: QualityPreset = getPresetByKey(this.qualityKey);
+    if (this.codecMode !== 'jpeg') {
+      tsnetBridge.videoReset();
+    } else {
+      this.streamState = null;
+    }
+    this.client?.configScreen(this.activeDisplayId, preset, this.currentStreamOptions(forceKey));
+    if (toastText.length > 0) {
+      this.showToast(toastText);
+    }
+  }
+
+  private isSceneActive(sc: ScenePreset): boolean {
+    return this.qualityKey === sc.qualityKey &&
+      this.resolutionKey === sc.resolutionKey &&
+      this.targetFps === sc.fps &&
+      this.targetKbps === sc.targetKbps &&
+      this.idleRefine === sc.idleRefine;
+  }
+
+  private applyScenePreset(scene: ScenePreset): void {
+    this.qualityKey = scene.qualityKey;
+    this.resolutionKey = scene.resolutionKey;
+    this.targetFps = scene.fps;
+    this.targetKbps = scene.targetKbps;
+    this.idleRefine = scene.idleRefine;
+    let nextCodec = scene.codec;
+    if (nextCodec === 'hevc' && this.sessionInfo?.hevcSupported !== true) {
+      nextCodec = 'h264';
+    }
+    this.codecMode = nextCodec;
+    this.applyStreamSettings(`已应用方案: ${scene.label}`, true);
+  }
+
+  private activeDisplayObj(): DisplayInfo | null {
+    for (let i = 0; i < this.displays.length; i++) {
+      if (this.displays[i].id === this.activeDisplayId) {
+        return this.displays[i];
+      }
+    }
+    return this.displays.length > 0 ? this.displays[0] : null;
+  }
+
+  private activeDisplayModes(): DisplayModeOption[] {
+    const d = this.activeDisplayObj();
+    if (!d || !d.modes) return [];
+    return d.modes.slice(0, 8);
+  }
+
   private cycleQuality(): void {
     let idx = 0;
     for (let i = 0; i < QUALITY_PRESETS.length; i++) {
@@ -1502,8 +1620,10 @@ struct Index {
     }
     const next: QualityPreset = QUALITY_PRESETS[(idx + 1) % QUALITY_PRESETS.length];
     this.qualityKey = next.key;
-    this.client?.configScreen(this.activeDisplayId, next);
-    this.showToast(`画质已切换: ${next.label}`);
+    this.targetFps = next.fps;
+    this.targetKbps = 0;
+    this.idleRefine = next.idleRefine;
+    this.applyStreamSettings(`画质已切换: ${next.label}`, true);
   }
 
   private cycleCodec(): void {
@@ -1513,8 +1633,13 @@ struct Index {
     const idx: number = order.indexOf(this.codecMode);
     const next: string = order[(idx + 1) % order.length];
     this.codecMode = next;
-    tsnetBridge.videoReset();
-    this.client?.setCodec(next);
+    if (next !== 'jpeg') {
+      tsnetBridge.videoReset();
+    } else {
+      this.streamState = null;
+    }
+    this.persistStreamSettings();
+    this.client?.setCodec(next, this.idleRefine);
     const label: string = next === 'hevc' ? 'HEVC (更锐利)' : next === 'jpeg' ? 'JPEG 无损补强' : 'H.264 硬件';
     this.showToast(`编码已切换: ${label}`);
   }
@@ -1531,7 +1656,7 @@ struct Index {
     const nextIdx = (idx + 1) % this.displays.length;
     const next = this.displays[nextIdx];
     this.activeDisplayId = next.id;
-    this.client?.configScreen(next.id, getPresetByKey(this.qualityKey));
+    this.client?.configScreen(next.id, getPresetByKey(this.qualityKey), this.currentStreamOptions(true));
     this.showToast(`已切换屏幕 ${nextIdx + 1}`);
   }
 
@@ -1642,13 +1767,13 @@ struct Index {
         if (this.chatOpen) this.unreadChatCount = 0;
       })
 
-    Button(`画质:${getPresetByKey(this.qualityKey).label}`)
+    Button(`画质:${getPresetByKey(this.qualityKey).label}${this.targetFps >= 45 ? ' ' + this.targetFps : ''}`)
       .height(compact ? 26 : 30)
       .fontSize(compact ? 11 : 12)
-      .backgroundColor('#222429')
-      .fontColor('#ECEEF2')
+      .backgroundColor(this.qualitySheetOpen ? '#253147' : '#222429')
+      .fontColor(this.qualitySheetOpen ? '#3B82F6' : '#ECEEF2')
       .borderRadius(6)
-      .onClick(() => { this.cycleQuality(); })
+      .onClick(() => { this.qualitySheetOpen = !this.qualitySheetOpen; })
 
     Button(this.codecMode === 'hevc' ? 'HEVC' : this.codecMode === 'jpeg' ? 'JPEG' : 'H.264')
       .height(compact ? 26 : 30)
@@ -1743,6 +1868,314 @@ struct Index {
         .borderRadius(6)
         .onClick(() => { this.hudCollapsed = true; })
     }
+  }
+
+  @Builder
+  private buildQualitySheet() {
+    Column() {
+      Column({ space: 12 }) {
+        Row() {
+          Text('画质与分辨率设置')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#ECEEF2')
+            .layoutWeight(1)
+          Button('关闭')
+            .height(28)
+            .fontSize(11)
+            .backgroundColor('#2A2E37')
+            .fontColor('#C6CBD4')
+            .borderRadius(6)
+            .onClick(() => { this.qualitySheetOpen = false; })
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          Text(
+            `${this.streamState && this.streamState.encoder.length > 0 ? this.streamState.encoder : this.codecMode}` +
+            `${this.streamState && this.streamState.width > 0 ? ' | ' + this.streamState.width + 'x' + this.streamState.height : (this.activeDisplayObj() ? ' | ' + this.activeDisplayObj()!.width + 'x' + this.activeDisplayObj()!.height : '')}` +
+            ` | ${this.telemetry.fps > 0 ? this.telemetry.fps : this.targetFps}fps` +
+            `${this.telemetry.kbps > 0 ? ' | ' + (this.telemetry.kbps / 1000).toFixed(1) + 'Mbps' : ''}`
+          )
+            .fontSize(11)
+            .fontColor('#9CA3AF')
+            .width('100%')
+        }
+        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+        .backgroundColor('#121418')
+        .borderRadius(8)
+        .border({ width: 1, color: '#2B303A' })
+        .width('100%')
+
+        Scroll() {
+          Column({ space: 12 }) {
+            Column({ space: 6 }) {
+              Text('快捷方案')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#9CA3AF')
+                .width('100%')
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                ForEach(SCENE_PRESETS, (sc: ScenePreset) => {
+                  Button(sc.label)
+                    .height(28)
+                    .fontSize(12)
+                    .backgroundColor(this.isSceneActive(sc) ? '#253147' : '#242730')
+                    .fontColor(this.isSceneActive(sc) ? '#3B82F6' : '#ECEEF2')
+                    .borderRadius(6)
+                    .margin({ right: 6, bottom: 6 })
+                    .onClick(() => { this.applyScenePreset(sc); })
+                }, (sc: ScenePreset) => sc.key)
+              }
+              .width('100%')
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              Text('画质档位')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#9CA3AF')
+                .width('100%')
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                ForEach(QUALITY_PRESETS, (q: QualityPreset) => {
+                  Button(q.label)
+                    .height(28)
+                    .fontSize(12)
+                    .backgroundColor(this.qualityKey === q.key ? '#253147' : '#242730')
+                    .fontColor(this.qualityKey === q.key ? '#3B82F6' : '#ECEEF2')
+                    .borderRadius(6)
+                    .margin({ right: 6, bottom: 6 })
+                    .onClick(() => {
+                      this.qualityKey = q.key;
+                      this.targetFps = q.fps;
+                      this.targetKbps = 0;
+                      this.idleRefine = q.idleRefine;
+                      this.applyStreamSettings(`画质: ${q.label}`, true);
+                    })
+                }, (q: QualityPreset) => q.key)
+              }
+              .width('100%')
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              Row() {
+                Text('传输分辨率')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#9CA3AF')
+                  .layoutWeight(1)
+                Text('仅缩放传输，不闪电脑屏')
+                  .fontSize(10)
+                  .fontColor('#6B7280')
+              }
+              .width('100%')
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                ForEach(RESOLUTION_PRESETS, (r: ResolutionPreset) => {
+                  Button(r.label)
+                    .height(28)
+                    .fontSize(12)
+                    .backgroundColor(this.resolutionKey === r.key ? '#253147' : '#242730')
+                    .fontColor(this.resolutionKey === r.key ? '#3B82F6' : '#ECEEF2')
+                    .borderRadius(6)
+                    .margin({ right: 6, bottom: 6 })
+                    .onClick(() => {
+                      this.resolutionKey = r.key;
+                      this.applyStreamSettings(`传输分辨率: ${r.label}`, true);
+                    })
+                }, (r: ResolutionPreset) => r.key)
+              }
+              .width('100%')
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              Text('帧率上限')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#9CA3AF')
+                .width('100%')
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                ForEach(FPS_PRESETS, (fps: number) => {
+                  Button(`${fps} FPS`)
+                    .height(28)
+                    .fontSize(12)
+                    .backgroundColor(this.targetFps === fps ? '#253147' : '#242730')
+                    .fontColor(this.targetFps === fps ? '#3B82F6' : '#ECEEF2')
+                    .borderRadius(6)
+                    .margin({ right: 6, bottom: 6 })
+                    .onClick(() => {
+                      this.targetFps = fps;
+                      this.applyStreamSettings(`帧率上限: ${fps} FPS`, true);
+                    })
+                }, (fps: number) => String(fps))
+              }
+              .width('100%')
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              Text('码率上限')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#9CA3AF')
+                .width('100%')
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                ForEach(BITRATE_PRESETS, (b: BitratePreset) => {
+                  Button(b.label)
+                    .height(28)
+                    .fontSize(12)
+                    .backgroundColor(this.targetKbps === b.kbps ? '#253147' : '#242730')
+                    .fontColor(this.targetKbps === b.kbps ? '#3B82F6' : '#ECEEF2')
+                    .borderRadius(6)
+                    .margin({ right: 6, bottom: 6 })
+                    .onClick(() => {
+                      this.targetKbps = b.kbps;
+                      this.applyStreamSettings(`码率上限: ${b.label}`, true);
+                    })
+                }, (b: BitratePreset) => String(b.kbps))
+              }
+              .width('100%')
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              Text('视频编码与清晰增强')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#9CA3AF')
+                .width('100%')
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                Button('H.264')
+                  .height(28)
+                  .fontSize(12)
+                  .backgroundColor(this.codecMode === 'h264' ? '#253147' : '#242730')
+                  .fontColor(this.codecMode === 'h264' ? '#3B82F6' : '#ECEEF2')
+                  .borderRadius(6)
+                  .margin({ right: 6, bottom: 6 })
+                  .onClick(() => {
+                    this.codecMode = 'h264';
+                    tsnetBridge.videoReset();
+                    this.persistStreamSettings();
+                    this.client?.setCodec('h264', this.idleRefine);
+                  })
+
+                Button('HEVC')
+                  .height(28)
+                  .fontSize(12)
+                  .enabled(this.sessionInfo?.hevcSupported === true)
+                  .backgroundColor(this.codecMode === 'hevc' ? '#253147' : '#242730')
+                  .fontColor(this.codecMode === 'hevc' ? '#3B82F6' : (this.sessionInfo?.hevcSupported === true ? '#ECEEF2' : '#565D6A'))
+                  .borderRadius(6)
+                  .margin({ right: 6, bottom: 6 })
+                  .onClick(() => {
+                    this.codecMode = 'hevc';
+                    tsnetBridge.videoReset();
+                    this.persistStreamSettings();
+                    this.client?.setCodec('hevc', this.idleRefine);
+                  })
+
+                Button('JPEG')
+                  .height(28)
+                  .fontSize(12)
+                  .backgroundColor(this.codecMode === 'jpeg' ? '#253147' : '#242730')
+                  .fontColor(this.codecMode === 'jpeg' ? '#3B82F6' : '#ECEEF2')
+                  .borderRadius(6)
+                  .margin({ right: 6, bottom: 6 })
+                  .onClick(() => {
+                    this.codecMode = 'jpeg';
+                    this.streamState = null;
+                    this.persistStreamSettings();
+                    this.client?.setCodec('jpeg', this.idleRefine);
+                  })
+
+                Button(this.idleRefine ? '静止无损补强:开' : '静止无损补强:关')
+                  .height(28)
+                  .fontSize(12)
+                  .backgroundColor(this.idleRefine ? '#253147' : '#242730')
+                  .fontColor(this.idleRefine ? '#3B82F6' : '#ECEEF2')
+                  .borderRadius(6)
+                  .margin({ right: 6, bottom: 6 })
+                  .onClick(() => {
+                    this.idleRefine = !this.idleRefine;
+                    this.applyStreamSettings(this.idleRefine ? '已开启静止无损补强' : '已关闭静止无损补强', false);
+                  })
+              }
+              .width('100%')
+            }
+            .width('100%')
+
+            if (this.sessionInfo?.platform === 'win32' && this.sessionInfo?.permissions.control !== false && this.activeDisplayModes().length > 0) {
+              Column({ space: 6 }) {
+                Row() {
+                  Text('远端物理屏分辨率')
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor('#9CA3AF')
+                    .layoutWeight(1)
+                  Text('切换物理屏会短暂黑屏')
+                    .fontSize(10)
+                    .fontColor('#6B7280')
+                }
+                .width('100%')
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                  if (this.displayModeModified) {
+                    Button('恢复原分辨率')
+                      .height(28)
+                      .fontSize(12)
+                      .backgroundColor('#3A2910')
+                      .fontColor('#FDE68A')
+                      .borderRadius(6)
+                      .margin({ right: 6, bottom: 6 })
+                      .onClick(() => {
+                        this.client?.setDisplayMode(this.activeDisplayId, 0, 0, true);
+                      })
+                  }
+                  ForEach(this.activeDisplayModes(), (m: DisplayModeOption) => {
+                    Button(`${m.width}x${m.height}`)
+                      .height(28)
+                      .fontSize(12)
+                      .backgroundColor(
+                        this.activeDisplayObj() && this.activeDisplayObj()!.width === m.width && this.activeDisplayObj()!.height === m.height
+                          ? '#253147'
+                          : '#242730'
+                      )
+                      .fontColor(
+                        this.activeDisplayObj() && this.activeDisplayObj()!.width === m.width && this.activeDisplayObj()!.height === m.height
+                          ? '#3B82F6'
+                          : '#ECEEF2'
+                      )
+                      .borderRadius(6)
+                      .margin({ right: 6, bottom: 6 })
+                      .onClick(() => {
+                        this.client?.setDisplayMode(this.activeDisplayId, m.width, m.height, false);
+                      })
+                  }, (m: DisplayModeOption) => `${m.width}x${m.height}`)
+                }
+                .width('100%')
+              }
+              .width('100%')
+            }
+          }
+          .width('100%')
+        }
+        .constraintSize({ maxHeight: 360 })
+        .width('100%')
+      }
+      .width('92%')
+      .constraintSize({ maxWidth: 440 })
+      .padding(14)
+      .backgroundColor('#181B21')
+      .borderRadius(12)
+      .border({ width: 1, color: '#2E3440' })
+      .onClick(() => {})
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('rgba(0,0,0,0.58)')
+    .onClick(() => { this.qualitySheetOpen = false; })
   }
 
   private formatChannelLabel(ch: string): string {
@@ -2113,6 +2546,10 @@ struct Index {
         .border({ width: 1, color: this.theme().borderStrong })
         .margin({ top: 64, right: 12 })
         .alignSelf(ItemAlign.End)
+      }
+
+      if (this.qualitySheetOpen && this.connState === 'connected') {
+        this.buildQualitySheet()
       }
 
       if (this.reconnectBanner.length > 0) {

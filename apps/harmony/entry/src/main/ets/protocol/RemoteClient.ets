@@ -6,6 +6,7 @@ import {
   AuthOkInfo,
   ChatMessageItem,
   DisplayInfo,
+  DisplayModeOption,
   FileItem,
   FileRoot,
   FrameKind,
@@ -15,6 +16,7 @@ import {
   OutMsgChatSend,
   OutMsgClipboardWatch,
   OutMsgControllerConnect,
+  OutMsgDisplayMode,
   OutMsgFsDownload,
   OutMsgFsRename,
   OutMsgFsReq,
@@ -36,7 +38,10 @@ import {
   PermissionsInfo,
   QUALITY_PRESETS,
   QualityPreset,
+  RESOLUTION_PRESETS,
   RemoteDeviceInfo,
+  StreamConfigOptions,
+  StreamStateInfo,
   TelemetryInfo,
   computeChallengeProof,
   decodeBinaryEnvelope,
@@ -90,6 +95,9 @@ export interface ClientCallbacks {
   onVideoGeometry?: (cursorX: number, cursorY: number, aspect: number) => void;
   onCursorShape?: (shape: CursorShapeInfo) => void;
   onAudioFrame: (sampleRate: number, channels: number, pcm: Uint8Array) => void;
+  onStreamState?: (info: StreamStateInfo) => void;
+  onDisplaysUpdate?: (displays: DisplayInfo[]) => void;
+  onDisplayModeResult?: (ok: boolean, width: number, height: number, restored: boolean, error: string) => void;
   onPtyOpened: (id: string, mode: string) => void;
   onPtyOutput: (id: string, text: string) => void;
   onPtyExit: (id: string, code: number) => void;
@@ -170,6 +178,21 @@ function parseDisplays(arr: Object[]): DisplayInfo[] {
   for (let i = 0; i < arr.length; i++) {
     const d = jsonAsObject(arr[i]);
     if (!d) continue;
+    const rawModes = jsonArr(d, 'modes');
+    const modes: DisplayModeOption[] = [];
+    for (let mIdx = 0; mIdx < rawModes.length; mIdx++) {
+      const m = jsonAsObject(rawModes[mIdx]);
+      if (!m) continue;
+      const mw = jsonNum(m, 'width', 0);
+      const mh = jsonNum(m, 'height', 0);
+      if (mw > 0 && mh > 0) {
+        modes.push({
+          width: mw,
+          height: mh,
+          freq: jsonNum(m, 'freq', 60),
+        });
+      }
+    }
     out.push({
       id: jsonNum(d, 'id', i),
       name: jsonStr(d, 'name', `Display ${i + 1}`),
@@ -178,6 +201,7 @@ function parseDisplays(arr: Object[]): DisplayInfo[] {
       width: jsonNum(d, 'width', 1280),
       height: jsonNum(d, 'height', 720),
       primary: jsonBool(d, 'primary', i === 0),
+      modes,
     });
   }
   return out;
@@ -309,7 +333,7 @@ export class RemoteClient {
     this.videoFrameListener = listener;
   }
 
-  setCodec(codec: string): void {
+  setCodec(codec: string, idleRefine?: boolean): void {
     const target = codec === 'jpeg' ? 'jpeg' : codec === 'hevc' ? 'hevc' : 'h264';
     if (target === 'jpeg') {
       this.codecMode = 'jpeg';
@@ -323,7 +347,18 @@ export class RemoteClient {
     const msg: OutMsgCodec = {
       type: MsgType.SCREEN_CONFIG,
       codec: this.codecMode,
-      idleRefine: this.codecMode === 'jpeg',
+      idleRefine: idleRefine !== undefined ? idleRefine : undefined,
+    };
+    this.sendJson(msg);
+  }
+
+  setDisplayMode(displayId: number, width: number, height: number, restore: boolean): void {
+    const msg: OutMsgDisplayMode = {
+      type: MsgType.DISPLAY_MODE,
+      displayId,
+      width: restore ? 0 : width,
+      height: restore ? 0 : height,
+      restore,
     };
     this.sendJson(msg);
   }
@@ -332,10 +367,25 @@ export class RemoteClient {
     return this.codecMode;
   }
 
+  private resolveMaxWidthFromOpts(preset: QualityPreset, opts?: StreamConfigOptions): number {
+    if (opts?.maxWidth !== undefined) {
+      return Math.max(0, opts.maxWidth);
+    }
+    if (opts?.resolutionKey) {
+      for (let i = 0; i < RESOLUTION_PRESETS.length; i++) {
+        if (RESOLUTION_PRESETS[i].key === opts.resolutionKey) {
+          return RESOLUTION_PRESETS[i].maxWidth;
+        }
+      }
+    }
+    return this.presetMaxWidth(preset);
+  }
+
   private presetMaxWidth(preset: QualityPreset): number {
+    if (preset.defaultMaxWidth >= 0) return preset.defaultMaxWidth;
     if (preset.key === 'eco') return 1280;
-    if (preset.key === 'balanced') return 1920;
-    if (preset.key === 'auto' || preset.key === 'hd') return 2560;
+    if (preset.key === 'hd') return 1920;
+    if (preset.key === 'auto' || preset.key === 'uhd') return 2560;
     return 0;
   }
   private lastResyncAt: number = 0;
@@ -1311,47 +1361,72 @@ export class RemoteClient {
     }
   }
 
-  startScreen(displayId: number, preset: QualityPreset): void {
+  startScreen(displayId: number, preset: QualityPreset, opts?: StreamConfigOptions): void {
     this.hasEmittedFirstFrame = false;
     this.lastEmittedAspect = 0;
     this.lastCursorShapeId = -1;
     this.lastCursorX = -1;
     this.lastCursorY = -1;
     this.videoModeActive = false;
-    // A Cloudflare WebSocket is TCP and has head-of-line blocking. JPEG keeps
-    // every frame independently decodable until the native RTP path is used.
-    this.codecMode = this.channelKind === 'tunnel' || this.channelKind === 'relay' ? 'jpeg' : 'h264';
+    const wantedCodec = opts?.codec;
+    if (wantedCodec === 'hevc' || wantedCodec === 'jpeg' || wantedCodec === 'h264') {
+      this.codecMode = wantedCodec;
+    } else {
+      this.codecMode = 'h264';
+    }
+    const resolvedMaxWidth = this.resolveMaxWidthFromOpts(preset, opts);
+    const resolvedFps = opts?.fps && opts.fps > 0 ? opts.fps : preset.fps;
+    const resolvedKbps = opts?.targetKbps && opts.targetKbps > 0 ? opts.targetKbps : preset.targetKbps;
+    const resolvedBypass = opts?.bypassChannelCap !== undefined
+      ? opts.bypassChannelCap
+      : (preset.bypassChannelCap || resolvedFps > 30 || (opts?.targetKbps !== undefined && opts.targetKbps > 0) || (!preset.auto && (resolvedMaxWidth === 0 || resolvedMaxWidth >= 1920)));
+    const resolvedIdle = opts?.idleRefine !== undefined ? opts.idleRefine : preset.idleRefine;
     const msg: OutMsgScreen = {
       type: MsgType.SCREEN_START,
       displayId,
-      fps: preset.fps,
+      fps: resolvedFps,
       scale: preset.scale,
       quality: preset.quality,
-      auto: preset.key === 'auto',
+      auto: preset.auto,
       allowDirty: true,
-      maxWidth: this.presetMaxWidth(preset),
+      maxWidth: resolvedMaxWidth,
+      targetKbps: resolvedKbps,
+      bypassChannelCap: resolvedBypass,
       singleFrame: true,
       separateCursor: true,
       codec: this.codecMode,
-      idleRefine: this.codecMode === 'jpeg',
+      idleRefine: resolvedIdle,
     };
     this.sendJson(msg);
   }
 
-  configScreen(displayId: number, preset: QualityPreset): void {
+  configScreen(displayId: number, preset: QualityPreset, opts?: StreamConfigOptions): void {
+    if (opts?.codec === 'hevc' || opts?.codec === 'jpeg' || opts?.codec === 'h264') {
+      this.codecMode = opts.codec;
+    }
+    const resolvedMaxWidth = this.resolveMaxWidthFromOpts(preset, opts);
+    const resolvedFps = opts?.fps && opts.fps > 0 ? opts.fps : preset.fps;
+    const resolvedKbps = opts?.targetKbps && opts.targetKbps > 0 ? opts.targetKbps : preset.targetKbps;
+    const resolvedBypass = opts?.bypassChannelCap !== undefined
+      ? opts.bypassChannelCap
+      : (preset.bypassChannelCap || resolvedFps > 30 || (opts?.targetKbps !== undefined && opts.targetKbps > 0) || (!preset.auto && (resolvedMaxWidth === 0 || resolvedMaxWidth >= 1920)));
+    const resolvedIdle = opts?.idleRefine !== undefined ? opts.idleRefine : preset.idleRefine;
     const msg: OutMsgScreen = {
       type: MsgType.SCREEN_CONFIG,
       displayId,
-      fps: preset.fps,
+      fps: resolvedFps,
       scale: preset.scale,
       quality: preset.quality,
-      auto: preset.key === 'auto',
+      auto: preset.auto,
       allowDirty: true,
-      maxWidth: this.presetMaxWidth(preset),
+      maxWidth: resolvedMaxWidth,
+      targetKbps: resolvedKbps,
+      bypassChannelCap: resolvedBypass,
+      forceKey: opts?.forceKey,
       singleFrame: true,
       separateCursor: true,
       codec: this.codecMode,
-      idleRefine: this.codecMode === 'jpeg',
+      idleRefine: resolvedIdle,
     };
     this.sendJson(msg);
   }
@@ -1628,6 +1703,25 @@ export class RemoteClient {
       return;
     }
 
+    if (t === MsgType.DISPLAYS_INFO) {
+      const updated = parseDisplays(jsonArr(msg, 'displays'));
+      if (updated.length > 0) {
+        this.callbacks.onDisplaysUpdate?.(updated);
+      }
+      return;
+    }
+
+    if (t === MsgType.DISPLAY_MODE) {
+      this.callbacks.onDisplayModeResult?.(
+        jsonBool(msg, 'ok', false),
+        jsonNum(msg, 'width', 0),
+        jsonNum(msg, 'height', 0),
+        jsonBool(msg, 'restored', false),
+        jsonStr(msg, 'error')
+      );
+      return;
+    }
+
     if (t === MsgType.SCREEN_CONFIG) {
       const codec = jsonStr(msg, 'codec');
       if (codec === 'jpeg') {
@@ -1640,6 +1734,18 @@ export class RemoteClient {
         this.codecMode = 'hevc';
       } else if (codec === 'h264') {
         this.codecMode = 'h264';
+      }
+      const ss = jsonAsObject(msg['streamState'] as Object);
+      if (ss) {
+        this.callbacks.onStreamState?.({
+          encoder: jsonStr(ss, 'encoder'),
+          width: jsonNum(ss, 'width', 0),
+          height: jsonNum(ss, 'height', 0),
+          fps: jsonNum(ss, 'fps', 0),
+          kbps: jsonNum(ss, 'kbps', 0),
+          codec: jsonStr(ss, 'codec', this.codecMode),
+          chroma444: jsonBool(ss, 'chroma444', false),
+        });
       }
       return;
     }
@@ -2116,10 +2222,11 @@ export class RemoteClient {
 }
 
 export function getPresetByKey(key: string): QualityPreset {
+  const target = key === 'balanced' ? 'hd' : key;
   for (let i = 0; i < QUALITY_PRESETS.length; i++) {
-    if (QUALITY_PRESETS[i].key === key) {
+    if (QUALITY_PRESETS[i].key === target) {
       return QUALITY_PRESETS[i];
     }
   }
-  return QUALITY_PRESETS[1];
+  return QUALITY_PRESETS[0];
 }

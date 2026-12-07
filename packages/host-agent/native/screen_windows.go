@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"os"
 	"runtime"
 	"sync"
 	"syscall"
@@ -35,6 +36,7 @@ var (
 	procGetCursorInfo                 = user32.NewProc("GetCursorInfo")
 	procGetIconInfo                   = user32.NewProc("GetIconInfo")
 	procDrawIconEx                    = user32.NewProc("DrawIconEx")
+	procLoadCursorW                   = user32.NewProc("LoadCursorW")
 
 	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC               = gdi32.NewProc("DeleteDC")
@@ -48,6 +50,7 @@ var (
 	procSetStretchBltMode      = gdi32.NewProc("SetStretchBltMode")
 	procSetBrushOrgEx          = gdi32.NewProc("SetBrushOrgEx")
 	procGetDIBits              = gdi32.NewProc("GetDIBits")
+	procGetObjectW             = gdi32.NewProc("GetObjectW")
 )
 
 const (
@@ -96,13 +99,14 @@ type bitmapInfoHeader struct {
 }
 
 type displayInfo struct {
-	ID      int    `json:"id"`
-	Name    string `json:"name"`
-	Left    int    `json:"left"`
-	Top     int    `json:"top"`
-	Width   int    `json:"width"`
-	Height  int    `json:"height"`
-	Primary bool   `json:"primary"`
+	ID      int                 `json:"id"`
+	Name    string              `json:"name"`
+	Left    int                 `json:"left"`
+	Top     int                 `json:"top"`
+	Width   int                 `json:"width"`
+	Height  int                 `json:"height"`
+	Primary bool                `json:"primary"`
+	Modes   []displayModeOption `json:"modes,omitempty"`
 }
 
 func initPlatform() {
@@ -127,6 +131,16 @@ type iconInfo struct {
 	YHotspot uint32
 	HbmMask  uintptr
 	HbmColor uintptr
+}
+
+type winBitmap struct {
+	BmType       int32
+	BmWidth      int32
+	BmHeight     int32
+	BmWidthBytes int32
+	BmPlanes     uint16
+	BmBitsPixel  uint16
+	BmBits       uintptr
 }
 
 type sessionFrameState struct {
@@ -282,6 +296,7 @@ func initEnumDisplaysCallback() {
 					Width:   int(mi.RcMonitor.Right - mi.RcMonitor.Left),
 					Height:  int(mi.RcMonitor.Bottom - mi.RcMonitor.Top),
 					Primary: (mi.DwFlags & monitorinfoPrimary) != 0,
+					Modes:   enumerateDisplayModes(name),
 				})
 			}
 			return 1
@@ -363,15 +378,57 @@ func waitForSlot(paceMS int) {
 	paceMu.Unlock()
 }
 
+type captureJobResult struct {
+	meta map[string]any
+	data []byte
+	err  error
+}
+
+type captureJob struct {
+	req    captureReq
+	respCh chan captureJobResult
+}
+
+var (
+	captureWorkerOnce sync.Once
+	captureJobCh      chan captureJob
+)
+
+func ensureCaptureWorker() chan captureJob {
+	captureWorkerOnce.Do(func() {
+		ch := make(chan captureJob, 16)
+		captureJobCh = ch
+		go func() {
+			runtime.LockOSThread()
+			for job := range ch {
+				meta, data, err := captureDisplayWorker(job.req)
+				job.respCh <- captureJobResult{meta: meta, data: data, err: err}
+			}
+		}()
+	})
+	return captureJobCh
+}
+
 func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 	waitForSlot(req.PaceMS)
+	job := captureJob{
+		req:    req,
+		respCh: make(chan captureJobResult, 1),
+	}
+	ensureCaptureWorker() <- job
+	res := <-job.respCh
+	return res.meta, res.data, res.err
+}
+
+func captureDisplayWorker(req captureReq) (map[string]any, []byte, error) {
 	startedAt := time.Now()
 	captureMu.Lock()
 	defer captureMu.Unlock()
 
 	// When running as SYSTEM in the interactive session, follow the visible
-	// desktop so a locked workstation still yields real pixels.
-	if detach := attachInputDesktop(); detach != nil {
+	// desktop only when it actually changes so locked UI stays accessible without
+	// thrashing DXGI Desktop Duplication on every frame.
+	if detach := attachInputDesktopWithHooks(func() { dxgiState.release() }); detach != nil {
 		defer detach()
 	}
 
@@ -388,7 +445,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		scale = 0.75
 	}
 	quality := req.Quality
-	if quality < 15 || quality > 95 {
+	if quality < 15 || quality > 100 {
 		quality = 70
 	}
 
@@ -429,11 +486,15 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 	backendMs := float64(time.Since(capBackendStart).Microseconds()) / 1000
 	if !usedDxgi || dxgiErr != nil {
 		captureBackend = "gdi"
+		rop := uintptr(srccopy)
+		if os.Getenv("REMOTEDECK_GDI_CAPTUREBLT") == "1" {
+			rop |= captureblt
+		}
 		if outW == disp.Width && outH == disp.Height {
 			ok, _, err := procBitBlt.Call(
 				hdcMem, 0, 0, uintptr(outW), uintptr(outH),
 				hdcScreen, uintptr(disp.Left), uintptr(disp.Top),
-				srccopy|captureblt,
+				rop,
 			)
 			if ok == 0 {
 				return nil, nil, fmt.Errorf("BitBlt failed: %v", err)
@@ -444,7 +505,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 			ok, _, err := procStretchBlt.Call(
 				hdcMem, 0, 0, uintptr(outW), uintptr(outH),
 				hdcScreen, uintptr(disp.Left), uintptr(disp.Top), uintptr(disp.Width), uintptr(disp.Height),
-				srccopy|captureblt,
+				rop,
 			)
 			if ok == 0 {
 				return nil, nil, fmt.Errorf("StretchBlt failed: %v", err)
@@ -453,7 +514,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 	}
 
 	if !req.SeparateCursor {
-		drawSystemCursor(hdcMem, disp, outW, outH)
+		drawSystemCursor(hdcMem, raw, disp, outW, outH)
 		dxgiCachedHash = ""
 	}
 	procGdiFlush.Call()
@@ -469,6 +530,9 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 				"hx":  shape.HotX,
 				"hy":  shape.HotY,
 				"png": shape.PngB64,
+			}
+			if shape.CSS != "" {
+				cursorShapeOut["css"] = shape.CSS
 			}
 		}
 	}
@@ -603,7 +667,7 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 		}
 		prevVideoRoiKey = roiKey
 		setVideoRoiMeta(roiMeta)
-		if err := startVideoEncoderIfNeededWithOpts(vidW, vidH, req.FPS, req.Quality, req.VideoCodec, req.Chroma444); err != nil {
+		if err := startVideoEncoderIfNeededWithBitrate(vidW, vidH, req.FPS, req.Quality, req.TargetKbps, req.VideoCodec, req.Chroma444); err != nil {
 			return nil, nil, err
 		}
 		if err := feedVideoFrame(vidBuf, vidW, vidH); err != nil {
@@ -1058,7 +1122,160 @@ func ensureCaptureSurface(hdcScreen uintptr, w, h int) error {
 	return nil
 }
 
-func drawSystemCursor(hdcMem uintptr, disp displayInfo, outW, outH int) {
+func cursorBitmapSize(ii iconInfo) (int, int) {
+	var bm winBitmap
+	if ii.HbmColor != 0 {
+		n, _, _ := procGetObjectW.Call(ii.HbmColor, unsafe.Sizeof(bm), uintptr(unsafe.Pointer(&bm)))
+		if n > 0 && bm.BmWidth > 0 && bm.BmHeight > 0 {
+			return int(bm.BmWidth), int(bm.BmHeight)
+		}
+	}
+	if ii.HbmMask != 0 {
+		n, _, _ := procGetObjectW.Call(ii.HbmMask, unsafe.Sizeof(bm), uintptr(unsafe.Pointer(&bm)))
+		if n > 0 && bm.BmWidth > 0 && bm.BmHeight > 0 {
+			h := int(bm.BmHeight)
+			// Monochrome cursor masks stack AND mask above XOR mask.
+			if h > 1 && h%2 == 0 {
+				h /= 2
+			}
+			return int(bm.BmWidth), h
+		}
+	}
+	return 32, 32
+}
+
+func scaleCursorDims(srcW, srcH, hotX, hotY int) (cw, ch, hx, hy int) {
+	if srcW <= 0 {
+		srcW = 32
+	}
+	if srcH <= 0 {
+		srcH = 32
+	}
+	cw, ch = srcW, srcH
+	maxDim := cw
+	if ch > maxDim {
+		maxDim = ch
+	}
+	if maxDim > 64 {
+		cw = (cw*64 + maxDim/2) / maxDim
+		ch = (ch*64 + maxDim/2) / maxDim
+		if cw < 1 {
+			cw = 1
+		}
+		if ch < 1 {
+			ch = 1
+		}
+	} else if maxDim < 16 {
+		cw = (cw*16 + maxDim/2) / maxDim
+		ch = (ch*16 + maxDim/2) / maxDim
+		if cw < 1 {
+			cw = 1
+		}
+		if ch < 1 {
+			ch = 1
+		}
+	}
+	hx = (hotX*cw + srcW/2) / srcW
+	hy = (hotY*ch + srcH/2) / srcH
+	if hx < 0 {
+		hx = 0
+	} else if hx >= cw {
+		hx = cw - 1
+	}
+	if hy < 0 {
+		hy = 0
+	} else if hy >= ch {
+		hy = ch - 1
+	}
+	return cw, ch, hx, hy
+}
+
+var (
+	standardCursorsOnce sync.Once
+	standardCursorNames map[uintptr]string
+)
+
+func standardCursorCSS(hCursor uintptr) string {
+	if hCursor == 0 {
+		return ""
+	}
+	standardCursorsOnce.Do(func() {
+		defs := []struct {
+			id  uintptr
+			css string
+		}{
+			{32512, "default"},
+			{32513, "text"},
+			{32514, "wait"},
+			{32515, "crosshair"},
+			{32642, "nwse-resize"},
+			{32643, "nesw-resize"},
+			{32644, "ew-resize"},
+			{32645, "ns-resize"},
+			{32646, "move"},
+			{32648, "not-allowed"},
+			{32649, "pointer"},
+			{32650, "progress"},
+			{32651, "help"},
+		}
+		m := make(map[uintptr]string, len(defs))
+		for _, d := range defs {
+			h, _, _ := procLoadCursorW.Call(0, d.id)
+			if h != 0 {
+				m[h] = d.css
+			}
+		}
+		standardCursorNames = m
+	})
+	return standardCursorNames[hCursor]
+}
+
+func blendCursorNRGBA(bgra []byte, dstW, dstH int, src *image.NRGBA, drawX, drawY, cw, ch int) {
+	if src == nil || cw <= 0 || ch <= 0 || dstW <= 0 || dstH <= 0 || len(bgra) < dstW*dstH*4 {
+		return
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	for dy := 0; dy < ch; dy++ {
+		py := drawY + dy
+		if py < 0 || py >= dstH {
+			continue
+		}
+		sy := sb.Min.Y + (dy*sh)/ch
+		rowOff := py * dstW * 4
+		for dx := 0; dx < cw; dx++ {
+			px := drawX + dx
+			if px < 0 || px >= dstW {
+				continue
+			}
+			sx := sb.Min.X + (dx*sw)/cw
+			c := src.NRGBAAt(sx, sy)
+			if c.A == 0 {
+				continue
+			}
+			off := rowOff + px*4
+			if c.A == 255 {
+				bgra[off+0] = c.B
+				bgra[off+1] = c.G
+				bgra[off+2] = c.R
+				bgra[off+3] = 255
+				continue
+			}
+			a := int(c.A)
+			inv := 255 - a
+			bgra[off+0] = uint8((int(bgra[off+0])*inv + int(c.B)*a + 127) / 255)
+			bgra[off+1] = uint8((int(bgra[off+1])*inv + int(c.G)*a + 127) / 255)
+			bgra[off+2] = uint8((int(bgra[off+2])*inv + int(c.R)*a + 127) / 255)
+			bgra[off+3] = 255
+		}
+	}
+}
+
+func drawSystemCursor(hdcMem uintptr, raw []byte, disp displayInfo, outW, outH int) {
+	procGdiFlush.Call()
 	var ci cursorInfo
 	ci.CbSize = uint32(unsafe.Sizeof(ci))
 	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
@@ -1069,12 +1286,39 @@ func drawSystemCursor(hdcMem uintptr, disp displayInfo, outW, outH int) {
 		ci.PtScreenPos.Y < int32(disp.Top)-64 || ci.PtScreenPos.Y > int32(disp.Top+disp.Height)+64 {
 		return
 	}
+	scaleX := float64(outW) / float64(disp.Width)
+	scaleY := float64(outH) / float64(disp.Height)
+	if shape := captureCursorShape(); shape != nil && shape.Img != nil && shape.W > 0 && shape.H > 0 {
+		srcW, srcH := shape.SrcW, shape.SrcH
+		if srcW <= 0 {
+			srcW = shape.W
+		}
+		if srcH <= 0 {
+			srcH = shape.H
+		}
+		cw := int(float64(srcW) * scaleX)
+		ch := int(float64(srcH) * scaleY)
+		if cw < 16 {
+			cw = 16
+		}
+		if ch < 16 {
+			ch = 16
+		}
+		hxScaled := (shape.HotX*cw + shape.W/2) / shape.W
+		hyScaled := (shape.HotY*ch + shape.H/2) / shape.H
+		drawX := int(float64(ci.PtScreenPos.X-int32(disp.Left))*scaleX) - hxScaled
+		drawY := int(float64(ci.PtScreenPos.Y-int32(disp.Top))*scaleY) - hyScaled
+		blendCursorNRGBA(raw, outW, outH, shape.Img, drawX, drawY, cw, ch)
+		return
+	}
 	var ii iconInfo
 	var hotX, hotY int32
+	srcW, srcH := 32, 32
 	ok, _, _ := procGetIconInfo.Call(ci.HCursor, uintptr(unsafe.Pointer(&ii)))
 	if ok != 0 {
 		hotX = int32(ii.XHotspot)
 		hotY = int32(ii.YHotspot)
+		srcW, srcH = cursorBitmapSize(ii)
 		if ii.HbmMask != 0 {
 			procDeleteObject.Call(ii.HbmMask)
 		}
@@ -1082,12 +1326,10 @@ func drawSystemCursor(hdcMem uintptr, disp displayInfo, outW, outH int) {
 			procDeleteObject.Call(ii.HbmColor)
 		}
 	}
-	scaleX := float64(outW) / float64(disp.Width)
-	scaleY := float64(outH) / float64(disp.Height)
 	drawX := int(float64(ci.PtScreenPos.X-int32(disp.Left)-hotX) * scaleX)
 	drawY := int(float64(ci.PtScreenPos.Y-int32(disp.Top)-hotY) * scaleY)
-	cw := int(32 * scaleX)
-	ch := int(32 * scaleY)
+	cw := int(float64(srcW) * scaleX)
+	ch := int(float64(srcH) * scaleY)
 	if cw < 16 {
 		cw = 16
 	}
@@ -1098,13 +1340,20 @@ func drawSystemCursor(hdcMem uintptr, disp displayInfo, outW, outH int) {
 }
 
 type cachedCursorShape struct {
-	ID     uint64
-	Handle uintptr
-	W      int
-	H      int
-	HotX   int
-	HotY   int
-	PngB64 string
+	ID         uint64
+	Handle     uintptr
+	W          int
+	H          int
+	HotX       int
+	HotY       int
+	SrcW       int
+	SrcH       int
+	CSS        string
+	PngB64     string
+	Img        *image.NRGBA
+	PngHash    uint64
+	CapturedAt time.Time
+	IsStandard bool
 }
 
 var (
@@ -1139,57 +1388,42 @@ func renderIconDib(hdcRef uintptr, hCursor uintptr, w, h int, fillByte byte) ([]
 	for i := range pix {
 		pix[i] = fillByte
 	}
-	procDrawIconEx.Call(hdcMem, 0, 0, hCursor, uintptr(w), uintptr(h), 0, 0, diNormal)
+	okDraw, _, _ := procDrawIconEx.Call(hdcMem, 0, 0, hCursor, uintptr(w), uintptr(h), 0, 0, diNormal)
+	if okDraw == 0 {
+		return nil, false
+	}
 	procGdiFlush.Call()
 	out := make([]byte, len(pix))
 	copy(out, pix)
 	return out, true
 }
 
-func captureCursorShape() *cachedCursorShape {
-	var ci cursorInfo
-	ci.CbSize = uint32(unsafe.Sizeof(ci))
-	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
-	if r == 0 || (ci.Flags&cursorShowing) == 0 || ci.HCursor == 0 {
-		return nil
+func buildCursorNRGBA(blackPix, whitePix []byte, w, h int) (*image.NRGBA, bool, bool) {
+	if w <= 0 || h <= 0 || len(blackPix) < w*h*4 || len(whitePix) < w*h*4 {
+		return nil, false, false
 	}
-	cursorShapeMu.Lock()
-	defer cursorShapeMu.Unlock()
-	if cursorShapeCached != nil && cursorShapeCached.Handle == ci.HCursor {
-		return cursorShapeCached
-	}
-	var ii iconInfo
-	var hotX, hotY int
-	if ok, _, _ := procGetIconInfo.Call(ci.HCursor, uintptr(unsafe.Pointer(&ii))); ok != 0 {
-		hotX = int(ii.XHotspot)
-		hotY = int(ii.YHotspot)
-		if ii.HbmMask != 0 {
-			procDeleteObject.Call(ii.HbmMask)
-		}
-		if ii.HbmColor != 0 {
-			procDeleteObject.Call(ii.HbmColor)
-		}
-	}
-	const cw, ch = 32, 32
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
-		return nil
-	}
-	defer procReleaseDC.Call(0, hdcScreen)
-	blackPix, okB := renderIconDib(hdcScreen, ci.HCursor, cw, ch, 0x00)
-	whitePix, okW := renderIconDib(hdcScreen, ci.HCursor, cw, ch, 0xFF)
-	if !okB || !okW {
-		return nil
-	}
-	img := image.NewNRGBA(image.Rect(0, 0, cw, ch))
-	for y := 0; y < ch; y++ {
-		for x := 0; x < cw; x++ {
-			off := (y*cw + x) * 4
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	xorMask := make([]bool, w*h)
+	darkMask := make([]bool, w*h)
+	brightMask := make([]bool, w*h)
+	hasVisible := false
+	hadXor := false
+	opaqueCount := 0
+	darkCount := 0
+	brightCount := 0
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			off := idx * 4
 			bB, gB, rB := int(blackPix[off+0]), int(blackPix[off+1]), int(blackPix[off+2])
 			bW, gW, rW := int(whitePix[off+0]), int(whitePix[off+1]), int(whitePix[off+2])
-			if rW < rB && gW < gB && bW < bB {
-				// XOR-inverted monochrome cursor pixels (e.g. text I-beam): render crisp dark outline.
-				img.SetNRGBA(x, y, color.NRGBA{R: 20, G: 24, B: 32, A: 240})
+			if (rB-rW) > 16 || (gB-gW) > 16 || (bB-bW) > 16 {
+				// XOR-inverted monochrome cursor pixels (e.g. text I-beam): draw crisp dark stem; Pass 2 adds white outline.
+				xorMask[idx] = true
+				hadXor = true
+				hasVisible = true
+				img.SetNRGBA(x, y, color.NRGBA{R: 18, G: 22, B: 30, A: 255})
 				continue
 			}
 			aR := 255 - (rW - rB)
@@ -1206,25 +1440,147 @@ func captureCursorShape() *cachedCursorShape {
 			rr := (rB * 255) / a
 			gg := (gB * 255) / a
 			bb := (bB * 255) / a
-			if rr > 255 { rr = 255 }
-			if gg > 255 { gg = 255 }
-			if bb > 255 { bb = 255 }
+			if rr > 255 {
+				rr = 255
+			}
+			if gg > 255 {
+				gg = 255
+			}
+			if bb > 255 {
+				bb = 255
+			}
 			img.SetNRGBA(x, y, color.NRGBA{R: uint8(rr), G: uint8(gg), B: uint8(bb), A: uint8(a)})
+			hasVisible = true
+			if a >= 160 {
+				opaqueCount++
+				luma := (299*rr + 587*gg + 114*bb) / 1000
+				if luma < 80 {
+					darkCount++
+					darkMask[idx] = true
+				} else if luma >= 180 {
+					brightCount++
+					brightMask[idx] = true
+				}
+			}
 		}
+	}
+
+	var outlineSrc []bool
+	haloCardinal := color.NRGBA{R: 255, G: 255, B: 255, A: 245}
+	haloDiagonal := color.NRGBA{R: 255, G: 255, B: 255, A: 195}
+	if hadXor {
+		outlineSrc = xorMask
+	} else if opaqueCount > 0 && darkCount*10 >= opaqueCount*7 && brightCount*10 < opaqueCount {
+		outlineSrc = darkMask
+	} else if opaqueCount > 0 && brightCount*10 >= opaqueCount*8 && darkCount*10 < opaqueCount {
+		outlineSrc = brightMask
+		haloCardinal = color.NRGBA{R: 18, G: 22, B: 30, A: 225}
+		haloDiagonal = color.NRGBA{R: 18, G: 22, B: 30, A: 170}
+	}
+
+	if outlineSrc != nil {
+		hasSrc := func(px, py int) bool {
+			if px < 0 || px >= w || py < 0 || py >= h {
+				return false
+			}
+			return outlineSrc[py*w+px]
+		}
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				if img.NRGBAAt(x, y).A >= 200 {
+					continue
+				}
+				if hasSrc(x-1, y) || hasSrc(x+1, y) || hasSrc(x, y-1) || hasSrc(x, y+1) {
+					img.SetNRGBA(x, y, haloCardinal)
+				} else if hasSrc(x-1, y-1) || hasSrc(x+1, y-1) || hasSrc(x-1, y+1) || hasSrc(x+1, y+1) {
+					img.SetNRGBA(x, y, haloDiagonal)
+				}
+			}
+		}
+	}
+
+	return img, hasVisible, hadXor
+}
+
+func captureCursorShape() *cachedCursorShape {
+	var ci cursorInfo
+	ci.CbSize = uint32(unsafe.Sizeof(ci))
+	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
+	if r == 0 || (ci.Flags&cursorShowing) == 0 || ci.HCursor == 0 {
+		return nil
+	}
+	cursorShapeMu.Lock()
+	defer cursorShapeMu.Unlock()
+	css := standardCursorCSS(ci.HCursor)
+	isStd := css != ""
+	if cursorShapeCached != nil && cursorShapeCached.Handle == ci.HCursor &&
+		(cursorShapeCached.IsStandard || time.Since(cursorShapeCached.CapturedAt) < 250*time.Millisecond) {
+		return cursorShapeCached
+	}
+	var ii iconInfo
+	var hotX, hotY int
+	srcW, srcH := 32, 32
+	if ok, _, _ := procGetIconInfo.Call(ci.HCursor, uintptr(unsafe.Pointer(&ii))); ok != 0 {
+		hotX = int(ii.XHotspot)
+		hotY = int(ii.YHotspot)
+		srcW, srcH = cursorBitmapSize(ii)
+		if ii.HbmMask != 0 {
+			procDeleteObject.Call(ii.HbmMask)
+		}
+		if ii.HbmColor != 0 {
+			procDeleteObject.Call(ii.HbmColor)
+		}
+	}
+	cw, ch, hotX, hotY := scaleCursorDims(srcW, srcH, hotX, hotY)
+	hdcScreen, _, _ := procGetDC.Call(0)
+	if hdcScreen == 0 {
+		return nil
+	}
+	defer procReleaseDC.Call(0, hdcScreen)
+	blackPix, okB := renderIconDib(hdcScreen, ci.HCursor, cw, ch, 0x00)
+	whitePix, okW := renderIconDib(hdcScreen, ci.HCursor, cw, ch, 0xFF)
+	if !okB || !okW {
+		return nil
+	}
+	img, hasVisible, _ := buildCursorNRGBA(blackPix, whitePix, cw, ch)
+	if !hasVisible || img == nil {
+		return nil
 	}
 	var pngBuf bytes.Buffer
 	if err := png.Encode(&pngBuf, img); err != nil {
 		return nil
 	}
+	pngBytes := pngBuf.Bytes()
+	hFn := fnv.New64a()
+	_, _ = hFn.Write(pngBytes)
+	pngHash := hFn.Sum64()
+	now := time.Now()
+	if cursorShapeCached != nil &&
+		cursorShapeCached.Handle == ci.HCursor &&
+		cursorShapeCached.PngHash == pngHash &&
+		cursorShapeCached.W == cw &&
+		cursorShapeCached.H == ch &&
+		cursorShapeCached.HotX == hotX &&
+		cursorShapeCached.HotY == hotY {
+		cursorShapeCached.CapturedAt = now
+		return cursorShapeCached
+	}
 	cursorShapeSeq++
 	cursorShapeCached = &cachedCursorShape{
-		ID:     cursorShapeSeq,
-		Handle: ci.HCursor,
-		W:      cw,
-		H:      ch,
-		HotX:   hotX,
-		HotY:   hotY,
-		PngB64: base64.StdEncoding.EncodeToString(pngBuf.Bytes()),
+		ID:         cursorShapeSeq,
+		Handle:     ci.HCursor,
+		W:          cw,
+		H:          ch,
+		HotX:       hotX,
+		HotY:       hotY,
+		SrcW:       srcW,
+		SrcH:       srcH,
+		CSS:        css,
+		PngB64:     base64.StdEncoding.EncodeToString(pngBytes),
+		Img:        img,
+		PngHash:    pngHash,
+		CapturedAt: now,
+		IsStandard: isStd,
 	}
 	return cursorShapeCached
 }

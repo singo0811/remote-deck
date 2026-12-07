@@ -101,7 +101,8 @@ type captureReq struct {
 	Chroma444      bool    `json:"chroma444"`
 	RefineLossless bool    `json:"refineLossless"`
 	FPS            int     `json:"fps"`
-	PaceMS      int     `json:"paceMs"`
+	TargetKbps     int     `json:"targetKbps"`
+	PaceMS         int     `json:"paceMs"`
 	RoiX        float64 `json:"roiX"`
 	RoiY        float64 `json:"roiY"`
 	RoiW        float64 `json:"roiW"`

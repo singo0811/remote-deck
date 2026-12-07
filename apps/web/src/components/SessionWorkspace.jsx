@@ -9,14 +9,14 @@ import { RemoteCanvas } from './RemoteCanvas.jsx';
 import { TerminalPanel } from './TerminalPanel.jsx';
 import { FilePanel } from './FilePanel.jsx';
 import { ChatDrawer } from './ChatDrawer.jsx';
-
-const QUALITY_PRESETS = {
-  auto: { fps: 30, scale: 1.0, quality: 80, auto: true },
-  eco: { fps: 15, scale: 0.65, quality: 62, auto: false },
-  balanced: { fps: 24, scale: 0.85, quality: 78, auto: false },
-  hd: { fps: 24, scale: 1.0, quality: 86, auto: false },
-  uhd: { fps: 24, scale: 1.0, quality: 92, auto: false },
-};
+import {
+  QUALITY_TIER_MAP,
+  RESOLUTION_OPTIONS,
+  SCENE_PRESETS,
+  loadStreamPrefs,
+  normalizeQualityKey,
+  saveStreamPrefs,
+} from '../lib/presets.js';
 
 export function SessionWorkspace({
   tabId,
@@ -36,11 +36,20 @@ export function SessionWorkspace({
   const [toast, setToast] = useState('');
   const [reconnectMsg, setReconnectMsg] = useState('');
 
+  const initialPrefsRef = useRef(null);
+  if (!initialPrefsRef.current) {
+    initialPrefsRef.current = loadStreamPrefs();
+  }
+  const initialPrefs = initialPrefsRef.current;
+
   const [activeTab, setActiveTab] = useState(config.initialTab || 'screen');
   const [filesOpened, setFilesOpened] = useState(() => (config.initialTab || 'screen') === 'files');
   const [displays, setDisplays] = useState([]);
   const [activeDisplayId, setActiveDisplayId] = useState(0);
-  const [qualityPreset, setQualityPreset] = useState('auto');
+  const [qualityPreset, setQualityPreset] = useState(initialPrefs.qualityKey);
+  const [resolutionKey, setResolutionKey] = useState(initialPrefs.resolutionKey);
+  const [targetFps, setTargetFps] = useState(initialPrefs.fps);
+  const [customBitrateKbps, setCustomBitrateKbps] = useState(initialPrefs.customBitrateKbps);
   const [viewMode, setViewMode] = useState('fit');
   const [hudPinned, setHudPinned] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState(false);
@@ -52,10 +61,11 @@ export function SessionWorkspace({
   const [h264Ready, setH264Ready] = useState(false);
   const [clientCaps, setClientCaps] = useState({ h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '' });
   const [hostCaps, setHostCaps] = useState({ h264: false, hevc: false, chroma444: false });
-  const [chroma444, setChroma444] = useState(false);
-  const [idleRefine, setIdleRefine] = useState(false);
-  const [sharpenEnabled, setSharpenEnabled] = useState(false);
+  const [chroma444, setChroma444] = useState(initialPrefs.chroma444);
+  const [idleRefine, setIdleRefine] = useState(initialPrefs.idleRefine);
+  const [sharpenLevel, setSharpenLevel] = useState(initialPrefs.sharpenLevel);
   const [matchDisplay, setMatchDisplay] = useState(false);
+  const [streamState, setStreamState] = useState(null);
   const [telemetry, setTelemetry] = useState({ rttMs: null, fps: 0, kbps: 0, channel: null });
 
   const [chatOpen, setChatOpen] = useState(false);
@@ -99,7 +109,10 @@ export function SessionWorkspace({
   }
 
   const audioEnabledRef = useRef(false);
-  const qualityPresetRef = useRef('auto');
+  const qualityPresetRef = useRef(initialPrefs.qualityKey);
+  const resolutionKeyRef = useRef(initialPrefs.resolutionKey);
+  const targetFpsRef = useRef(initialPrefs.fps);
+  const customBitrateKbpsRef = useRef(initialPrefs.customBitrateKbps);
   const activeDisplayIdRef = useRef(0);
   const clipSyncRef = useRef(false);
   const codecModeRef = useRef('jpeg');
@@ -108,8 +121,9 @@ export function SessionWorkspace({
   const codecTouchedRef = useRef(false);
   const clientCapsRef = useRef({ h264: false, h264_444: false, hevc: false, hevc_444: false, hevcCodec: '' });
   const hostCapsRef = useRef({ h264: false, hevc: false, chroma444: false });
-  const chroma444Ref = useRef(false);
-  const idleRefineRef = useRef(false);
+  const chroma444Ref = useRef(initialPrefs.chroma444);
+  const idleRefineRef = useRef(initialPrefs.idleRefine);
+  const sharpenLevelRef = useRef(initialPrefs.sharpenLevel);
   const viewModeRef = useRef('fit');
   const viewportPhysicalRef = useRef({ width: 0, height: 0 });
   const resyncTimerRef = useRef(0);
@@ -124,11 +138,15 @@ export function SessionWorkspace({
 
   useEffect(() => { audioEnabledRef.current = audioEnabled; }, [audioEnabled]);
   useEffect(() => { qualityPresetRef.current = qualityPreset; }, [qualityPreset]);
+  useEffect(() => { resolutionKeyRef.current = resolutionKey; }, [resolutionKey]);
+  useEffect(() => { targetFpsRef.current = targetFps; }, [targetFps]);
+  useEffect(() => { customBitrateKbpsRef.current = customBitrateKbps; }, [customBitrateKbps]);
   useEffect(() => { activeDisplayIdRef.current = activeDisplayId; }, [activeDisplayId]);
   useEffect(() => { clipSyncRef.current = clipSync; }, [clipSync]);
   useEffect(() => { codecModeRef.current = codecMode; }, [codecMode]);
   useEffect(() => { chroma444Ref.current = chroma444; }, [chroma444]);
   useEffect(() => { idleRefineRef.current = idleRefine; }, [idleRefine]);
+  useEffect(() => { sharpenLevelRef.current = sharpenLevel; }, [sharpenLevel]);
   useEffect(() => { viewModeRef.current = viewMode; }, [viewMode]);
   useEffect(() => { pointerLockedRef.current = pointerLocked; }, [pointerLocked]);
   useEffect(() => { canControlRef.current = sessionInfo?.permissions?.control !== false; }, [sessionInfo]);
@@ -327,8 +345,24 @@ export function SessionWorkspace({
           tunnelUrl: authInfo.tunnelUrl,
         });
 
-        const preset = QUALITY_PRESETS[qualityPresetRef.current] || QUALITY_PRESETS.auto;
+        const resolvedMaxWidth = (rKey, vpW) => {
+          if (rKey === 'fit_window') return vpW || 0;
+          if (rKey === 'native') return 0;
+          const found = RESOLUTION_OPTIONS.find((o) => o.key === rKey);
+          return found && found.maxWidth > 0 ? found.maxWidth : 0;
+        };
+        const tierObj = QUALITY_TIER_MAP[normalizeQualityKey(qualityPresetRef.current)] || QUALITY_TIER_MAP.auto;
         const fitWidth = viewModeRef.current === 'original' ? 0 : (viewportPhysicalRef.current.width || 0);
+        const rKey = resolutionKeyRef.current;
+        const reqMaxW = resolvedMaxWidth(rKey, fitWidth);
+        const reqFps = targetFpsRef.current || tierObj.fps;
+        const customKbps = customBitrateKbpsRef.current || 0;
+        const bypassCap = Boolean(
+          tierObj.bypassChannelCap ||
+          customKbps > 0 ||
+          reqFps > 30 ||
+          (!tierObj.auto && rKey !== 'fit_window' && (rKey === 'native' || reqMaxW >= 1920)),
+        );
         if (authInfo.permissions?.view !== false) {
           t.sendJson({
             type: MSG.SCREEN_START,
@@ -339,7 +373,13 @@ export function SessionWorkspace({
             chroma444: chroma444Ref.current,
             idleRefine: idleRefineRef.current,
             clientMaxWidth: fitWidth,
-            ...preset,
+            maxWidth: reqMaxW,
+            fps: reqFps,
+            scale: 1.0,
+            quality: tierObj.quality,
+            auto: Boolean(tierObj.auto),
+            targetKbps: customKbps > 0 ? customKbps : (tierObj.targetKbps || 0),
+            bypassChannelCap: bypassCap,
           });
         }
         if (audioEnabledRef.current && authInfo.permissions?.audio !== false) {
@@ -363,6 +403,16 @@ export function SessionWorkspace({
         setAuthSeq((n) => n + 1);
       },
       onScreenFrame: (meta, jpegBytes) => {
+        const carryCursorShape = (dropped, target) => {
+          if (!Array.isArray(dropped) || dropped.length === 0 || !target || target.meta?.cursorShape?.png) return;
+          for (let i = dropped.length - 1; i >= 0; i -= 1) {
+            const shape = dropped[i]?.meta?.cursorShape;
+            if (shape?.png) {
+              target.meta = { ...target.meta, cursorShape: shape };
+              break;
+            }
+          }
+        };
         if (meta?.video || meta?.unchanged) {
           if (latestFrameRef.current && !meta?.cursorShape && !isTouch && tier === 'desktop' && !pointerLockedRef.current && canControlRef.current) {
             return;
@@ -370,18 +420,24 @@ export function SessionWorkspace({
           const item = { meta, jpegBytes: null };
           if (!latestFrameRef.current) latestFrameRef.current = item;
           frameQueueRef.current.push(item);
-          if (frameQueueRef.current.length > 24) frameQueueRef.current = frameQueueRef.current.slice(-24);
+          if (frameQueueRef.current.length > 24) {
+            const dropped = frameQueueRef.current.splice(0, frameQueueRef.current.length - 24);
+            carryCursorShape(dropped, frameQueueRef.current[0]);
+          }
           scheduleFramePaint();
           return;
         }
         const frame = { meta, jpegBytes };
         latestFrameRef.current = frame;
         if (!meta?.dirty) {
+          const dropped = frameQueueRef.current;
+          carryCursorShape(dropped, frame);
           frameQueueRef.current = [frame];
         } else {
           frameQueueRef.current.push(frame);
           if (frameQueueRef.current.length > 48) {
-            frameQueueRef.current = frameQueueRef.current.slice(-48);
+            const dropped = frameQueueRef.current.splice(0, frameQueueRef.current.length - 48);
+            carryCursorShape(dropped, frameQueueRef.current[0]);
             if (!resyncTimerRef.current) {
               resyncTimerRef.current = window.setTimeout(() => {
                 resyncTimerRef.current = 0;
@@ -435,12 +491,15 @@ export function SessionWorkspace({
           } else if (msg.error) {
             notify(`分辨率适配失败: ${msg.error}`);
           }
+        } else if (msg.type === MSG.SCREEN_CONFIG && msg.streamState) {
+          setStreamState(msg.streamState);
         } else if (msg.type === MSG.SCREEN_CONFIG && msg.videoError) {
           hostVideoRef.current = false;
           chroma444Ref.current = false;
           setChroma444(false);
           codecModeRef.current = 'jpeg';
           setCodecMode('jpeg');
+          setStreamState(null);
           notify('视频编码器不可用，已切换为 JPEG');
         } else if (msg.type === MSG.PRIVACY_SET) {
           if (msg.ok === false) {
@@ -787,14 +846,187 @@ export function SessionWorkspace({
     if (!vp) return;
     const prevW = viewportPhysicalRef.current.width;
     viewportPhysicalRef.current = { width: vp.physicalWidth || 0, height: vp.physicalHeight || 0 };
-    if (viewModeRef.current === 'original') return;
+    if (viewModeRef.current === 'original' && resolutionKeyRef.current !== 'fit_window') return;
     if (Math.abs((vp.physicalWidth || 0) - prevW) >= 48 && transportRef.current) {
-      transportRef.current.sendJson({
+      const payload = {
         type: MSG.SCREEN_CONFIG,
-        clientMaxWidth: vp.physicalWidth || 0,
-      });
+        clientMaxWidth: viewModeRef.current === 'original' ? 0 : (vp.physicalWidth || 0),
+      };
+      if (resolutionKeyRef.current === 'fit_window') {
+        payload.maxWidth = vp.physicalWidth || 0;
+      }
+      transportRef.current.sendJson(payload);
     }
   }, []);
+
+  const persistPrefs = (override = {}) => {
+    saveStreamPrefs({
+      qualityKey: override.qualityKey ?? qualityPresetRef.current,
+      resolutionKey: override.resolutionKey ?? resolutionKeyRef.current,
+      fps: override.fps ?? targetFpsRef.current,
+      customBitrateKbps: override.customBitrateKbps ?? customBitrateKbpsRef.current,
+      idleRefine: override.idleRefine ?? idleRefineRef.current,
+      sharpenLevel: override.sharpenLevel ?? sharpenLevelRef.current,
+      chroma444: override.chroma444 ?? chroma444Ref.current,
+    });
+  };
+
+  const resolveMaxWidthForKey = (rKey, vpWidth) => {
+    if (rKey === 'fit_window') return vpWidth || 0;
+    if (rKey === 'native') return 0;
+    const found = RESOLUTION_OPTIONS.find((o) => o.key === rKey);
+    return found && found.maxWidth > 0 ? found.maxWidth : 0;
+  };
+
+  const applyStreamConfig = (patch = {}, { forceKey = true, resetVideo = false } = {}) => {
+    const qKey = normalizeQualityKey(patch.qualityKey ?? qualityPresetRef.current);
+    const tierObj = QUALITY_TIER_MAP[qKey] || QUALITY_TIER_MAP.auto;
+    const rKey = patch.resolutionKey ?? resolutionKeyRef.current;
+    const nextFps = patch.fps ?? targetFpsRef.current;
+    const nextKbps = patch.customBitrateKbps !== undefined ? patch.customBitrateKbps : customBitrateKbpsRef.current;
+    const nextIdle = patch.idleRefine !== undefined ? patch.idleRefine : idleRefineRef.current;
+    const nextChroma = patch.chroma444 !== undefined ? patch.chroma444 : chroma444Ref.current;
+    const nextCodec = patch.codec ?? codecModeRef.current;
+    const nextSharpen = patch.sharpenLevel ?? sharpenLevelRef.current;
+
+    if (patch.qualityKey !== undefined) {
+      qualityPresetRef.current = qKey;
+      setQualityPreset(qKey);
+    }
+    if (patch.resolutionKey !== undefined) {
+      resolutionKeyRef.current = rKey;
+      setResolutionKey(rKey);
+    }
+    if (patch.fps !== undefined) {
+      targetFpsRef.current = nextFps;
+      setTargetFps(nextFps);
+    }
+    if (patch.customBitrateKbps !== undefined) {
+      customBitrateKbpsRef.current = nextKbps;
+      setCustomBitrateKbps(nextKbps);
+    }
+    if (patch.idleRefine !== undefined) {
+      idleRefineRef.current = nextIdle;
+      setIdleRefine(nextIdle);
+    }
+    if (patch.chroma444 !== undefined) {
+      chroma444Ref.current = nextChroma;
+      setChroma444(nextChroma);
+    }
+    if (patch.sharpenLevel !== undefined) {
+      sharpenLevelRef.current = nextSharpen;
+      setSharpenLevel(nextSharpen);
+    }
+
+    persistPrefs({
+      qualityKey: qKey,
+      resolutionKey: rKey,
+      fps: nextFps,
+      customBitrateKbps: nextKbps,
+      idleRefine: nextIdle,
+      sharpenLevel: nextSharpen,
+      chroma444: nextChroma,
+    });
+
+    const isVideo = nextCodec === 'h264' || nextCodec === 'hevc';
+    if (resetVideo && isVideo) {
+      videoRef.current?.reset();
+      armH264Watchdog();
+    }
+
+    const vpWidth = viewModeRef.current === 'original' ? 0 : (viewportPhysicalRef.current.width || 0);
+    const maxWidth = resolveMaxWidthForKey(rKey, vpWidth);
+    const bypassCap = Boolean(
+      tierObj.bypassChannelCap ||
+      nextKbps > 0 ||
+      nextFps > 30 ||
+      (!tierObj.auto && rKey !== 'fit_window' && (rKey === 'native' || maxWidth >= 1920)),
+    );
+
+    transportRef.current?.sendJson({
+      type: MSG.SCREEN_CONFIG,
+      fps: nextFps,
+      scale: 1.0,
+      quality: tierObj.quality,
+      auto: Boolean(tierObj.auto),
+      maxWidth,
+      clientMaxWidth: vpWidth,
+      targetKbps: nextKbps > 0 ? nextKbps : (tierObj.targetKbps || 0),
+      bypassChannelCap: bypassCap,
+      idleRefine: Boolean(nextIdle),
+      chroma444: Boolean(nextChroma),
+      codec: nextCodec,
+      forceKey,
+    });
+  };
+
+  const handleSetRemoteDisplayMode = (width, height) => {
+    const t = transportRef.current;
+    if (!t) return;
+    if (!width || !height) {
+      t.sendJson({
+        type: MSG.DISPLAY_MODE,
+        displayId: activeDisplayIdRef.current,
+        restore: true,
+      });
+      notify('正在恢复远端显示器原始分辨率...');
+    } else {
+      t.sendJson({
+        type: MSG.DISPLAY_MODE,
+        displayId: activeDisplayIdRef.current,
+        width,
+        height,
+      });
+      notify(`正在切换远端分辨率 (${width}×${height})...`);
+    }
+  };
+
+  const handleApplyScene = (sceneKey) => {
+    const scene = SCENE_PRESETS.find((s) => s.key === sceneKey);
+    if (!scene) return;
+    let nextCodec = codecModeRef.current;
+    let next444 = false;
+    if (nextCodec === 'jpeg') {
+      if ((scene.key === 'office' || scene.key === 'original') && clientCapsRef.current.hevc && hostCapsRef.current.hevc) {
+        codecTouchedRef.current = true;
+        nextCodec = 'hevc';
+        codecModeRef.current = 'hevc';
+        setCodecMode('hevc');
+      } else if (h264ReadyRef.current && hostCapsRef.current.h264) {
+        nextCodec = 'h264';
+        codecModeRef.current = 'h264';
+        setCodecMode('h264');
+      }
+    }
+    if (scene.prefer444) {
+      if (clientCapsRef.current.hevc_444 && hostCapsRef.current.hevc) {
+        codecTouchedRef.current = true;
+        nextCodec = 'hevc';
+        codecModeRef.current = 'hevc';
+        setCodecMode('hevc');
+        next444 = true;
+      } else if (clientCapsRef.current.h264_444 && hostCapsRef.current.chroma444 && nextCodec !== 'jpeg') {
+        nextCodec = 'h264';
+        codecModeRef.current = 'h264';
+        setCodecMode('h264');
+        next444 = true;
+      }
+    }
+    applyStreamConfig(
+      {
+        qualityKey: scene.qualityKey,
+        resolutionKey: scene.resolutionKey,
+        fps: scene.fps,
+        customBitrateKbps: scene.customBitrateKbps,
+        idleRefine: scene.idleRefine,
+        sharpenLevel: scene.sharpenLevel,
+        chroma444: next444,
+        codec: nextCodec,
+      },
+      { forceKey: true, resetVideo: nextCodec === 'h264' || nextCodec === 'hevc' },
+    );
+    notify(`已应用方案: ${scene.label}`);
+  };
 
   const handleToggleMatchDisplay = () => {
     const t = transportRef.current;
@@ -859,17 +1091,38 @@ export function SessionWorkspace({
         }}
         qualityPreset={qualityPreset}
         onChangeQuality={(k) => {
-          setQualityPreset(k);
-          if (codecModeRef.current === 'h264' || codecModeRef.current === 'hevc') {
-            videoRef.current?.reset();
-            armH264Watchdog();
-          }
-          transportRef.current?.sendJson({
-            type: MSG.SCREEN_CONFIG,
-            ...(QUALITY_PRESETS[k] || QUALITY_PRESETS.balanced),
-            forceKey: true,
-          });
+          const norm = normalizeQualityKey(k);
+          const tierObj = QUALITY_TIER_MAP[norm] || QUALITY_TIER_MAP.auto;
+          applyStreamConfig(
+            {
+              qualityKey: norm,
+              fps: tierObj.fps,
+              customBitrateKbps: 0,
+              idleRefine: tierObj.idleRefine,
+            },
+            { forceKey: true, resetVideo: codecModeRef.current === 'h264' || codecModeRef.current === 'hevc' },
+          );
         }}
+        resolutionKey={resolutionKey}
+        onChangeResolution={(rKey) => {
+          applyStreamConfig(
+            { resolutionKey: rKey },
+            { forceKey: true, resetVideo: codecModeRef.current === 'h264' || codecModeRef.current === 'hevc' },
+          );
+        }}
+        targetFps={targetFps}
+        onChangeFps={(fps) => {
+          applyStreamConfig(
+            { fps },
+            { forceKey: true, resetVideo: codecModeRef.current === 'h264' || codecModeRef.current === 'hevc' },
+          );
+        }}
+        customBitrateKbps={customBitrateKbps}
+        onChangeBitrate={(kbps) => {
+          applyStreamConfig({ customBitrateKbps: kbps }, { forceKey: true, resetVideo: false });
+        }}
+        onApplyScene={handleApplyScene}
+        streamState={streamState}
         codecMode={codecMode}
         h264Ready={h264Ready}
         clientCaps={clientCaps}
@@ -883,6 +1136,7 @@ export function SessionWorkspace({
             m = 'h264';
           }
           if (m !== 'jpeg') armH264Watchdog();
+          else setStreamState(null);
           codecModeRef.current = m;
           setCodecMode(m);
           videoRef.current?.reset();
@@ -891,32 +1145,32 @@ export function SessionWorkspace({
         chroma444={chroma444}
         onToggleChroma444={() => {
           const next = !chroma444;
-          chroma444Ref.current = next;
-          setChroma444(next);
-          videoRef.current?.reset();
           if (next && clientCapsRef.current.hevc_444 && hostCapsRef.current.hevc) {
             codecTouchedRef.current = true;
             codecModeRef.current = 'hevc';
             setCodecMode('hevc');
-            armH264Watchdog();
-            transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, codec: 'hevc', chroma444: true, forceKey: true });
+            applyStreamConfig({ chroma444: true, codec: 'hevc' }, { forceKey: true, resetVideo: true });
             notify('已开启真彩 4:4:4 (HEVC 全色度)');
             return;
           }
-          if (codecModeRef.current !== 'jpeg') armH264Watchdog();
-          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, chroma444: next, forceKey: true });
+          applyStreamConfig(
+            { chroma444: next },
+            { forceKey: true, resetVideo: codecModeRef.current !== 'jpeg' },
+          );
         }}
         idleRefine={idleRefine}
         onToggleIdleRefine={() => {
-          const next = !idleRefine;
-          idleRefineRef.current = next;
-          setIdleRefine(next);
-          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, idleRefine: next });
+          applyStreamConfig({ idleRefine: !idleRefine }, { forceKey: false, resetVideo: false });
         }}
-        sharpenEnabled={sharpenEnabled}
-        onToggleSharpen={() => setSharpenEnabled((v) => !v)}
+        sharpenLevel={sharpenLevel}
+        onChangeSharpenLevel={(lvl) => {
+          sharpenLevelRef.current = lvl;
+          setSharpenLevel(lvl);
+          persistPrefs({ sharpenLevel: lvl });
+        }}
         matchDisplay={matchDisplay}
         onToggleMatchDisplay={handleToggleMatchDisplay}
+        onSetRemoteDisplayMode={handleSetRemoteDisplayMode}
         audioEnabled={audioEnabled}
         onToggleAudio={handleToggleAudio}
         privacyEnabled={privacyEnabled}
@@ -1011,7 +1265,7 @@ export function SessionWorkspace({
               videoRef={videoRef}
               canControl={permissions.control !== false}
               viewMode={viewMode}
-              sharpenEnabled={sharpenEnabled}
+              sharpenLevel={sharpenLevel}
               onViewportSize={handleViewportSize}
               onRequestKeyFrame={requestKeyFrame}
               canvasRefExternal={canvasElRef}

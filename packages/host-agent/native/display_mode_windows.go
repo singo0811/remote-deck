@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,6 +62,81 @@ type displayModeCandidate struct {
 	Height     uint32
 	Freq       uint32
 	BitsPerPel uint32
+}
+
+type displayModeOption struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
+	Freq   int `json:"freq"`
+}
+
+func dedupeDisplayModes(candidates []displayModeCandidate) []displayModeOption {
+	bestBySize := map[[2]uint32]uint32{}
+	for _, m := range candidates {
+		if m.BitsPerPel != 0 && m.BitsPerPel < 32 {
+			continue
+		}
+		if m.Width < 1024 || m.Height < 720 {
+			continue
+		}
+		key := [2]uint32{m.Width, m.Height}
+		if cur, ok := bestBySize[key]; !ok || m.Freq > cur {
+			bestBySize[key] = m.Freq
+		}
+	}
+	out := make([]displayModeOption, 0, len(bestBySize))
+	for k, freq := range bestBySize {
+		out = append(out, displayModeOption{
+			Width:  int(k[0]),
+			Height: int(k[1]),
+			Freq:   int(freq),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		areaI := out[i].Width * out[i].Height
+		areaJ := out[j].Width * out[j].Height
+		if areaI != areaJ {
+			return areaI > areaJ
+		}
+		if out[i].Width != out[j].Width {
+			return out[i].Width > out[j].Width
+		}
+		return out[i].Freq > out[j].Freq
+	})
+	if len(out) > 16 {
+		out = out[:16]
+	}
+	return out
+}
+
+func enumerateDisplayModes(devName string) []displayModeOption {
+	devPtr := displayDevicePtr(devName)
+	var candidates []displayModeCandidate
+	for i := uintptr(0); i < 512; i++ {
+		var cand devModeW
+		cand.DmSize = uint16(unsafe.Sizeof(cand))
+		r, _, _ := procEnumDisplaySettingsW.Call(uintptr(unsafe.Pointer(devPtr)), i, uintptr(unsafe.Pointer(&cand)))
+		if r == 0 {
+			break
+		}
+		candidates = append(candidates, displayModeCandidate{
+			Width:      cand.DmPelsWidth,
+			Height:     cand.DmPelsHeight,
+			Freq:       cand.DmDisplayFrequency,
+			BitsPerPel: cand.DmBitsPerPel,
+		})
+	}
+	return dedupeDisplayModes(candidates)
+}
+
+func displayModesEqual(a, b devModeW) bool {
+	if a.DmPelsWidth != b.DmPelsWidth || a.DmPelsHeight != b.DmPelsHeight || a.DmDisplayFrequency != b.DmDisplayFrequency {
+		return false
+	}
+	if a.DmBitsPerPel != 0 && b.DmBitsPerPel != 0 && a.DmBitsPerPel != b.DmBitsPerPel {
+		return false
+	}
+	return true
 }
 
 func pickBestDisplayMode(modes []displayModeCandidate, targetW, targetH, origFreq uint32) (displayModeCandidate, bool) {
@@ -211,6 +287,19 @@ func setDisplayMode(displayID, targetW, targetH int) (map[string]any, error) {
 	if chosen.DmSize == 0 {
 		return nil, fmt.Errorf("failed to resolve picked mode %dx%d", picked.Width, picked.Height)
 	}
+	if displayModesEqual(orig, chosen) {
+		displays, _ := listDisplaysCached()
+		return map[string]any{
+			"ok":             true,
+			"unchanged":      true,
+			"width":          int(orig.DmPelsWidth),
+			"height":         int(orig.DmPelsHeight),
+			"freq":           int(orig.DmDisplayFrequency),
+			"originalWidth":  int(baseline.DmPelsWidth),
+			"originalHeight": int(baseline.DmPelsHeight),
+			"displays":       displays,
+		}, nil
+	}
 	chosen.DmFields |= dmBitsPerPelFlag | dmPelsWidthFlag | dmPelsHeightFlag | dmDisplayFrequencyFlag
 
 	ret, _, _ := procChangeDisplaySettingsExW.Call(
@@ -248,6 +337,12 @@ func restoreAllDisplayModes() {
 	}
 	for devKey, orig := range savedDisplayModes {
 		devPtr := displayDevicePtr(devKey)
+		var cur devModeW
+		cur.DmSize = uint16(unsafe.Sizeof(cur))
+		ok, _, _ := procEnumDisplaySettingsW.Call(uintptr(unsafe.Pointer(devPtr)), enumCurrentSettings, uintptr(unsafe.Pointer(&cur)))
+		if ok != 0 && displayModesEqual(cur, orig) {
+			continue
+		}
 		origCopy := orig
 		origCopy.DmSize = uint16(unsafe.Sizeof(origCopy))
 		origCopy.DmFields |= dmBitsPerPelFlag | dmPelsWidthFlag | dmPelsHeightFlag | dmDisplayFrequencyFlag

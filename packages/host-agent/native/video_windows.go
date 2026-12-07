@@ -8,8 +8,21 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+const createNoWindow = 0x08000000
+
+func configureHiddenCmd(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
 
 var (
 	encListOnce     sync.Once
@@ -34,7 +47,9 @@ func ffmpegEncodersList(ffmpeg string) string {
 	encListOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders").Output()
+		cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders")
+		configureHiddenCmd(cmd)
+		out, err := cmd.Output()
 		if err == nil {
 			encListCache = string(out)
 		}
@@ -64,6 +79,7 @@ func testQsvEncoder(ffmpeg, encoder, muxer string) bool {
 		"-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=0.2",
 		"-c:v", encoder, "-f", muxer, "pipe:1",
 	)
+	configureHiddenCmd(cmd)
 	out, err := cmd.Output()
 	return err == nil && len(out) > 0
 }
@@ -97,6 +113,7 @@ func useQsvHevc444Encoder(ffmpeg string) bool {
 			"-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=0.2",
 			"-c:v", "hevc_qsv", "-profile:v", "rext", "-pix_fmt", "vuyx", "-f", "hevc", "pipe:1",
 		)
+		configureHiddenCmd(cmd)
 		out, err := cmd.Output()
 		qsvHevc444OK = err == nil && len(out) > 0
 	})
@@ -113,6 +130,7 @@ func testNvencPipeline(ffmpeg, encoder, profile, pixFmt, muxer string) bool {
 		"-profile:v", profile, "-rc", "cbr", "-b:v", "2000k",
 		"-pix_fmt", pixFmt, "-f", muxer, "pipe:1",
 	)
+	configureHiddenCmd(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return false
@@ -137,7 +155,7 @@ func testNvencPipeline(ffmpeg, encoder, profile, pixFmt, muxer string) bool {
 	var ok bool
 	select {
 	case ok = <-gotCh:
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(1500 * time.Millisecond):
 		ok = false
 	}
 	_ = in.Close()
@@ -181,15 +199,20 @@ func useHevcNvenc444Encoder(ffmpeg string) bool {
 }
 
 func startVideoEncoder(w, h, fps, quality int) error {
-	return startVideoEncoderWithOpts(w, h, fps, quality, "h264", false)
+	return startVideoEncoderWithBitrate(w, h, fps, quality, 0, "h264", false)
 }
 
 func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 bool) error {
+	return startVideoEncoderWithBitrate(w, h, fps, quality, 0, codec, chroma444)
+}
+
+func startVideoEncoderWithBitrate(w, h, fps, quality, explicitKbps int, codec string, chroma444 bool) error {
 	normCodec := normalizeVideoCodec(codec)
+	kbps := resolveTargetKbps(w, h, fps, quality, explicitKbps)
 	videoMu.Lock()
 	defer videoMu.Unlock()
 	if videoRunning.Load() {
-		if videoW == w && videoH == h && videoFPS == fps && videoKbps == encoderTargetKbps(w, h, fps, quality) && videoCodec == normCodec && videoChroma444 == chroma444 {
+		if videoW == w && videoH == h && videoFPS == fps && !bitrateChangedEnough(videoKbps, kbps) && videoCodec == normCodec && videoChroma444 == chroma444 {
 			return nil
 		}
 		stopVideoEncoderLocked()
@@ -198,61 +221,27 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 		return fmt.Errorf("invalid video size %dx%d", w, h)
 	}
 	if fps < 5 || fps > 60 {
-		fps = 20
+		fps = 24
 	}
 	if !videoEncoderAvailable() {
 		return fmt.Errorf("ffmpeg not found in PATH")
 	}
 
-	kbps := encoderTargetKbps(w, h, fps, quality)
 	crf := encoderSharpCrf(quality)
 	maxKbps := kbps + kbps/2
 	bufKbps := maxKbps * 2
 	gop := fps * 2
 	if gop < 40 {
 		gop = 40
-	} else if gop > 60 {
-		gop = 60
+	} else if gop > 120 {
+		gop = 120
 	}
 
 	muxFormat := "h264"
 	var encoderArgs []string
 	if normCodec == "hevc" {
 		muxFormat = "hevc"
-		if !chroma444 && useQsvHevcEncoder("ffmpeg") {
-			videoEncoderName = "hevc_qsv"
-			encoderArgs = []string{
-				"-c:v", "hevc_qsv",
-				"-preset", "faster",
-				"-global_quality", fmt.Sprintf("%d", crf),
-				"-look_ahead", "0",
-				"-async_depth", "1",
-				"-bf", "0",
-				"-idr_interval", "0",
-				"-b:v", fmt.Sprintf("%dk", kbps),
-				"-maxrate", fmt.Sprintf("%dk", maxKbps),
-				"-bufsize", fmt.Sprintf("%dk", bufKbps),
-				"-pix_fmt", "nv12",
-				"-g", fmt.Sprintf("%d", gop),
-			}
-		} else if chroma444 && useQsvHevc444Encoder("ffmpeg") {
-			videoEncoderName = "hevc_qsv_444"
-			encoderArgs = []string{
-				"-c:v", "hevc_qsv",
-				"-preset", "faster",
-				"-global_quality", fmt.Sprintf("%d", crf),
-				"-look_ahead", "0",
-				"-async_depth", "1",
-				"-bf", "0",
-				"-idr_interval", "0",
-				"-profile:v", "rext",
-				"-b:v", fmt.Sprintf("%dk", kbps),
-				"-maxrate", fmt.Sprintf("%dk", maxKbps),
-				"-bufsize", fmt.Sprintf("%dk", bufKbps),
-				"-pix_fmt", "vuyx",
-				"-g", fmt.Sprintf("%d", gop),
-			}
-		} else if chroma444 && useHevcNvenc444Encoder("ffmpeg") {
+		if chroma444 && useHevcNvenc444Encoder("ffmpeg") {
 			videoEncoderName = "hevc_nvenc"
 			encoderArgs = []string{
 				"-c:v", "hevc_nvenc",
@@ -290,6 +279,39 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 				"-pix_fmt", "yuv420p",
 				"-g", fmt.Sprintf("%d", gop),
 			}
+		} else if chroma444 && useQsvHevc444Encoder("ffmpeg") {
+			videoEncoderName = "hevc_qsv_444"
+			encoderArgs = []string{
+				"-c:v", "hevc_qsv",
+				"-preset", "faster",
+				"-global_quality", fmt.Sprintf("%d", crf),
+				"-look_ahead", "0",
+				"-async_depth", "1",
+				"-bf", "0",
+				"-idr_interval", "0",
+				"-profile:v", "rext",
+				"-b:v", fmt.Sprintf("%dk", kbps),
+				"-maxrate", fmt.Sprintf("%dk", maxKbps),
+				"-bufsize", fmt.Sprintf("%dk", bufKbps),
+				"-pix_fmt", "vuyx",
+				"-g", fmt.Sprintf("%d", gop),
+			}
+		} else if !chroma444 && useQsvHevcEncoder("ffmpeg") {
+			videoEncoderName = "hevc_qsv"
+			encoderArgs = []string{
+				"-c:v", "hevc_qsv",
+				"-preset", "faster",
+				"-global_quality", fmt.Sprintf("%d", crf),
+				"-look_ahead", "0",
+				"-async_depth", "1",
+				"-bf", "0",
+				"-idr_interval", "0",
+				"-b:v", fmt.Sprintf("%dk", kbps),
+				"-maxrate", fmt.Sprintf("%dk", maxKbps),
+				"-bufsize", fmt.Sprintf("%dk", bufKbps),
+				"-pix_fmt", "nv12",
+				"-g", fmt.Sprintf("%d", gop),
+			}
 		} else {
 			videoEncoderName = "libx265"
 			hevcCrf := crf + 2
@@ -313,23 +335,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 			}
 		}
 	} else {
-		if !chroma444 && useQsvEncoder("ffmpeg") {
-			videoEncoderName = "h264_qsv"
-			encoderArgs = []string{
-				"-c:v", "h264_qsv",
-				"-preset", "faster",
-				"-global_quality", fmt.Sprintf("%d", crf),
-				"-look_ahead", "0",
-				"-async_depth", "1",
-				"-bf", "0",
-				"-idr_interval", "0",
-				"-b:v", fmt.Sprintf("%dk", kbps),
-				"-maxrate", fmt.Sprintf("%dk", maxKbps),
-				"-bufsize", fmt.Sprintf("%dk", bufKbps),
-				"-pix_fmt", "nv12",
-				"-g", fmt.Sprintf("%d", gop),
-			}
-		} else if chroma444 && useNvenc444Encoder("ffmpeg") {
+		if chroma444 && useNvenc444Encoder("ffmpeg") {
 			videoEncoderName = "h264_nvenc"
 			encoderArgs = []string{
 				"-c:v", "h264_nvenc",
@@ -365,6 +371,22 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 				"-maxrate", fmt.Sprintf("%dk", maxKbps),
 				"-bufsize", fmt.Sprintf("%dk", bufKbps),
 				"-pix_fmt", "yuv420p",
+				"-g", fmt.Sprintf("%d", gop),
+			}
+		} else if !chroma444 && useQsvEncoder("ffmpeg") {
+			videoEncoderName = "h264_qsv"
+			encoderArgs = []string{
+				"-c:v", "h264_qsv",
+				"-preset", "faster",
+				"-global_quality", fmt.Sprintf("%d", crf),
+				"-look_ahead", "0",
+				"-async_depth", "1",
+				"-bf", "0",
+				"-idr_interval", "0",
+				"-b:v", fmt.Sprintf("%dk", kbps),
+				"-maxrate", fmt.Sprintf("%dk", maxKbps),
+				"-bufsize", fmt.Sprintf("%dk", bufKbps),
+				"-pix_fmt", "nv12",
 				"-g", fmt.Sprintf("%d", gop),
 			}
 		} else {

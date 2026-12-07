@@ -14,7 +14,14 @@ const outDir = path.join(repoRoot, 'dist/RemoteDeck-harmony');
 const cliArgs = process.argv.slice(2);
 const agcMode = cliArgs.includes('--agc');
 const appMode = agcMode || cliArgs.includes('--app');
+const unsignedMode = cliArgs.includes('--unsigned');
 const buildMode = cliArgs.includes('--debug') ? 'debug' : 'release';
+const bundleIdx = cliArgs.indexOf('--bundle-name');
+const agcBundleName =
+  (bundleIdx >= 0 && cliArgs[bundleIdx + 1])
+    || (cliArgs.find((a) => a.startsWith('--bundle-name=')) || '').slice('--bundle-name='.length)
+    || process.env.HARMONY_AGC_BUNDLE_NAME
+    || 'online.miaosizhineng.remotedeck';
 
 const devEcoCandidates = [
   'C:\\Program Files\\Huawei\\DevEco Studio',
@@ -113,10 +120,10 @@ function parseJson5Loose(raw) {
   return JSON.parse(noTrailingCommas);
 }
 
-console.log(`Staging HarmonyOS project (${appMode ? (agcMode ? 'AGC APP' : 'APP') : 'HAP'}, mode=${buildMode}) -> ${stageDir}`);
+console.log(`Staging HarmonyOS project (${appMode ? (agcMode ? 'AGC APP' : 'APP') : (unsignedMode ? 'Unsigned HAP' : 'HAP')}, mode=${buildMode}) -> ${stageDir}`);
 const stageProfilePath = path.join(stageDir, 'build-profile.json5');
 let preservedDebugSigning = null;
-if (existsSync(stageProfilePath)) {
+if (!unsignedMode && existsSync(stageProfilePath)) {
   try {
     const existingProfile = parseJson5Loose(await fs.readFile(stageProfilePath, 'utf8'));
     if (Array.isArray(existingProfile?.app?.signingConfigs) && existingProfile.app.signingConfigs.length > 0) {
@@ -135,7 +142,9 @@ if (existsSync(stageProfilePath)) {
 }
 
 let activeSigningConfigs = null;
-if (appMode) {
+if (unsignedMode) {
+  activeSigningConfigs = null;
+} else if (appMode) {
   if (existsSync(releaseSigningCache)) {
     try {
       const rawRel = parseJson5Loose(await fs.readFile(releaseSigningCache, 'utf8'));
@@ -185,7 +194,12 @@ if (agcMode) {
     'export const IS_AGC_RELEASE: boolean = true;\n',
     'utf8',
   );
-  console.log('Applied AGC release stage mutations (IS_AGC_RELEASE=true, omitted libtsnet_bridge.so)');
+  const stageAppJsonPath = path.join(stageDir, 'AppScope/app.json5');
+  const stageAppJson = parseJson5Loose(await fs.readFile(stageAppJsonPath, 'utf8'));
+  stageAppJson.app = stageAppJson.app || {};
+  stageAppJson.app.bundleName = agcBundleName;
+  await fs.writeFile(stageAppJsonPath, `${JSON.stringify(stageAppJson, null, 2)}\n`, 'utf8');
+  console.log(`Applied AGC release stage mutations (bundleName=${agcBundleName}, IS_AGC_RELEASE=true, omitted libtsnet_bridge.so)`);
 }
 
 try {
@@ -199,13 +213,13 @@ try {
     console.log('Injected signingConfigs into staged build-profile.json5');
   } else {
     stagedProfile.app.signingConfigs = [];
-    if (appMode && Array.isArray(stagedProfile.app.products)) {
+    if ((appMode || unsignedMode) && Array.isArray(stagedProfile.app.products)) {
       for (const prod of stagedProfile.app.products) {
         if (prod && typeof prod === 'object') {
           delete prod.signingConfig;
         }
       }
-      console.log('No release signingConfigs found; building unsigned Release .app');
+      console.log(unsignedMode ? 'Unsigned mode (--unsigned); building unsigned package' : 'No release signingConfigs found; building unsigned Release .app');
     }
   }
   await fs.writeFile(stageProfilePath, `${JSON.stringify(stagedProfile, null, 2)}\n`, 'utf8');
@@ -217,6 +231,12 @@ const env = {
   ...process.env,
   DEVECO_SDK_HOME: sdkHome,
 };
+const bundledNodeDir = path.join(devEcoHome, 'tools/node');
+if (existsSync(path.join(bundledNodeDir, 'node.exe'))) {
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+  env[pathKey] = `${bundledNodeDir}${path.delimiter}${env[pathKey] || ''}`;
+  env.NODE_HOME = bundledNodeDir;
+}
 
 function runTool(cmd, args) {
   const res = spawnSync('cmd.exe', ['/c', cmd, ...args], {

@@ -22,7 +22,9 @@ func opusEncoderAvailable() bool {
 		if _, err := exec.LookPath("ffmpeg"); err != nil {
 			return
 		}
-		out, err := exec.Command("ffmpeg", "-hide_banner", "-encoders").Output()
+		cmd := exec.Command("ffmpeg", "-hide_banner", "-encoders")
+		configureHiddenCmd(cmd)
+		out, err := cmd.Output()
 		if err != nil {
 			return
 		}
@@ -71,6 +73,7 @@ func startOpusEncoder(sampleRate, channels, bitrateKbps int, onPacket func(pkt [
 	}
 
 	cmd := exec.Command("ffmpeg", args...)
+	configureHiddenCmd(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

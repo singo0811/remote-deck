@@ -581,14 +581,21 @@ export struct ScreenPane {
     return Math.max(0, rect.y + this.localCursorY * rect.h - 6);
   }
 
+  private cursorDisplayScale(shape: CursorShapeInfo): number {
+    const maxDim = Math.max(16, shape.w || 32, shape.h || 32);
+    return maxDim > 28 ? 28 / maxDim : 1;
+  }
+
   private cursorImagePosX(shape: CursorShapeInfo): number {
     const rect = this.getRenderedImageRect();
-    return rect.x + this.localCursorX * rect.w - shape.hx * 0.75;
+    const s = this.cursorDisplayScale(shape);
+    return rect.x + this.localCursorX * rect.w - shape.hx * s;
   }
 
   private cursorImagePosY(shape: CursorShapeInfo): number {
     const rect = this.getRenderedImageRect();
-    return rect.y + this.localCursorY * rect.h - shape.hy * 0.75;
+    const s = this.cursorDisplayScale(shape);
+    return rect.y + this.localCursorY * rect.h - shape.hy * s;
   }
 
   private cursorScreenX(): number {
@@ -1033,8 +1040,8 @@ export struct ScreenPane {
 
             if ((this.videoActive || this.pixelMap !== null) && this.cursorShape !== null && this.cursorShape.png.length > 0) {
               Image(`data:image/png;base64,${this.cursorShape.png}`)
-                .width(Math.max(12, (this.cursorShape.w || 32) * 0.75))
-                .height(Math.max(12, (this.cursorShape.h || 32) * 0.75))
+                .width(Math.max(16, (this.cursorShape.w || 32) * this.cursorDisplayScale(this.cursorShape)))
+                .height(Math.max(16, (this.cursorShape.h || 32) * this.cursorDisplayScale(this.cursorShape)))
                 .objectFit(ImageFit.Contain)
                 .position({
                   x: this.cursorImagePosX(this.cursorShape),

@@ -84,3 +84,26 @@ test('HEVC codec uses high-res auto tiers and respects viewport clientMaxWidth',
   assert.equal(hevcZoom.maxWidth, 0);
   assert.ok(hevcZoom.quality >= 92);
 });
+
+test('bypassChannelCap unlocks 60 FPS, full resolution and custom bitrate with ABR safety', () => {
+  const manual60 = {
+    fps: 60,
+    scale: 1.0,
+    quality: 98,
+    maxWidth: 0,
+    targetKbps: 45000,
+    bypassChannelCap: true,
+    auto: false,
+    codec: 'hevc',
+  };
+  const clean = effectiveStreamParams(manual60, { abrLevel: 0, channel: 'relay' });
+  assert.equal(clean.fps, 60);
+  assert.equal(clean.maxWidth, 0);
+  assert.equal(clean.quality, 98);
+  assert.equal(clean.targetKbps, 45000);
+
+  const congested = effectiveStreamParams(manual60, { abrLevel: 2, channel: 'relay' });
+  assert.equal(congested.fps, 60);
+  assert.ok(congested.quality < clean.quality, 'congestion must still trim quality');
+  assert.ok(congested.targetKbps > 0 && congested.targetKbps < clean.targetKbps, 'congestion must scale custom targetKbps');
+});

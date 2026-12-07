@@ -185,10 +185,15 @@ func startVideoEncoder(w, h, fps, quality int) error {
 }
 
 func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 bool) error {
+	return startVideoEncoderWithBitrate(w, h, fps, quality, 0, codec, chroma444)
+}
+
+func startVideoEncoderWithBitrate(w, h, fps, quality, explicitKbps int, codec string, chroma444 bool) error {
+	kbps := resolveTargetKbps(w, h, fps, quality, explicitKbps)
 	videoMu.Lock()
 	defer videoMu.Unlock()
 	if videoRunning.Load() {
-		if videoW == w && videoH == h && videoFPS == fps && videoKbps == encoderTargetKbps(w, h, fps, quality) {
+		if videoW == w && videoH == h && videoFPS == fps && !bitrateChangedEnough(videoKbps, kbps) {
 			return nil
 		}
 		stopVideoEncoderLocked()
@@ -231,6 +236,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 		}
 	}
 
+	maxKbps := kbps + kbps/2
 	var filterAndCodec []string
 	if dev := vaapiRenderDevice(); dev != "" {
 		preInput = []string{"-vaapi_device", dev}
@@ -238,8 +244,8 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 			"-vf", fmt.Sprintf("scale=%d:%d,format=nv12,hwupload", w, h),
 			"-c:v", "h264_vaapi",
 			"-profile:v", "constrained_baseline",
-			"-b:v", "6000k",
-			"-maxrate", "8000k",
+			"-b:v", fmt.Sprintf("%dk", kbps),
+			"-maxrate", fmt.Sprintf("%dk", maxKbps),
 			"-g", strconv.Itoa(fps * 2),
 		}
 	} else {
@@ -249,7 +255,8 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 			"-preset", "ultrafast",
 			"-tune", "zerolatency",
 			"-profile:v", "baseline",
-			"-crf", "23",
+			"-crf", fmt.Sprintf("%d", encoderSharpCrf(quality)),
+			"-maxrate", fmt.Sprintf("%dk", maxKbps),
 			"-pix_fmt", "yuv420p",
 			"-g", strconv.Itoa(fps * 2),
 			"-x264-params", "repeat-headers=1:scenecut=0:bframes=0:rc-lookahead=0:slice-max-size=65000",
@@ -261,7 +268,7 @@ func startVideoEncoderWithOpts(w, h, fps, quality int, codec string, chroma444 b
 	args = append(args, inputArgs...)
 	args = append(args, filterAndCodec...)
 	args = append(args, "-flush_packets", "1", "-f", "h264", "pipe:1")
-	return startFfmpegVideoCmd(args, false, w, h, fps, encoderTargetKbps(w, h, fps, quality))
+	return startFfmpegVideoCmd(args, false, w, h, fps, kbps)
 }
 
 func injectMousePlatform(req mouseReq, disp displayInfo, px, py int) error {

@@ -28,6 +28,7 @@ export class MsgType {
   static readonly SCREEN_STOP: string = 'screen_stop';
   static readonly SCREEN_CONFIG: string = 'screen_config';
   static readonly DISPLAYS_INFO: string = 'displays_info';
+  static readonly DISPLAY_MODE: string = 'display_mode';
 
   static readonly AUDIO_START: string = 'audio_start';
   static readonly AUDIO_STOP: string = 'audio_stop';
@@ -72,6 +73,12 @@ export class MsgType {
   static readonly PONG: string = 'pong';
 }
 
+export interface DisplayModeOption {
+  width: number;
+  height: number;
+  freq: number;
+}
+
 export interface DisplayInfo {
   id: number;
   name: string;
@@ -80,6 +87,17 @@ export interface DisplayInfo {
   width: number;
   height: number;
   primary: boolean;
+  modes?: DisplayModeOption[];
+}
+
+export interface StreamStateInfo {
+  encoder: string;
+  width: number;
+  height: number;
+  fps: number;
+  kbps: number;
+  codec: string;
+  chroma444: boolean;
 }
 
 export interface PermissionsInfo {
@@ -151,9 +169,47 @@ export interface DecodedEnvelope {
 export interface QualityPreset {
   key: string;
   label: string;
+  auto: boolean;
   fps: number;
   scale: number;
   quality: number;
+  targetKbps: number;
+  defaultMaxWidth: number;
+  bypassChannelCap: boolean;
+  idleRefine: boolean;
+}
+
+export interface ResolutionPreset {
+  key: string;
+  label: string;
+  maxWidth: number;
+}
+
+export interface BitratePreset {
+  kbps: number;
+  label: string;
+}
+
+export interface ScenePreset {
+  key: string;
+  label: string;
+  qualityKey: string;
+  resolutionKey: string;
+  fps: number;
+  targetKbps: number;
+  idleRefine: boolean;
+  codec: string;
+}
+
+export interface StreamConfigOptions {
+  resolutionKey?: string;
+  fps?: number;
+  targetKbps?: number;
+  maxWidth?: number;
+  bypassChannelCap?: boolean;
+  idleRefine?: boolean;
+  codec?: string;
+  forceKey?: boolean;
 }
 
 export interface QuickHotkey {
@@ -373,10 +429,21 @@ export interface OutMsgScreen {
   auto?: boolean;
   allowDirty?: boolean;
   maxWidth?: number;
+  targetKbps?: number;
+  bypassChannelCap?: boolean;
+  forceKey?: boolean;
   singleFrame?: boolean;
   separateCursor?: boolean;
   codec?: string;
   idleRefine?: boolean;
+}
+
+export interface OutMsgDisplayMode {
+  type: string;
+  displayId: number;
+  width?: number;
+  height?: number;
+  restore?: boolean;
 }
 
 export interface OutMsgPrivacy {
@@ -512,11 +579,141 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 export const QUALITY_PRESETS: QualityPreset[] = [
-  { key: 'auto', label: '智能', fps: 30, scale: 1.0, quality: 86 },
-  { key: 'eco', label: '流畅', fps: 20, scale: 0.6, quality: 65 },
-  { key: 'balanced', label: '均衡', fps: 24, scale: 0.85, quality: 82 },
-  { key: 'hd', label: '超清', fps: 30, scale: 1.0, quality: 90 },
-  { key: 'uhd', label: '原画', fps: 24, scale: 1.0, quality: 95 },
+  {
+    key: 'auto',
+    label: '智能',
+    auto: true,
+    fps: 30,
+    scale: 1.0,
+    quality: 84,
+    targetKbps: 0,
+    defaultMaxWidth: 0,
+    bypassChannelCap: false,
+    idleRefine: true,
+  },
+  {
+    key: 'eco',
+    label: '流畅',
+    auto: false,
+    fps: 24,
+    scale: 1.0,
+    quality: 56,
+    targetKbps: 2000,
+    defaultMaxWidth: 1280,
+    bypassChannelCap: false,
+    idleRefine: false,
+  },
+  {
+    key: 'hd',
+    label: '高清',
+    auto: false,
+    fps: 30,
+    scale: 1.0,
+    quality: 74,
+    targetKbps: 5000,
+    defaultMaxWidth: 1920,
+    bypassChannelCap: false,
+    idleRefine: true,
+  },
+  {
+    key: 'uhd',
+    label: '超清',
+    auto: false,
+    fps: 30,
+    scale: 1.0,
+    quality: 85,
+    targetKbps: 12000,
+    defaultMaxWidth: 2560,
+    bypassChannelCap: true,
+    idleRefine: true,
+  },
+  {
+    key: 'extreme',
+    label: '极清',
+    auto: false,
+    fps: 60,
+    scale: 1.0,
+    quality: 91,
+    targetKbps: 24000,
+    defaultMaxWidth: 3840,
+    bypassChannelCap: true,
+    idleRefine: true,
+  },
+  {
+    key: 'original',
+    label: '原画',
+    auto: false,
+    fps: 60,
+    scale: 1.0,
+    quality: 98,
+    targetKbps: 45000,
+    defaultMaxWidth: 0,
+    bypassChannelCap: true,
+    idleRefine: true,
+  },
+];
+
+export const RESOLUTION_PRESETS: ResolutionPreset[] = [
+  { key: 'native', label: '原始', maxWidth: 0 },
+  { key: '2160p', label: '4K', maxWidth: 3840 },
+  { key: '1440p', label: '2K', maxWidth: 2560 },
+  { key: '1080p', label: '1080P', maxWidth: 1920 },
+  { key: '900p', label: '900P', maxWidth: 1600 },
+  { key: '720p', label: '720P', maxWidth: 1280 },
+];
+
+export const FPS_PRESETS: number[] = [24, 30, 45, 60];
+
+export const BITRATE_PRESETS: BitratePreset[] = [
+  { kbps: 0, label: '自动' },
+  { kbps: 4000, label: '4M' },
+  { kbps: 8000, label: '8M' },
+  { kbps: 15000, label: '15M' },
+  { kbps: 25000, label: '25M' },
+  { kbps: 45000, label: '45M' },
+];
+
+export const SCENE_PRESETS: ScenePreset[] = [
+  {
+    key: 'office',
+    label: '办公清晰',
+    qualityKey: 'extreme',
+    resolutionKey: 'native',
+    fps: 30,
+    targetKbps: 0,
+    idleRefine: true,
+    codec: 'hevc',
+  },
+  {
+    key: 'smooth',
+    label: '高帧流畅',
+    qualityKey: 'uhd',
+    resolutionKey: '1080p',
+    fps: 60,
+    targetKbps: 0,
+    idleRefine: false,
+    codec: 'h264',
+  },
+  {
+    key: 'eco',
+    label: '省流',
+    qualityKey: 'eco',
+    resolutionKey: '720p',
+    fps: 24,
+    targetKbps: 0,
+    idleRefine: false,
+    codec: 'h264',
+  },
+  {
+    key: 'original',
+    label: '原画直出',
+    qualityKey: 'original',
+    resolutionKey: 'native',
+    fps: 60,
+    targetKbps: 0,
+    idleRefine: true,
+    codec: 'hevc',
+  },
 ];
 
 export const QUICK_HOTKEYS: QuickHotkey[] = [

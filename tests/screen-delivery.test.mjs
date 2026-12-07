@@ -13,8 +13,10 @@ import {
   DC_CHUNK_KIND,
   DC_CHUNK_PAYLOAD_BYTES,
   DcMessageAssembler,
+  FRAME_KIND,
   MSG,
   RTC_VIDEO_CHANNEL,
+  decodeBinaryEnvelope,
   packetizeDcMessage,
 } from '../packages/shared/src/index.mjs';
 
@@ -690,5 +692,99 @@ test('WebRTC drop falls back seamlessly to open Relay channel without reconnecti
     transport.disconnect();
     await agent.stop();
     await relay.stop();
+  }
+});
+
+test('HostAgent retries cursorShape when transport.sendBinary drops the frame', { timeout: 15_000 }, async () => {
+  const agent = new HostAgent({ lanPort: 0, lanHost: '127.0.0.1', discoveryPort: 0, deviceId: 'RD-CUR-0001', pin: 'CURTEST1' });
+  agent.native.getSysInfo = async () => ({
+    elevated: false,
+    videoEncoder: false,
+    videoCapabilities: { h264: false, hevc: false, chroma444: false },
+  });
+  agent.native.listDisplays = async () => [{ id: 0, width: 1280, height: 720, primary: true }];
+
+  const seenCursorShapeIds = [];
+  let seqCounter = 0;
+  agent.captureBridge = {
+    captureFrame: async (req) => {
+      seenCursorShapeIds.push(req.cursorShapeId);
+      seqCounter += 1;
+      await delay(15);
+      const shape = req.cursorShapeId === 7
+        ? undefined
+        : { id: 7, w: 32, h: 32, hx: 16, hy: 16, png: 'AAAA' };
+      return {
+        meta: {
+          width: 1280,
+          height: 720,
+          seq: seqCounter,
+          hash: `cur-h-${seqCounter}`,
+          cursorX: 0.4,
+          cursorY: 0.6,
+          ...(shape ? { cursorShape: shape } : null),
+        },
+        jpeg: Buffer.from([0xff, 0xd8, seqCounter & 0xff, 0xd9]),
+      };
+    },
+  };
+
+  const clientShapes = [];
+  let dropOnce = true;
+  let spyInstalled = false;
+  const transport = new RemoteTransport({
+    onAuthenticated: () => {
+      if (!spyInstalled) {
+        spyInstalled = true;
+        for (const sess of agent.sessions) {
+          const origSendBinary = sess.transport.sendBinary;
+          sess.transport.sendBinary = (u8) => {
+            try {
+              const env = decodeBinaryEnvelope(u8);
+              if (env.kind === FRAME_KIND.SCREEN && env.meta?.cursorShape?.id === 7 && dropOnce) {
+                dropOnce = false;
+                return false;
+              }
+            } catch {}
+            return origSendBinary(u8);
+          };
+        }
+      }
+      transport.sendJson({ type: MSG.SCREEN_START, codec: 'jpeg', allowDirty: false, separateCursor: true, fps: 30, quality: 80 });
+    },
+    onScreenFrame: (meta) => {
+      if (meta?.cursorShape?.id) {
+        clientShapes.push(meta.cursorShape.id);
+      }
+    },
+  });
+
+  async function waitFor(condition, message) {
+    const deadline = Date.now() + 10_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, message);
+      await delay(20);
+    }
+  }
+
+  try {
+    await agent.start();
+    await transport.connect({
+      mode: 'direct',
+      serverUrl: `ws://127.0.0.1:${agent.lanPort}/ws`,
+      deviceId: agent.deviceId,
+      pin: 'CURTEST1',
+    });
+
+    await waitFor(
+      () => clientShapes.includes(7) && seenCursorShapeIds.includes(7),
+      'cursorShape was not retried and acknowledged after initial send drop',
+    );
+    assert.equal(seenCursorShapeIds[0], 0);
+    assert.equal(seenCursorShapeIds[1], 0, 'cursorShapeId must remain 0 after failed sendBinary so capture retries shape');
+    assert.ok(seenCursorShapeIds.indexOf(7) >= 2);
+  } finally {
+    transport.disconnect();
+    await agent.stop();
   }
 });

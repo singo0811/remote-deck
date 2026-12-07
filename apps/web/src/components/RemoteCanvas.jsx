@@ -2,6 +2,11 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { MSG } from '../lib/protocol.js';
 import { QUICK_HOTKEYS, eventToVk } from '../lib/keymap.js';
 
+const SAFE_CSS_CURSORS = new Set([
+  'default', 'text', 'pointer', 'crosshair', 'move', 'wait', 'progress',
+  'ew-resize', 'ns-resize', 'nesw-resize', 'nwse-resize', 'not-allowed', 'help',
+]);
+
 export function RemoteCanvas({
   tier,
   isTouch,
@@ -13,6 +18,7 @@ export function RemoteCanvas({
   canControl,
   viewMode = 'fit',
   sharpenEnabled = false,
+  sharpenLevel = 'off',
   onViewportSize = null,
   onRequestKeyFrame = null,
   canvasRefExternal = null,
@@ -86,9 +92,12 @@ export function RemoteCanvas({
 
   const nativeCursorCss = useMemo(() => {
     if (!useNativeDesktopCursor || !cursorShape?.png) return '';
-    const hx = Math.max(0, Math.min(31, Math.round(cursorShape.hx || 0)));
-    const hy = Math.max(0, Math.min(31, Math.round(cursorShape.hy || 0)));
-    return `url("data:image/png;base64,${cursorShape.png}") ${hx} ${hy}, default`;
+    const maxX = Math.max(0, (cursorShape.w || 32) - 1);
+    const maxY = Math.max(0, (cursorShape.h || 32) - 1);
+    const hx = Math.max(0, Math.min(maxX, Math.round(cursorShape.hx || 0)));
+    const hy = Math.max(0, Math.min(maxY, Math.round(cursorShape.hy || 0)));
+    const fallback = SAFE_CSS_CURSORS.has(cursorShape.css) ? cursorShape.css : 'default';
+    return `url("data:image/png;base64,${cursorShape.png}") ${hx} ${hy}, ${fallback}`;
   }, [useNativeDesktopCursor, cursorShape]);
 
   useEffect(() => {
@@ -1071,9 +1080,17 @@ export function RemoteCanvas({
       imageRendering: zoom >= 2 ? 'pixelated' : 'auto',
     };
   }
+  const resolvedSharpen = sharpenLevel && sharpenLevel !== 'off'
+    ? sharpenLevel
+    : (sharpenEnabled ? 'medium' : 'off');
+  const sharpenMatrix = resolvedSharpen === 'high'
+    ? '0 -0.5 0 -0.5 3.0 -0.5 0 -0.5 0'
+    : resolvedSharpen === 'low'
+      ? '0 -0.18 0 -0.18 1.72 -0.18 0 -0.18 0'
+      : '0 -0.32 0 -0.32 2.28 -0.32 0 -0.32 0';
   const canvasInlineStyle = {
     ...originalCssStyle,
-    ...(sharpenEnabled ? { filter: `url(#${sharpFilterId})` } : null),
+    ...(resolvedSharpen !== 'off' ? { filter: `url(#${sharpFilterId})` } : null),
     ...(nativeCursorCss ? { cursor: nativeCursorCss } : null),
   };
 
@@ -1082,7 +1099,7 @@ export function RemoteCanvas({
       <svg width="0" height="0" style={{ position: 'absolute', pointerEvents: 'none' }} aria-hidden="true">
         <defs>
           <filter id={sharpFilterId}>
-            <feConvolveMatrix order="3" kernelMatrix="0 -0.32 0 -0.32 2.28 -0.32 0 -0.32 0" preserveAlpha="true" />
+            <feConvolveMatrix order="3" kernelMatrix={sharpenMatrix} preserveAlpha="true" />
           </filter>
         </defs>
       </svg>
@@ -1194,22 +1211,27 @@ export function RemoteCanvas({
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
           />
-          {hasFrame && cursorShape?.png && !useNativeDesktopCursor && (
-            <img
-              src={`data:image/png;base64,${cursorShape.png}`}
-              alt=""
-              className="rd-remote-cursor"
-              draggable={false}
-              style={{
-                left: `${cursorUi.x * 100}%`,
-                top: `${cursorUi.y * 100}%`,
-                width: `${cursorShape.w || 32}px`,
-                height: `${cursorShape.h || 32}px`,
-                marginLeft: `${-(cursorShape.hx || 0)}px`,
-                marginTop: `${-(cursorShape.hy || 0)}px`,
-              }}
-            />
-          )}
+          {hasFrame && cursorShape?.png && !useNativeDesktopCursor && (() => {
+            const rawW = cursorShape.w || 32;
+            const rawH = cursorShape.h || 32;
+            const curScale = rawW > 40 || rawH > 40 ? 32 / Math.max(rawW, rawH) : 1;
+            return (
+              <img
+                src={`data:image/png;base64,${cursorShape.png}`}
+                alt=""
+                className="rd-remote-cursor"
+                draggable={false}
+                style={{
+                  left: `${cursorUi.x * 100}%`,
+                  top: `${cursorUi.y * 100}%`,
+                  width: `${rawW * curScale}px`,
+                  height: `${rawH * curScale}px`,
+                  marginLeft: `${-(cursorShape.hx || 0) * curScale}px`,
+                  marginTop: `${-(cursorShape.hy || 0) * curScale}px`,
+                }}
+              />
+            );
+          })()}
           {hasFrame && touchMode === 'trackpad' && !cursorShape?.png && (
             <div
               className="virtual-cursor"

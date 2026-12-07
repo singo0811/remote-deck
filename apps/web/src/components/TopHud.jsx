@@ -153,10 +153,11 @@ export function TopHud({
           aria-label="画质档位"
         >
           <option value="auto">自动</option>
-          <option value="eco">省流</option>
-          <option value="balanced">均衡</option>
+          <option value="eco">流畅</option>
           <option value="hd">高清</option>
-          <option value="uhd">原画</option>
+          <option value="uhd">超清</option>
+          <option value="extreme">极清</option>
+          <option value="original">原画</option>
         </select>
 
         {permissions?.control !== false && (activeTab === 'screen' || activeTab === 'split') && onSendHotkey && (

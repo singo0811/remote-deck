@@ -297,3 +297,30 @@ func TestHevcAnd444RealEncoding(t *testing.T) {
 	runCase("hevc", false, "hevc")
 	runCase("hevc", true, "hevc")
 }
+
+func TestDedupeAndEqualDisplayModes(t *testing.T) {
+	cands := []displayModeCandidate{
+		{Width: 800, Height: 600, Freq: 60, BitsPerPel: 32},
+		{Width: 1920, Height: 1080, Freq: 60, BitsPerPel: 16},
+		{Width: 1920, Height: 1080, Freq: 60, BitsPerPel: 32},
+		{Width: 1920, Height: 1080, Freq: 120, BitsPerPel: 32},
+		{Width: 3440, Height: 1440, Freq: 99, BitsPerPel: 32},
+		{Width: 2560, Height: 1440, Freq: 60, BitsPerPel: 32},
+	}
+	opts := dedupeDisplayModes(cands)
+	if len(opts) != 3 {
+		t.Fatalf("expected 3 deduped modes, got %d (%+v)", len(opts), opts)
+	}
+	if opts[0].Width != 3440 || opts[1].Width != 2560 || opts[2].Width != 1920 || opts[2].Freq != 120 {
+		t.Fatalf("unexpected mode sort/dedupe order: %+v", opts)
+	}
+	a := devModeW{DmPelsWidth: 3440, DmPelsHeight: 1440, DmDisplayFrequency: 99, DmBitsPerPel: 32}
+	b := devModeW{DmPelsWidth: 3440, DmPelsHeight: 1440, DmDisplayFrequency: 99, DmBitsPerPel: 32}
+	if !displayModesEqual(a, b) {
+		t.Fatal("identical modes must compare equal")
+	}
+	b.DmDisplayFrequency = 60
+	if displayModesEqual(a, b) {
+		t.Fatal("different refresh rate must not compare equal")
+	}
+}

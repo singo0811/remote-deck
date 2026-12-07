@@ -20,6 +20,12 @@ bridge.on('video_packet', ({ meta, data }) => {
   }
 });
 
+bridge.on('json_event', (msg) => {
+  if (msg) {
+    parentPort.postMessage({ type: 'json_event', msg });
+  }
+});
+
 parentPort.on('message', async (msg) => {
   if (!msg) return;
   if (msg.type === 'capture') {
