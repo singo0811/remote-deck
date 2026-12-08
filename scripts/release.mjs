@@ -306,13 +306,13 @@ async function publishRelease(version, { notes, notesFile }) {
   const installersDir = path.join(repoRoot, 'dist/installers');
   const tag = `v${version}`;
   const assets = [
+    path.join(installersDir, 'SHA256SUMS.txt'),
+    path.join(installersDir, 'hot-manifest.json'),
     path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.exe`),
     path.join(installersDir, `RemoteDeck-${version}-Setup-win-x64.zip`),
     path.join(installersDir, `RemoteDeck-${version}-win-x64.zip`),
     path.join(installersDir, `RemoteDeck-${version}-web-hot.zip`),
     path.join(installersDir, `RemoteDeck-${version}-harmony.hap`),
-    path.join(installersDir, 'hot-manifest.json'),
-    path.join(installersDir, 'SHA256SUMS.txt'),
   ];
   for (const file of assets) {
     if (!existsSync(file)) {
@@ -336,13 +336,14 @@ async function publishRelease(version, { notes, notesFile }) {
     return;
   }
 
-  const args = ['release', 'create', tag, ...assets, '--repo', GITHUB_REPO, '--title', `RemoteDeck ${version}`];
+  const args = ['release', 'create', tag, ...assets, '--repo', GITHUB_REPO, '--title', `RemoteDeck ${version}`, '--draft'];
   if (notesFile) {
     args.push('--notes-file', notesFile);
   } else {
     args.push('--notes', notes || `RemoteDeck ${version}`);
   }
   runCmd('gh', args);
+  runCmd('gh', ['release', 'edit', tag, '--repo', GITHUB_REPO, '--draft=false']);
 }
 
 async function main() {

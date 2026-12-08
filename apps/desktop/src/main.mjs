@@ -165,7 +165,16 @@ if (!gotLock) {
 
 let mainWindow = null;
 let sessionPillWindow = null;
+let pillExpanded = false;
+let pillHiddenForSession = false;
+let pillDragging = false;
+let pillLastActiveCount = 0;
 let tray = null;
+
+const PILL_COLLAPSED_W = 24;
+const PILL_COLLAPSED_H = 48;
+const PILL_EXPANDED_W = 300;
+const PILL_EXPANDED_H = 36;
 let agent = null;
 let reusedHostStatus = null;
 let reusedStatusTimer = null;
@@ -377,6 +386,8 @@ let desktopSettings = {
   passwordMode: 'both',
   tunnelToken: '',
   tunnelHostname: '',
+  pillSide: 'right',
+  pillTopRatio: 0.22,
   permissions: { view: true, control: true, terminal: true, files: true, audio: true },
 };
 
@@ -782,25 +793,96 @@ async function saveSettings() {
   }
 }
 
+function getPillWorkArea(preferWindowDisplay = false) {
+  if (preferWindowDisplay && sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+    const b = sessionPillWindow.getBounds();
+    const disp = screen.getDisplayNearestPoint({
+      x: b.x + Math.round(b.width / 2),
+      y: b.y + Math.round(b.height / 2),
+    });
+    if (disp?.workArea) return disp.workArea;
+  }
+  return screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
+}
+
+function computePillBounds({ expanded = pillExpanded, preferWindowDisplay = false } = {}) {
+  const area = getPillWorkArea(preferWindowDisplay);
+  const side = desktopSettings.pillSide === 'left' ? 'left' : 'right';
+  const rawRatio = Number(desktopSettings.pillTopRatio);
+  const topRatio = Number.isFinite(rawRatio) ? Math.min(0.92, Math.max(0.05, rawRatio)) : 0.22;
+  const width = expanded ? PILL_EXPANDED_W : PILL_COLLAPSED_W;
+  const height = expanded ? PILL_EXPANDED_H : PILL_COLLAPSED_H;
+  const margin = expanded ? 6 : 0;
+  const x = side === 'left' ? area.x + margin : area.x + area.width - width - margin;
+  const centerY = area.y + Math.round(area.height * topRatio);
+  const minY = area.y + 8;
+  const maxY = Math.max(minY, area.y + area.height - height - 8);
+  const y = Math.max(minY, Math.min(maxY, centerY - Math.round(height / 2)));
+  return { x, y, width, height, side, expanded };
+}
+
+function sendPillState(extra = {}) {
+  if (!sessionPillWindow || sessionPillWindow.isDestroyed()) return;
+  const side = desktopSettings.pillSide === 'left' ? 'left' : 'right';
+  sessionPillWindow.webContents.send('rd:pill-state', {
+    expanded: pillExpanded,
+    side,
+    hidden: pillHiddenForSession,
+    ...extra,
+  });
+}
+
+function applySessionPillBounds(options = {}) {
+  if (!sessionPillWindow || sessionPillWindow.isDestroyed()) return;
+  const next = computePillBounds(options);
+  sessionPillWindow.setResizable(true);
+  sessionPillWindow.setMinimumSize(20, 20);
+  sessionPillWindow.setBounds({
+    x: next.x,
+    y: next.y,
+    width: next.width,
+    height: next.height,
+  });
+  sessionPillWindow.setResizable(false);
+}
+
 function syncSessionPill(status) {
   if (isSmokeTest || isHeadlessInstance) return;
   const activeCount = Number(status?.activeSessions || 0);
   if (activeCount <= 0) {
+    pillLastActiveCount = 0;
+    pillHiddenForSession = false;
+    pillExpanded = false;
+    pillDragging = false;
     if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
       sessionPillWindow.hide();
     }
     return;
   }
 
+  const becameActive = pillLastActiveCount <= 0;
+  pillLastActiveCount = activeCount;
+  if (becameActive) {
+    pillHiddenForSession = false;
+    pillExpanded = true;
+  }
+
+  if (pillHiddenForSession) {
+    if (sessionPillWindow && !sessionPillWindow.isDestroyed() && sessionPillWindow.isVisible()) {
+      sessionPillWindow.hide();
+    }
+    return;
+  }
+
   if (!sessionPillWindow || sessionPillWindow.isDestroyed()) {
-    const area = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
-    const pillW = 360;
-    const pillH = 52;
+    const initial = computePillBounds({ expanded: pillExpanded, preferWindowDisplay: false });
     sessionPillWindow = new BrowserWindow({
-      width: pillW,
-      height: pillH,
-      x: area.x + Math.round((area.width - pillW) / 2),
-      y: area.y + 12,
+      width: initial.width,
+      height: initial.height,
+      minWidth: 20,
+      minHeight: 20,
+      x: initial.x,
+      y: initial.y,
       frame: false,
       transparent: true,
       alwaysOnTop: true,
@@ -815,24 +897,35 @@ function syncSessionPill(status) {
         nodeIntegration: false,
       },
     });
+    sessionPillWindow.setMinimumSize(20, 20);
     sessionPillWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     sessionPillWindow.webContents.on('will-navigate', (ev) => {
       ev.preventDefault();
     });
     sessionPillWindow.on('closed', () => {
       sessionPillWindow = null;
+      pillDragging = false;
     });
     sessionPillWindow.webContents.once('did-finish-load', () => {
       if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
         sessionPillWindow.webContents.send('rd:host-status', currentStatus());
+        sendPillState({ peek: true });
       }
     });
     void sessionPillWindow.loadFile(path.join(__dirname, 'session-pill.html'));
   } else {
     sessionPillWindow.webContents.send('rd:host-status', status);
+    if (!pillDragging && becameActive) {
+      applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
+      sendPillState({ peek: true });
+    }
   }
 
   if (sessionPillWindow && !sessionPillWindow.isDestroyed() && !sessionPillWindow.isVisible()) {
+    if (!pillDragging) {
+      applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
+      sendPillState({ peek: becameActive || pillExpanded });
+    }
     sessionPillWindow.showInactive();
   }
 }
@@ -937,6 +1030,17 @@ function refreshTrayMenu(status) {
       click: async () => {
         if (agent) await agent.regeneratePin();
         else if (reusedHostStatus) await callReusedHost('pin');
+      },
+    },
+    {
+      label: pillHiddenForSession ? '显示远程悬浮条' : '隐藏远程悬浮条',
+      visible: Boolean(st && st.activeSessions > 0),
+      click: () => {
+        pillHiddenForSession = !pillHiddenForSession;
+        if (!pillHiddenForSession) pillExpanded = true;
+        else pillExpanded = false;
+        syncSessionPill(currentStatus());
+        refreshTrayMenu();
       },
     },
     {
@@ -1330,6 +1434,66 @@ function registerIpc() {
   ipcMain.handle('rd:show-main-window', () => {
     showMainWindow();
     return true;
+  });
+  ipcMain.handle('rd:pill-set-expanded', (_ev, expanded) => {
+    const nextExpanded = Boolean(expanded);
+    if (pillDragging) return false;
+    pillExpanded = nextExpanded;
+    if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
+      applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
+      sendPillState();
+    }
+    return pillExpanded;
+  });
+  ipcMain.handle('rd:pill-hide', (_ev, hidden = true) => {
+    pillHiddenForSession = Boolean(hidden);
+    if (pillHiddenForSession) pillExpanded = false;
+    syncSessionPill(currentStatus());
+    refreshTrayMenu();
+    return pillHiddenForSession;
+  });
+  ipcMain.handle('rd:pill-drag-by', (_ev, { dx = 0, dy = 0 } = {}) => {
+    if (!sessionPillWindow || sessionPillWindow.isDestroyed()) return null;
+    pillDragging = true;
+    const b = sessionPillWindow.getBounds();
+    const displays = screen.getAllDisplays();
+    const rawX = Math.round(b.x + Number(dx || 0));
+    const rawY = Math.round(b.y + Number(dy || 0));
+    const targetArea =
+      screen.getDisplayNearestPoint({
+        x: rawX + Math.round(b.width / 2),
+        y: rawY + Math.round(b.height / 2),
+      })?.workArea || getPillWorkArea(true);
+    let minAllX = targetArea.x;
+    let maxAllX = targetArea.x + targetArea.width;
+    for (const d of displays) {
+      if (d?.workArea) {
+        minAllX = Math.min(minAllX, d.workArea.x);
+        maxAllX = Math.max(maxAllX, d.workArea.x + d.workArea.width);
+      }
+    }
+    const nextX = Math.max(minAllX, Math.min(Math.max(minAllX, maxAllX - b.width), rawX));
+    const nextY = Math.max(targetArea.y + 4, Math.min(Math.max(targetArea.y + 4, targetArea.y + targetArea.height - b.height - 4), rawY));
+    sessionPillWindow.setPosition(nextX, nextY);
+    return { x: nextX, y: nextY };
+  });
+  ipcMain.handle('rd:pill-snap', async () => {
+    pillDragging = false;
+    if (!sessionPillWindow || sessionPillWindow.isDestroyed()) return null;
+    const b = sessionPillWindow.getBounds();
+    const area = getPillWorkArea(true);
+    const centerX = b.x + b.width / 2;
+    const centerY = b.y + b.height / 2;
+    const nextSide = centerX < area.x + area.width / 2 ? 'left' : 'right';
+    const nextRatio = Math.max(0.05, Math.min(0.92, (centerY - area.y) / Math.max(1, area.height)));
+    desktopSettings.pillSide = nextSide;
+    desktopSettings.pillTopRatio = Number(nextRatio.toFixed(4));
+    applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
+    sendPillState();
+    try {
+      await saveSettings();
+    } catch {}
+    return { side: nextSide, topRatio: desktopSettings.pillTopRatio, expanded: pillExpanded };
   });
   ipcMain.handle('rd:win-minimize', () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
@@ -1741,6 +1905,17 @@ if (gotLock) {
     tray.setToolTip(`RemoteDeck (${status.deviceId})`);
     tray.on('double-click', () => showMainWindow());
     refreshTrayMenu(status);
+    if (!isHeadlessInstance) {
+      const redockPill = () => {
+        if (pillDragging) return;
+        if (sessionPillWindow && !sessionPillWindow.isDestroyed() && sessionPillWindow.isVisible()) {
+          applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
+          sendPillState();
+        }
+      };
+      screen.on('display-metrics-changed', redockPill);
+      screen.on('display-removed', redockPill);
+    }
   }
 
   mainWindow = new BrowserWindow({

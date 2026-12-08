@@ -1040,3 +1040,76 @@ export function formatBytes(bytes: number): string {
   }
   return idx === 0 ? `${val} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
+
+export function formatNetworkError(
+  rawMsg: string,
+  fallback: string = '网络连接失败，请稍后重试',
+  code: number = 0,
+): string {
+  const trimmed = (rawMsg || '').trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    code === 2300006
+    || lower.includes('failed to resolve')
+    || lower.includes('could not resolve')
+    || lower.includes("couldn't resolve")
+    || lower.includes('resolve the host')
+    || lower.includes('getaddrinfo')
+    || lower.includes('name or service not known')
+    || lower.includes('nodename nor servname')
+    || lower.includes('nxdomain')
+  ) {
+    return '无法解析服务器域名，请检查网络连接或稍后重试';
+  }
+  if (
+    code === 2300007
+    || lower.includes("couldn't connect")
+    || lower.includes('could not connect')
+    || lower.includes('failed to connect')
+    || lower.includes('connection refused')
+    || lower.includes('econnrefused')
+  ) {
+    return '无法连接到服务器，请确认网络畅通或服务已启动';
+  }
+  if (
+    code === 2300028
+    || lower.includes('timed out')
+    || lower.includes('timeout')
+    || lower.includes('etimedout')
+  ) {
+    return '连接服务器超时，请检查网络后重试';
+  }
+  if (
+    code === 2300035
+    || code === 2300060
+    || lower.includes('ssl')
+    || lower.includes('tls')
+    || lower.includes('certificate')
+    || lower.includes('handshake')
+  ) {
+    return '安全连接校验失败，请检查系统时间或网络环境';
+  }
+  if (
+    lower.includes('network is unreachable')
+    || lower.includes('no route to host')
+    || lower.includes('enetunreach')
+    || lower.includes('ehostunreach')
+    || lower.includes('network down')
+  ) {
+    return '当前网络不可用，请检查 Wi-Fi 或移动数据连接';
+  }
+  if (
+    lower.includes('connection reset')
+    || lower.includes('econnreset')
+    || lower.includes('empty reply')
+    || lower.includes('recv failure')
+    || lower.includes('broken pipe')
+    || lower.includes('socket closed')
+  ) {
+    return '网络连接意外中断，请重试';
+  }
+  if (trimmed.length === 0) {
+    return fallback;
+  }
+  return trimmed;
+}

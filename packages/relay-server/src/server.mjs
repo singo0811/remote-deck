@@ -380,6 +380,20 @@ export function createRelayServer(options = {}) {
             }
           } catch {}
         }
+        if (picked.hotManifest && typeof picked.hotManifest === 'object') {
+          const hm = picked.hotManifest;
+          const applyManifestSha = (asset, sha, expectedName) => {
+            if (!asset || /^[a-f0-9]{64}$/i.test(String(asset.sha256 || '').trim())) return;
+            const normSha = String(sha || '').trim().toLowerCase();
+            if (!/^[a-f0-9]{64}$/i.test(normSha)) return;
+            if (expectedName && asset.name && String(expectedName).trim() !== String(asset.name).trim()) return;
+            asset.sha256 = normSha;
+          };
+          applyManifestSha(picked.windows, hm.windowsExeSha256, hm.windowsExeName);
+          applyManifestSha(picked.webHot, hm.webHotSha256, hm.webHotAssetName);
+          applyManifestSha(picked.harmony, hm.harmonySha256, hm.harmonyHapName);
+        }
+        const hasCompleteWinSha = !picked.windows || /^[a-f0-9]{64}$/i.test(String(picked.windows.sha256 || '').trim());
         const payload = {
           ok: true,
           repo: picked.repo,
@@ -394,7 +408,7 @@ export function createRelayServer(options = {}) {
           hotManifest: picked.hotManifest || null,
         };
         updatesCache = payload;
-        updatesCacheAt = Date.now();
+        updatesCacheAt = hasCompleteWinSha ? Date.now() : 0;
         return { ok: true, payload };
       } catch (err) {
         return { ok: false, error: err };

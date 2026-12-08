@@ -67,6 +67,7 @@ export struct ConnectPane {
   onRestartPhoneShare: () => void = () => {};
   onAccountChanged: () => void = () => {};
   onToast: (msg: string) => void = () => {};
+  onOpenLegalDoc: (docType: string) => void = () => {};
 
   @State promptDevice: RemoteDeviceInfo | null = null;
   @State promptPin: string = '';
@@ -74,17 +75,22 @@ export struct ConnectPane {
   @State showAdvancedServer: boolean = false;
   @State tsnetAuthKeyInput: string = '';
   @State showTsnetCard: boolean = false;
-  @State phoneSubTab: string = 'connect'; // 'connect' | 'devices' | 'mesh'
-  @State wideSubTab: string = 'home'; // 'home' | 'account'
+  @State activeSection: string = 'connect'; // 'connect' | 'devices' | 'account'
+  @State lastHomeSection: string = 'connect'; // 'connect' | 'devices'
   @State listFilterTab: string = 'recent'; // 'recent' | 'fav'
   @State editTarget: RecentDeviceItem | null = null;
   @State editAlias: string = '';
   @State editNote: string = '';
   @State editTags: string = '';
   @State editMac: string = '';
+  private mainScroller: Scroller = new Scroller();
 
   private t(): ThemeColors {
     return getTheme(this.isDark);
+  }
+
+  private isWideLayout(): boolean {
+    return this.tier === 'desktop' || this.tier === 'tablet';
   }
 
   private filteredRecent(): RecentDeviceItem[] {
@@ -1152,117 +1158,109 @@ export struct ConnectPane {
   build() {
     Stack() {
       Column() {
-        Scroll() {
-          Column({ space: 14 }) {
-            if (this.tier === 'desktop' || this.tier === 'tablet') {
-              Row({ space: 8 }) {
-                Button('远程连接')
-                  .height(34)
-                  .fontSize(13)
-                  .fontWeight(this.wideSubTab === 'home' ? FontWeight.Bold : FontWeight.Normal)
-                  .backgroundColor(this.wideSubTab === 'home' ? this.t().accentSoft : this.t().bgInset)
-                  .fontColor(this.wideSubTab === 'home' ? this.t().accent : this.t().textMuted)
-                  .borderRadius(8)
-                  .border({ width: 1, color: this.wideSubTab === 'home' ? this.t().accent : this.t().border })
-                  .onClick(() => {
-                    this.wideSubTab = 'home';
-                    void this.loadIdentity();
-                    void this.loadAccountDevices();
-                  })
+        if (this.isWideLayout()) {
+          Row({ space: 8 }) {
+            Button('远程连接')
+              .height(34)
+              .fontSize(13)
+              .fontWeight(this.activeSection !== 'account' ? FontWeight.Bold : FontWeight.Normal)
+              .backgroundColor(this.activeSection !== 'account' ? this.t().accentSoft : this.t().bgInset)
+              .fontColor(this.activeSection !== 'account' ? this.t().accent : this.t().textMuted)
+              .borderRadius(8)
+              .border({ width: 1, color: this.activeSection !== 'account' ? this.t().accent : this.t().border })
+              .onClick(() => {
+                this.activeSection = this.lastHomeSection;
+                void this.loadIdentity();
+                void this.loadAccountDevices();
+              })
 
-                Button('我的账号')
-                  .height(34)
-                  .fontSize(13)
-                  .fontWeight(this.wideSubTab === 'account' ? FontWeight.Bold : FontWeight.Normal)
-                  .backgroundColor(this.wideSubTab === 'account' ? this.t().accentSoft : this.t().bgInset)
-                  .fontColor(this.wideSubTab === 'account' ? this.t().accent : this.t().textMuted)
-                  .borderRadius(8)
-                  .border({ width: 1, color: this.wideSubTab === 'account' ? this.t().accent : this.t().border })
-                  .onClick(() => {
-                    this.wideSubTab = 'account';
-                  })
+            Button('我的账号')
+              .height(34)
+              .fontSize(13)
+              .fontWeight(this.activeSection === 'account' ? FontWeight.Bold : FontWeight.Normal)
+              .backgroundColor(this.activeSection === 'account' ? this.t().accentSoft : this.t().bgInset)
+              .fontColor(this.activeSection === 'account' ? this.t().accent : this.t().textMuted)
+              .borderRadius(8)
+              .border({ width: 1, color: this.activeSection === 'account' ? this.t().accent : this.t().border })
+              .onClick(() => {
+                this.activeSection = 'account';
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor(this.t().bgSurface)
+          .border({ width: { bottom: 1 }, color: this.t().border })
+        }
+
+        Scroll(this.mainScroller) {
+          Column({ space: 14 }) {
+            if (this.activeSection === 'account') {
+              AccountPane({
+                isDark: this.isDark,
+                privacyAccepted: this.privacyAccepted,
+                onConnectDevice: (id: string) => {
+                  this.activeSection = this.lastHomeSection;
+                  this.connectAccountDevice(id);
+                },
+                onAccountChanged: () => {
+                  void this.loadIdentity();
+                  void this.loadAccountDevices();
+                  this.onAccountChanged();
+                },
+                onToast: (msg: string) => { this.onToast(msg); },
+                onOpenLegalDoc: (docType: string) => { this.onOpenLegalDoc(docType); },
+              })
+              .width('100%')
+              .constraintSize({ maxWidth: this.isWideLayout() ? 620 : 9999 })
+            } else if (this.isWideLayout()) {
+              Row({ space: 16 }) {
+                Column({ space: 14 }) {
+                  this.buildSelfCard()
+                  this.buildFormCard()
+                  this.buildPhoneShareCard()
+                }
+                .layoutWeight(1)
+
+                Column({ space: 14 }) {
+                  this.buildDevicesCard()
+                  this.buildRecentCard()
+                }
+                .layoutWeight(1)
               }
               .width('100%')
-
-              if (this.wideSubTab === 'account') {
-                AccountPane({
-                  isDark: this.isDark,
-                  privacyAccepted: this.privacyAccepted,
-                  onConnectDevice: (id: string) => {
-                    this.wideSubTab = 'home';
-                    this.connectAccountDevice(id);
-                  },
-                  onAccountChanged: () => {
-                    void this.loadIdentity();
-                    void this.loadAccountDevices();
-                    this.onAccountChanged();
-                  },
-                  onToast: (msg: string) => { this.onToast(msg); },
-                })
-                .width('100%')
-                .constraintSize({ maxWidth: 620 })
-              } else {
-                Row({ space: 16 }) {
-                  Column({ space: 14 }) {
-                    this.buildSelfCard()
-                    this.buildFormCard()
-                    this.buildPhoneShareCard()
-                  }
-                  .layoutWeight(1)
-
-                  Column({ space: 14 }) {
-                    this.buildDevicesCard()
-                    this.buildRecentCard()
-                  }
-                  .layoutWeight(1)
-                }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
-              }
+              .alignItems(VerticalAlign.Top)
+            } else if (this.activeSection === 'connect') {
+              this.buildSelfCard()
+              this.buildFormCard()
+              this.buildRecentCard()
             } else {
-              if (this.phoneSubTab === 'connect') {
-                this.buildSelfCard()
-                this.buildFormCard()
-                this.buildRecentCard()
-              } else if (this.phoneSubTab === 'devices') {
-                this.buildDevicesCard()
-                this.buildPhoneShareCard()
-                this.buildRecentCard()
-              } else {
-                AccountPane({
-                  isDark: this.isDark,
-                  privacyAccepted: this.privacyAccepted,
-                  onConnectDevice: (id: string) => { this.connectAccountDevice(id); },
-                  onAccountChanged: () => {
-                    void this.loadIdentity();
-                    void this.loadAccountDevices();
-                    this.onAccountChanged();
-                  },
-                  onToast: (msg: string) => { this.onToast(msg); },
-                })
-              }
+              this.buildDevicesCard()
+              this.buildPhoneShareCard()
+              this.buildRecentCard()
             }
           }
           .width('100%')
-          .padding({ left: 14, right: 14, top: 8, bottom: 20 })
+          .padding({ left: 14, right: 14, top: 10, bottom: 20 })
+          .alignItems(this.activeSection === 'account' && this.isWideLayout() ? HorizontalAlign.Center : HorizontalAlign.Start)
         }
         .width('100%')
         .layoutWeight(1)
         .align(Alignment.Top)
         .scrollBar(BarState.Off)
 
-        if (this.tier === 'phone') {
+        if (!this.isWideLayout()) {
           Row({ space: 6 }) {
             Button('连接')
               .layoutWeight(1)
               .height(40)
               .fontSize(13)
-              .fontWeight(this.phoneSubTab === 'connect' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'connect' ? this.t().accentSoft : 'transparent')
-              .fontColor(this.phoneSubTab === 'connect' ? this.t().accent : this.t().textMuted)
+              .fontWeight(this.activeSection === 'connect' ? FontWeight.Bold : FontWeight.Normal)
+              .backgroundColor(this.activeSection === 'connect' ? this.t().accentSoft : 'transparent')
+              .fontColor(this.activeSection === 'connect' ? this.t().accent : this.t().textMuted)
               .borderRadius(8)
               .onClick(() => {
-                this.phoneSubTab = 'connect';
+                this.activeSection = 'connect';
+                this.lastHomeSection = 'connect';
                 void this.loadIdentity();
                 void this.loadAccountDevices();
               })
@@ -1271,12 +1269,13 @@ export struct ConnectPane {
               .layoutWeight(1)
               .height(40)
               .fontSize(13)
-              .fontWeight(this.phoneSubTab === 'devices' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'devices' ? this.t().accentSoft : 'transparent')
-              .fontColor(this.phoneSubTab === 'devices' ? this.t().accent : this.t().textMuted)
+              .fontWeight(this.activeSection === 'devices' ? FontWeight.Bold : FontWeight.Normal)
+              .backgroundColor(this.activeSection === 'devices' ? this.t().accentSoft : 'transparent')
+              .fontColor(this.activeSection === 'devices' ? this.t().accent : this.t().textMuted)
               .borderRadius(8)
               .onClick(() => {
-                this.phoneSubTab = 'devices';
+                this.activeSection = 'devices';
+                this.lastHomeSection = 'devices';
                 void this.loadAccountDevices();
               })
 
@@ -1284,12 +1283,12 @@ export struct ConnectPane {
               .layoutWeight(1)
               .height(40)
               .fontSize(13)
-              .fontWeight(this.phoneSubTab === 'account' ? FontWeight.Bold : FontWeight.Normal)
-              .backgroundColor(this.phoneSubTab === 'account' ? this.t().accentSoft : 'transparent')
-              .fontColor(this.phoneSubTab === 'account' ? this.t().accent : this.t().textMuted)
+              .fontWeight(this.activeSection === 'account' ? FontWeight.Bold : FontWeight.Normal)
+              .backgroundColor(this.activeSection === 'account' ? this.t().accentSoft : 'transparent')
+              .fontColor(this.activeSection === 'account' ? this.t().accent : this.t().textMuted)
               .borderRadius(8)
               .onClick(() => {
-                this.phoneSubTab = 'account';
+                this.activeSection = 'account';
               })
           }
           .width('100%')

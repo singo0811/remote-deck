@@ -76,11 +76,25 @@ export function parseSha256Sums(text) {
 /**
  * Normalize either a GitHub Release API payload or a relay `/api/updates/latest` payload.
  */
+function isSha256Hex(v) {
+  return /^[a-f0-9]{64}$/i.test(String(v || '').trim());
+}
+
+function withManifestSha(asset, manifestSha, manifestName = '') {
+  if (!asset || isSha256Hex(asset.sha256)) return asset;
+  const candidate = String(manifestSha || '').trim().toLowerCase();
+  if (!isSha256Hex(candidate)) return asset;
+  const expectedName = String(manifestName || '').trim();
+  if (expectedName && asset.name && expectedName !== asset.name) return asset;
+  return { ...asset, sha256: candidate };
+}
+
 export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
   if (!releaseJson || typeof releaseJson !== 'object') return null;
 
   if ('windows' in releaseJson || 'harmony' in releaseJson || 'webHot' in releaseJson) {
     const version = String(releaseJson.version || releaseJson.tag || '').trim().replace(/^v/i, '');
+    const hm = releaseJson.hotManifest && typeof releaseJson.hotManifest === 'object' ? releaseJson.hotManifest : null;
     return {
       repo: String(releaseJson.repo || repo),
       tag: String(releaseJson.tag || (version ? `v${version}` : '')),
@@ -91,10 +105,10 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
       publishedAt: String(releaseJson.publishedAt || ''),
       checksumsUrl: String(releaseJson.checksumsUrl || ''),
       hotManifestUrl: String(releaseJson.hotManifestUrl || ''),
-      hotManifest: releaseJson.hotManifest || null,
-      windows: sanitizeAsset(releaseJson.windows),
-      webHot: sanitizeAsset(releaseJson.webHot),
-      harmony: sanitizeAsset(releaseJson.harmony),
+      hotManifest: hm,
+      windows: withManifestSha(sanitizeAsset(releaseJson.windows), hm?.windowsExeSha256, hm?.windowsExeName),
+      webHot: withManifestSha(sanitizeAsset(releaseJson.webHot), hm?.webHotSha256, hm?.webHotAssetName),
+      harmony: withManifestSha(sanitizeAsset(releaseJson.harmony), hm?.harmonySha256, hm?.harmonyHapName),
     };
   }
 

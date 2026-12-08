@@ -3542,6 +3542,7 @@ export class HostAgent {
             this.native.injectKey({
               action: 'tap',
               vk: Number(msg.vk || 0),
+              code: msg.code || '',
               mods: msg.mods || {
                 ctrl: Boolean(msg.ctrl),
                 alt: Boolean(msg.alt),

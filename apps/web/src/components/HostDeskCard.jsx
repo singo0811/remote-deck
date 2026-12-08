@@ -719,7 +719,7 @@ export function HostSettingsPanel({
                                   : updateState?.status === 'error'
                                     ? (updateState.downloadedBytes > 0
                                       ? `更新下载中断 (${updateState.progress || 0}%): ${updateState.error || '网络异常'}`
-                                      : `更新检查失败: ${updateState.error || '网络异常'}`)
+                                      : `更新失败: ${updateState.error || '网络异常'}`)
                                     : '自动检测并获取最新版本'}
                   </div>
                 </div>

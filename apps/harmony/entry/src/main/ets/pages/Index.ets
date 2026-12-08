@@ -36,9 +36,16 @@ import {
   StreamStateInfo,
   TelemetryInfo,
   parseConnectUrl,
+  formatNetworkError,
   toHttpBase,
   toWsUrl,
 } from '../protocol/Protocol';
+import {
+  PRIVACY_POLICY_TEXT,
+  PRIVACY_POLICY_TITLE,
+  TERMS_OF_SERVICE_TEXT,
+  TERMS_OF_SERVICE_TITLE,
+} from '../protocol/LegalDocs';
 import { RemoteClient, getPresetByKey } from '../protocol/RemoteClient';
 import { TsnetClient, TsnetStatus, emptyTsnetStatus } from '../protocol/TsnetClient';
 import { HarmonyUpdateInfo, checkHarmonyUpdate, getCachedDefaultServer } from '../protocol/Updater';
@@ -62,6 +69,11 @@ interface AccountDeviceHeartbeatBody {
 interface AccountDeviceHeartbeatHeader {
   'Content-Type': string;
   Authorization: string;
+}
+
+interface IndexErrorLike {
+  message?: string;
+  code?: number;
 }
 
 @Entry
@@ -90,6 +102,7 @@ struct Index {
   @State privacyChecked: boolean = false;
   @State privacyAccepted: boolean = false;
   @State legalDocType: string = '';
+  @State activeLegalModal: string = '';
 
   private accountHeartbeatTimer: number = -1;
   private connectingBusy: boolean = false;
@@ -236,7 +249,7 @@ struct Index {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, url);
       pasteboard.getSystemPasteboard().setData(data).then(() => {
-        this.showToast('已复制更新下载链接');
+        this.showToast('已复制链接');
       }).catch(() => {});
     } catch {}
   }
@@ -256,7 +269,29 @@ struct Index {
     }
   }
 
+  private syncTierFromDisplay(): void {
+    try {
+      const disp = display.getDefaultDisplaySync();
+      const density = disp.densityPixels > 0 ? disp.densityPixels : 1;
+      const w = disp.width / density;
+      const h = disp.height / density;
+      if (w <= 0 || h <= 0) return;
+      this.isLandscape = w > h;
+      const minDim = Math.min(w, h);
+      if (minDim < 520) {
+        this.detectedTier = 'phone';
+      } else if (w >= 900) {
+        this.detectedTier = 'desktop';
+      } else {
+        this.detectedTier = 'tablet';
+      }
+    } catch {
+      // Ignore if default display is unavailable during early lifecycle
+    }
+  }
+
   aboutToAppear(): void {
+    this.syncTierFromDisplay();
     this.ensureClient();
     void this.loadInitialState();
   }
@@ -760,7 +795,7 @@ struct Index {
         } else if (status === 'disconnected') {
           this.reconnectBanner = '';
           this.connState = 'idle';
-          this.errorMsg = detail || '连接已断开';
+          this.errorMsg = formatNetworkError(detail, '连接已断开');
           this.sessionInfo = null;
           this.displays = [];
           this.activeDisplayId = 0;
@@ -1399,9 +1434,9 @@ struct Index {
           updatedAt: Date.now(),
         });
       } catch (err) {
-        const e = err as Error;
+        const e = err as IndexErrorLike;
         this.connState = 'idle';
-        this.errorMsg = e?.message || '连接失败';
+        this.errorMsg = formatNetworkError(e?.message ?? '', '连接失败', e?.code ?? 0);
       }
     } finally {
       this.connectingBusy = false;
@@ -2339,6 +2374,7 @@ struct Index {
               onRestartPhoneShare: () => { void this.restartPhoneShareWithSavedPin(); },
               onAccountChanged: () => { this.startAccountHeartbeat(); },
               onToast: (msg: string) => { this.showToast(msg); },
+              onOpenLegalDoc: (docType: string) => { this.activeLegalModal = docType; },
             })
           }
           .layoutWeight(1)
@@ -2585,15 +2621,15 @@ struct Index {
               Scroll() {
                 Text(
                   this.legalDocType === 'privacy'
-                    ? '1. 信息收集：在您同意后，RemoteDeck 仅在实现远程控制功能所需的范围内处理本机设备代码、局域网网络信息以及您主动登录账号或发起连接时提交的账号/设备状态。\n2. 权限说明：访问网络与局域网发现用于设备直连/中继；屏幕共享仅在您手动点击“开始共享”并经系统授权后启动；剪贴板推送仅在您主动点击安全粘贴控件后读取。\n3. 注销与撤回：您可随时在“我的 -> 注销”永久删除账号与绑定设备，或卸载应用清除本地存储。'
-                    : '1. 服务内容：RemoteDeck 提供授权设备间的远程桌面、文件管理、终端与手机投屏协同工具。\n2. 合规要求：请勿将本软件用于未经授权的计算机系统访问或任何违法违规用途。\n3. 账号注销：您可随时通过应用内账号页永久注销账号。'
+                    ? PRIVACY_POLICY_TEXT
+                    : TERMS_OF_SERVICE_TEXT
                 )
                   .fontSize(12)
                   .fontColor(this.theme().textMuted)
                   .lineHeight(20)
                   .width('100%')
               }
-              .constraintSize({ maxHeight: 200 })
+              .constraintSize({ maxHeight: 260 })
               .width('100%')
 
               Row({ space: 12 }) {
@@ -2675,12 +2711,80 @@ struct Index {
         .backgroundColor('#CC000000')
         .justifyContent(FlexAlign.Center)
       }
+
+      if (this.privacyAccepted && this.activeLegalModal.length > 0) {
+        Column() {
+          Column({ space: 12 }) {
+            Text(this.activeLegalModal === 'privacy' ? PRIVACY_POLICY_TITLE : TERMS_OF_SERVICE_TITLE)
+              .fontSize(17)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme().text)
+              .width('100%')
+
+            Scroll() {
+              Text(this.activeLegalModal === 'privacy' ? PRIVACY_POLICY_TEXT : TERMS_OF_SERVICE_TEXT)
+                .fontSize(12.5)
+                .fontColor(this.theme().textMuted)
+                .lineHeight(20)
+                .width('100%')
+            }
+            .constraintSize({ maxHeight: '58%' })
+            .width('100%')
+
+            Row({ space: 14 }) {
+              Text('在浏览器中打开')
+                .fontSize(12)
+                .fontColor(this.theme().accent)
+                .onClick(() => {
+                  this.openExternalUpdateUrl(
+                    this.activeLegalModal === 'privacy'
+                      ? `${DEFAULT_SERVER}/privacy`
+                      : `${DEFAULT_SERVER}/terms`,
+                  );
+                })
+              Text('复制链接')
+                .fontSize(12)
+                .fontColor(this.theme().textMuted)
+                .onClick(() => {
+                  this.copyExternalUpdateUrl(
+                    this.activeLegalModal === 'privacy'
+                      ? `${DEFAULT_SERVER}/privacy`
+                      : `${DEFAULT_SERVER}/terms`,
+                  );
+                })
+              Blank()
+            }
+            .width('100%')
+
+            Button('关闭')
+              .width('100%')
+              .height(40)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .backgroundColor(this.theme().accent)
+              .fontColor('#FFFFFF')
+              .borderRadius(8)
+              .onClick(() => { this.activeLegalModal = ''; })
+          }
+          .width('88%')
+          .constraintSize({ maxWidth: 460 })
+          .padding(20)
+          .backgroundColor(this.theme().bgSurface)
+          .borderRadius(12)
+          .border({ width: 1, color: this.theme().borderStrong })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#CC000000')
+        .justifyContent(FlexAlign.Center)
+      }
     }
     .width('100%')
     .height('100%')
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const w = Number(newArea.width);
       const h = Number(newArea.height);
+      if (w <= 0 || h <= 0) return;
       this.isLandscape = w > h;
       const minDim = Math.min(w, h);
       if (minDim < 520) {

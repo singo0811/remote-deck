@@ -1,120 +1,444 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RemoteDeck 会话控制</title>
-    <style>
-      * { box-sizing: border-box; }
-      html, body {
-        margin: 0;
-        padding: 0;
-        background: transparent;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
-        overflow: hidden;
-        user-select: none;
-      }
-      .pill {
-        width: 348px;
-        height: 44px;
-        margin: 4px auto;
-        padding: 0 10px 0 12px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.96);
-        border: 1px solid rgba(15, 23, 42, 0.14);
-        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        color: #111827;
-        -webkit-app-region: drag;
-      }
-      .dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: #16a34a;
-        flex-shrink: 0;
-      }
-      .label {
-        font-size: 12px;
-        font-weight: 600;
-        white-space: nowrap;
-        flex: 1;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .btn {
-        -webkit-app-region: no-drag;
-        height: 26px;
-        padding: 0 9px;
-        border-radius: 999px;
-        border: 1px solid rgba(15, 23, 42, 0.12);
-        background: #f4f5f7;
-        color: #1f2937;
-        font-size: 11.5px;
-        font-weight: 500;
-        cursor: pointer;
-        white-space: nowrap;
-      }
-      .btn:hover { background: #e5e7eb; }
-      .btn.paused {
-        background: #fff7ed;
-        border-color: #fdba74;
-        color: #c2410c;
-      }
-      .btn.danger {
-        background: #fee2e2;
-        border-color: #fca5a5;
-        color: #b91c1c;
-      }
-      .btn.danger:hover { background: #fecaca; }
-    </style>
-  </head>
-  <body>
-    <div class="pill">
-      <span class="dot"></span>
-      <span class="label" id="statusText">正在被远程控制</span>
-      <button type="button" class="btn" id="toggleInputBtn">暂停键鼠</button>
-      <button type="button" class="btn" id="showWinBtn">窗口</button>
-      <button type="button" class="btn danger" id="disconnectBtn">断开</button>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RemoteDeck 会话控制条</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+      font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    }
+    .shell {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1px;
+    }
+    .collapsed-tab {
+      display: none;
+      width: 100%;
+      height: 100%;
+      background: rgba(15, 23, 42, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #f8fafc;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      cursor: grab;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    .collapsed-tab:hover {
+      background: rgba(15, 23, 42, 0.96);
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+    .collapsed-tab.dragging {
+      cursor: grabbing;
+    }
+    .shell[data-side="right"] .collapsed-tab {
+      border-radius: 12px 0 0 12px;
+      border-right: none;
+      padding-left: 2px;
+    }
+    .shell[data-side="left"] .collapsed-tab {
+      border-radius: 0 12px 12px 0;
+      border-left: none;
+      padding-right: 2px;
+    }
+    .shell.is-collapsed .collapsed-tab {
+      display: flex;
+    }
+
+    .expanded-bar {
+      display: none;
+      width: 100%;
+      height: 100%;
+      align-items: center;
+      gap: 4px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.90);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      color: #f8fafc;
+    }
+    .shell.is-expanded .expanded-bar {
+      display: flex;
+    }
+
+    .drag-zone {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 4px 2px 2px;
+      cursor: grab;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .drag-zone.dragging {
+      cursor: grabbing;
+    }
+    .grip {
+      width: 8px;
+      height: 14px;
+      flex: 0 0 auto;
+      opacity: 0.48;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #22c55e;
+      box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.24);
+      flex: 0 0 auto;
+      animation: pulse 2.2s ease-in-out infinite;
+    }
+    .dot.paused {
+      background: #f59e0b;
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.24);
+      animation: none;
+    }
+    @keyframes pulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.24); }
+      50% { box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.08); }
+    }
+    .label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #f8fafc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      letter-spacing: 0.01em;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 0 0 auto;
+    }
+    button {
+      appearance: none;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.09);
+      color: #f1f5f9;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 22px;
+      cursor: pointer;
+      white-space: nowrap;
+      font-family: inherit;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    button:hover {
+      background: rgba(255, 255, 255, 0.17);
+      border-color: rgba(255, 255, 255, 0.24);
+    }
+    button.paused {
+      background: rgba(245, 158, 11, 0.20);
+      border-color: rgba(245, 158, 11, 0.48);
+      color: #fde68a;
+    }
+    button.paused:hover {
+      background: rgba(245, 158, 11, 0.28);
+    }
+    button.danger {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.38);
+      color: #fecaca;
+    }
+    button.danger:hover {
+      background: rgba(239, 68, 68, 0.30);
+      border-color: rgba(239, 68, 68, 0.56);
+    }
+    button.icon-btn {
+      width: 21px;
+      height: 21px;
+      padding: 0;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: rgba(241, 245, 249, 0.72);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      line-height: 1;
+    }
+    button.icon-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+    }
+    .chevron {
+      opacity: 0.72;
+      display: block;
+      transition: transform 150ms ease;
+    }
+    .shell[data-side="left"] .tab-chevron {
+      transform: rotate(180deg);
+    }
+  </style>
+</head>
+<body>
+  <div id="shell" class="shell is-collapsed" data-side="right">
+    <div id="collapsedTab" class="collapsed-tab" title="悬停或点击展开控制栏，拖动可贴边移动">
+      <span id="collapsedDot" class="dot"></span>
+      <svg class="chevron tab-chevron" width="10" height="10" viewBox="0 0 12 12" fill="none">
+        <path d="M7.5 2.5L4 6l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
     </div>
-    <script>
+
+    <div class="expanded-bar">
+      <div id="dragZone" class="drag-zone" title="拖动调整靠边位置">
+        <span class="grip" aria-hidden="true">
+          <svg width="6" height="12" viewBox="0 0 6 12" fill="currentColor">
+            <circle cx="1.5" cy="2" r="1" /><circle cx="4.5" cy="2" r="1" />
+            <circle cx="1.5" cy="6" r="1" /><circle cx="4.5" cy="6" r="1" />
+            <circle cx="1.5" cy="10" r="1" /><circle cx="4.5" cy="10" r="1" />
+          </svg>
+        </span>
+        <span id="dot" class="dot"></span>
+        <span id="statusText" class="label">受控中</span>
+      </div>
+
+      <div class="actions">
+        <button id="btnPause" type="button" title="暂停或恢复远端键鼠控制">暂停键鼠</button>
+        <button id="btnShow" type="button" title="打开主控制窗口">窗口</button>
+        <button id="btnDisconnect" type="button" class="danger" title="立即断开全部远程连接">断开</button>
+        <button id="btnCollapse" type="button" class="icon-btn" title="收起到屏幕边缘">
+          <svg id="collapseArrow" width="11" height="11" viewBox="0 0 12 12" fill="none">
+            <path d="M4.5 2.5L8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button id="btnHide" type="button" class="icon-btn" title="本次会话隐藏悬浮条（可从系统托盘重新打开）">×</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
       const api = window.remoteDeckDesktop;
+      const shell = document.getElementById('shell');
+      const collapsedTab = document.getElementById('collapsedTab');
+      const dragZone = document.getElementById('dragZone');
+      const collapsedDot = document.getElementById('collapsedDot');
+      const dotEl = document.getElementById('dot');
       const statusText = document.getElementById('statusText');
-      const toggleInputBtn = document.getElementById('toggleInputBtn');
-      const showWinBtn = document.getElementById('showWinBtn');
-      const disconnectBtn = document.getElementById('disconnectBtn');
-      let latest = null;
+      const btnPause = document.getElementById('btnPause');
+      const btnShow = document.getElementById('btnShow');
+      const btnDisconnect = document.getElementById('btnDisconnect');
+      const btnCollapse = document.getElementById('btnCollapse');
+      const btnHide = document.getElementById('btnHide');
+      const collapseArrow = document.getElementById('collapseArrow');
 
-      function render(st) {
-        latest = st;
-        if (!st) return;
-        const count = Number(st.activeSessions || 0);
-        statusText.textContent = count > 1 ? `正在被控制 (${count})` : '正在被远程控制';
-        const controlOn = st.permissions?.control !== false;
-        toggleInputBtn.textContent = controlOn ? '暂停键鼠' : '恢复键鼠';
-        toggleInputBtn.classList.toggle('paused', !controlOn);
+      let currentStatus = null;
+      let pillState = { expanded: false, side: 'right', hidden: false };
+      let isHovered = false;
+      let isDragging = false;
+      let collapseTimer = null;
+      let suppressExpandUntil = 0;
+
+      function clearCollapseTimer() {
+        if (collapseTimer) {
+          clearTimeout(collapseTimer);
+          collapseTimer = null;
+        }
       }
 
-      if (api) {
-        api.getHostStatus().then(render).catch(() => {});
-        api.onHostStatus(render);
+      function scheduleCollapse(delayMs = 1000) {
+        clearCollapseTimer();
+        collapseTimer = setTimeout(() => {
+          collapseTimer = null;
+          if (!isHovered && !isDragging && pillState.expanded) {
+            void api?.setPillExpanded?.(false);
+          }
+        }, delayMs);
       }
 
-      toggleInputBtn.addEventListener('click', () => {
-        if (!api || !latest) return;
-        const cur = latest.permissions?.control !== false;
-        api.setPermissions({ ...(latest.permissions || {}), control: !cur });
+      function renderPillState() {
+        const side = pillState.side === 'left' ? 'left' : 'right';
+        shell.dataset.side = side;
+        shell.classList.toggle('is-expanded', Boolean(pillState.expanded));
+        shell.classList.toggle('is-collapsed', !pillState.expanded);
+        collapseArrow.style.transform = side === 'left' ? 'rotate(180deg)' : 'none';
+      }
+
+      function renderStatus(status) {
+        currentStatus = status;
+        const active = Number(status?.activeSessions || 0);
+        const paused = status?.permissions?.control === false;
+        collapsedDot.classList.toggle('paused', paused);
+        dotEl.classList.toggle('paused', paused);
+        if (paused) {
+          statusText.textContent = '已暂停';
+          btnPause.textContent = '恢复键鼠';
+          btnPause.classList.add('paused');
+        } else {
+          statusText.textContent = active > 1 ? `受控中(${active})` : '受控中';
+          btnPause.textContent = '暂停键鼠';
+          btnPause.classList.remove('paused');
+        }
+      }
+
+      function setupDrag(el, { onTap } = {}) {
+        let activePointerId = null;
+        let startX = 0;
+        let startY = 0;
+        let lastX = 0;
+        let lastY = 0;
+        let moved = false;
+
+        el.addEventListener('pointerdown', (ev) => {
+          if (ev.button !== 0) return;
+          activePointerId = ev.pointerId;
+          startX = ev.screenX;
+          startY = ev.screenY;
+          lastX = ev.screenX;
+          lastY = ev.screenY;
+          moved = false;
+          isDragging = false;
+          clearCollapseTimer();
+          try {
+            el.setPointerCapture(ev.pointerId);
+          } catch {}
+        });
+
+        el.addEventListener('pointermove', (ev) => {
+          if (activePointerId !== ev.pointerId) return;
+          const totalDist = Math.hypot(ev.screenX - startX, ev.screenY - startY);
+          if (!moved && totalDist < 4) return;
+          if (!moved) {
+            moved = true;
+            isDragging = true;
+            el.classList.add('dragging');
+          }
+          const dx = Math.round(ev.screenX - lastX);
+          const dy = Math.round(ev.screenY - lastY);
+          if (dx !== 0 || dy !== 0) {
+            lastX += dx;
+            lastY += dy;
+            void api?.dragPillBy?.(dx, dy);
+          }
+        });
+
+        const finishDrag = async (ev) => {
+          if (activePointerId !== ev.pointerId) return;
+          activePointerId = null;
+          el.classList.remove('dragging');
+          try {
+            if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
+          } catch {}
+          if (moved) {
+            isDragging = false;
+            await api?.snapPill?.();
+            if (!isHovered && pillState.expanded) {
+              scheduleCollapse(1200);
+            }
+            return;
+          }
+          isDragging = false;
+          if (typeof onTap === 'function') onTap();
+        };
+
+        el.addEventListener('pointerup', finishDrag);
+        el.addEventListener('pointercancel', finishDrag);
+      }
+
+      setupDrag(collapsedTab, {
+        onTap: () => {
+          clearCollapseTimer();
+          void api?.setPillExpanded?.(true);
+        },
+      });
+      setupDrag(dragZone);
+
+      shell.addEventListener('pointerenter', () => {
+        isHovered = true;
+        clearCollapseTimer();
+        if (!pillState.expanded && !isDragging && Date.now() >= suppressExpandUntil) {
+          void api?.setPillExpanded?.(true);
+        }
       });
 
-      showWinBtn.addEventListener('click', () => {
-        api?.showMainWindow?.();
+      shell.addEventListener('pointerleave', () => {
+        isHovered = false;
+        if (pillState.expanded && !isDragging) {
+          scheduleCollapse(950);
+        }
       });
 
-      disconnectBtn.addEventListener('click', () => {
-        api?.disconnectAllSessions?.();
+      for (const btn of [btnPause, btnShow, btnDisconnect, btnCollapse, btnHide]) {
+        btn.addEventListener('pointerdown', (ev) => {
+          ev.stopPropagation();
+        });
+      }
+
+      btnPause.addEventListener('click', async () => {
+        const paused = currentStatus?.permissions?.control === false;
+        const res = await api?.setPermissions?.({ control: paused });
+        if (res?.permissions) {
+          renderStatus({ ...(currentStatus || {}), permissions: res.permissions });
+        }
       });
-    </script>
-  </body>
+
+      btnShow.addEventListener('click', () => {
+        void api?.showMainWindow?.();
+      });
+
+      btnDisconnect.addEventListener('click', () => {
+        void api?.disconnectAllSessions?.();
+      });
+
+      btnCollapse.addEventListener('click', () => {
+        suppressExpandUntil = Date.now() + 500;
+        isHovered = false;
+        clearCollapseTimer();
+        void api?.setPillExpanded?.(false);
+      });
+
+      btnHide.addEventListener('click', () => {
+        isHovered = false;
+        clearCollapseTimer();
+        void api?.hidePill?.(true);
+      });
+
+      api?.onPillState?.((next) => {
+        if (!next) return;
+        pillState = { ...pillState, ...next };
+        renderPillState();
+        if (pillState.expanded && !isHovered && !isDragging) {
+          scheduleCollapse(next.peek ? 3500 : 1200);
+        }
+      });
+
+      api?.onHostStatus?.(renderStatus);
+      void api?.getHostStatus?.().then((st) => {
+        if (st) renderStatus(st);
+      });
+      renderPillState();
+    })();
+  </script>
+</body>
 </html>

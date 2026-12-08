@@ -1258,6 +1258,8 @@ export function SessionWorkspace({
             <RemoteCanvas
               tier={tier}
               isTouch={isTouch}
+              isActiveTab={isActiveTab}
+              remotePlatform={sessionInfo?.platform || ''}
               transport={transportInst}
               frameRef={latestFrameRef}
               frameQueueRef={frameQueueRef}

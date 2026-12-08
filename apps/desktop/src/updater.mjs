@@ -455,8 +455,15 @@ export function createDesktopUpdater(options = {}) {
         );
         const selectedMode = hotEligible ? 'hot' : 'full';
         const selectedAsset = hotEligible ? picked.webHot : picked.windows;
-        if (hotEligible && selectedAsset && !selectedAsset.sha256 && hotManifest?.webHotSha256) {
-          selectedAsset.sha256 = String(hotManifest.webHotSha256).toLowerCase();
+        const manifestName = hotEligible ? hotManifest?.webHotAssetName : hotManifest?.windowsExeName;
+        const manifestSha = hotEligible ? hotManifest?.webHotSha256 : hotManifest?.windowsExeSha256;
+        if (
+          selectedAsset &&
+          !/^[a-f0-9]{64}$/i.test(String(selectedAsset.sha256 || '').trim()) &&
+          /^[a-f0-9]{64}$/i.test(String(manifestSha || '').trim()) &&
+          (!manifestName || !selectedAsset.name || String(manifestName).trim() === String(selectedAsset.name).trim())
+        ) {
+          selectedAsset.sha256 = String(manifestSha).trim().toLowerCase();
         }
         const resolvedUrls = resolveAssetUrls(selectedAsset, picked.tag || (picked.version ? `v${picked.version}` : ''));
         const primaryUrl = resolvedUrls[0] || '';

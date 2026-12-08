@@ -2,7 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
-import { DEFAULT_SERVER } from './Protocol';
+import { DEFAULT_SERVER, formatNetworkError } from './Protocol';
 
 export const CURRENT_VERSION: string = '1.2.15';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
@@ -39,6 +39,11 @@ interface UpdateHeader {
   'Content-Type': string;
   'User-Agent': string;
   Accept?: string;
+}
+
+interface UpdateErrorLike {
+  message?: string;
+  code?: number;
 }
 
 interface GhAsset {
@@ -310,7 +315,8 @@ export async function checkHarmonyUpdate(
     }
     primaryErr = parsed.error ?? '中继更新清单缺少版本号';
   } catch (err) {
-    primaryErr = (err as Error)?.message ?? '无法连接中继更新服务';
+    const e = err as UpdateErrorLike;
+    primaryErr = formatNetworkError(e?.message ?? '', '无法连接中继更新服务', e?.code ?? 0);
   }
 
   // Fallback to GitHub Release CDN hot-manifest.json (rate-limit free).
@@ -351,7 +357,8 @@ export async function checkHarmonyUpdate(
     primaryErr = 'GitHub 发布清单缺少版本号';
   } catch (err) {
     if (primaryErr.length === 0) {
-      primaryErr = (err as Error)?.message ?? '无法连接 GitHub CDN';
+      const e = err as UpdateErrorLike;
+      primaryErr = formatNetworkError(e?.message ?? '', '无法连接 GitHub CDN', e?.code ?? 0);
     }
   }
 
@@ -406,7 +413,8 @@ export async function checkHarmonyUpdate(
     primaryErr = 'GitHub 发布信息缺少版本号';
   } catch (err) {
     if (primaryErr.length === 0) {
-      primaryErr = (err as Error)?.message ?? '无法连接 GitHub';
+      const e = err as UpdateErrorLike;
+      primaryErr = formatNetworkError(e?.message ?? '', '无法连接 GitHub', e?.code ?? 0);
     }
   }
 

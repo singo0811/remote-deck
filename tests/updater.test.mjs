@@ -1039,3 +1039,115 @@ test('updater rejects unsafe asset names, missing sha256, and keeps hot-ready ac
   assert.equal(installed.ok, true);
   assert.equal(hotUpdater.getState().status, 'up-to-date');
 });
+
+test('pickReleaseAssets backfills missing asset sha256 from hotManifest only when asset name matches', () => {
+  const winSha = '1'.repeat(64);
+  const hotSha = '2'.repeat(64);
+  const hapSha = '3'.repeat(64);
+  const picked = pickReleaseAssets({
+    version: '1.2.15',
+    tag: 'v1.2.15',
+    windows: { name: 'RemoteDeck-1.2.15-Setup-win-x64.exe', url: 'https://example.invalid/setup.exe', sha256: '' },
+    webHot: { name: 'RemoteDeck-1.2.15-web-hot.zip', url: 'https://example.invalid/web-hot.zip', sha256: '' },
+    harmony: { name: 'RemoteDeck-1.2.15-harmony.hap', url: 'https://example.invalid/app.hap', sha256: '' },
+    hotManifest: {
+      windowsExeName: 'RemoteDeck-1.2.15-Setup-win-x64.exe',
+      windowsExeSha256: winSha.toUpperCase(),
+      webHotAssetName: 'RemoteDeck-1.2.15-web-hot.zip',
+      webHotSha256: hotSha,
+      harmonyHapName: 'OTHER-MISMATCH.hap',
+      harmonySha256: hapSha,
+    },
+  });
+
+  assert.equal(picked.windows.sha256, winSha);
+  assert.equal(picked.webHot.sha256, hotSha);
+  assert.equal(picked.harmony.sha256, '');
+});
+
+test('updater full-installer path backfills sha256 from hotManifest.windowsExeSha256 and enforces name match', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-updater-sha-'));
+  const installerBytes = Buffer.from('MZ-dummy-installer-1.2.15');
+  const installerSha = crypto.createHash('sha256').update(installerBytes).digest('hex');
+
+  let manifestWinName = 'RemoteDeck-1.2.15-Setup-win-x64.exe';
+  let server = null;
+  await new Promise((resolve) => {
+    server = http.createServer((req, res) => {
+      if (req.url === '/api/updates/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            version: '1.2.15',
+            tag: 'v1.2.15',
+            windows: {
+              name: 'RemoteDeck-1.2.15-Setup-win-x64.exe',
+              url: `${baseUrl}/RemoteDeck-1.2.15-Setup-win-x64.exe`,
+              size: installerBytes.length,
+              sha256: '',
+            },
+            webHot: {
+              name: 'RemoteDeck-1.2.15-web-hot.zip',
+              url: `${baseUrl}/RemoteDeck-1.2.15-web-hot.zip`,
+              size: 16,
+              sha256: 'a'.repeat(64),
+            },
+            hotManifest: {
+              version: '1.2.15',
+              minNativeVersion: '1.2.15',
+              windowsExeName: manifestWinName,
+              windowsExeSha256: installerSha,
+              webHotAssetName: 'RemoteDeck-1.2.15-web-hot.zip',
+              webHotSha256: 'a'.repeat(64),
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === '/RemoteDeck-1.2.15-Setup-win-x64.exe') {
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(installerBytes.length),
+        });
+        res.end(installerBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  const updaterOk = createDesktopUpdater({
+    currentVersion: '1.2.14',
+    hotWebDir: path.join(tmpRoot, 'hot-1'),
+    tempDir: path.join(tmpRoot, 'tmp-1'),
+    getRelayBaseUrl: () => baseUrl,
+  });
+  const avail = await updaterOk.check();
+  assert.equal(avail.status, 'available');
+  assert.equal(avail.updateMode, 'full');
+  assert.equal(avail.sha256, installerSha);
+
+  const ready = await updaterOk.download();
+  assert.equal(ready.status, 'ready');
+  assert.equal(existsSync(ready.downloadedZipPath), true);
+
+  manifestWinName = 'RemoteDeck-1.2.99-Setup-win-x64.exe';
+  const updaterMismatch = createDesktopUpdater({
+    currentVersion: '1.2.14',
+    hotWebDir: path.join(tmpRoot, 'hot-2'),
+    tempDir: path.join(tmpRoot, 'tmp-2'),
+    getRelayBaseUrl: () => baseUrl,
+  });
+  await updaterMismatch.check();
+  const failed = await updaterMismatch.download();
+  assert.equal(failed.status, 'error');
+  assert.match(failed.error, /缺少有效的安装包 SHA-256 校验值/);
+});

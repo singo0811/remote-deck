@@ -1,6 +1,16 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { MSG } from '../lib/protocol.js';
-import { QUICK_HOTKEYS, eventToVk } from '../lib/keymap.js';
+import {
+  QUICK_HOTKEYS,
+  SPECIAL_KEY_VK,
+  eventToVk,
+  isAsciiPrintable,
+  isImeEvent,
+  isUnicodePacketEvent,
+  modifierFamily,
+  resolveEventCode,
+  shouldForwardPrintableAsKey,
+} from '../lib/keymap.js';
 
 const SAFE_CSS_CURSORS = new Set([
   'default', 'text', 'pointer', 'crosshair', 'move', 'wait', 'progress',
@@ -10,6 +20,8 @@ const SAFE_CSS_CURSORS = new Set([
 export function RemoteCanvas({
   tier,
   isTouch,
+  isActiveTab = true,
+  remotePlatform = '',
   transport,
   frameRef,
   frameQueueRef,
@@ -75,6 +87,65 @@ export function RemoteCanvas({
   const lastRoiKeyRef = useRef('');
   const imeRef = useRef(null);
   const composingRef = useRef(false);
+  const pressedKeysRef = useRef(new Map());
+  const transportRef = useRef(transport);
+  transportRef.current = transport;
+  const canControlRef = useRef(canControl);
+  canControlRef.current = canControl;
+  const isTouchRef = useRef(isTouch);
+  isTouchRef.current = isTouch;
+  const isActiveTabRef = useRef(isActiveTab);
+  isActiveTabRef.current = isActiveTab;
+  const showTextBridgeRef = useRef(false);
+  showTextBridgeRef.current = showTextBridge;
+
+  const hasTrackedMod = (family) => {
+    for (const entry of pressedKeysRef.current.values()) {
+      if (entry?.modFamily === family) return true;
+    }
+    return false;
+  };
+
+  const releaseAllPressedKeys = () => {
+    const map = pressedKeysRef.current;
+    if (map.size === 0) return;
+    const entries = Array.from(map.values());
+    map.clear();
+    const nonMods = entries.filter((item) => !item.modFamily);
+    const mods = entries.filter((item) => Boolean(item.modFamily));
+    for (const item of [...nonMods, ...mods]) {
+      if (!item?.vk) continue;
+      try {
+        transportRef.current?.sendJson({
+          type: MSG.INPUT_KEY,
+          action: 'up',
+          vk: item.vk,
+          ...(item.code ? { code: item.code } : null),
+        });
+      } catch {}
+    }
+  };
+
+  const canAutoFocusIme = () => {
+    if (!isActiveTabRef.current || !canControlRef.current || isTouchRef.current || showTextBridgeRef.current) {
+      return false;
+    }
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    return !ae || ae === document.body || ae === document.documentElement || ae === canvasRef.current;
+  };
+
+  const focusIme = (announce = true) => {
+    const el = imeRef.current;
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      try {
+        el.focus();
+      } catch {}
+    }
+    if (announce) setDirectKeyboard(true);
+  };
   const gestureRef = useRef(null);
   const longTimerRef = useRef(null);
   const rippleTimerRef = useRef(null);
@@ -216,9 +287,22 @@ export function RemoteCanvas({
       const locked = Boolean(canvasRef.current && document.pointerLockElement === canvasRef.current);
       setPointerLocked(locked);
       onPointerLockChange?.(locked);
+      if (locked) {
+        try {
+          canvasRef.current?.focus({ preventScroll: true });
+        } catch {
+          try {
+            canvasRef.current?.focus();
+          } catch {}
+        }
+      } else {
+        releaseAllPressedKeys();
+        if (canAutoFocusIme()) focusIme(false);
+      }
     };
     document.addEventListener('pointerlockchange', onLockChange);
     return () => document.removeEventListener('pointerlockchange', onLockChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onPointerLockChange]);
 
   useEffect(() => {
@@ -435,6 +519,11 @@ export function RemoteCanvas({
     e.preventDefault();
     clearPendingMouseMove();
     if (document.pointerLockElement === canvasRef.current) {
+      if (document.activeElement !== canvasRef.current) {
+        try {
+          canvasRef.current?.focus({ preventScroll: true });
+        } catch {}
+      }
       flushPendingRelMove();
       transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: buttonName(e.button) });
       return;
@@ -451,6 +540,9 @@ export function RemoteCanvas({
       flushPendingRelMove();
       transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: buttonName(e.button) });
       return;
+    }
+    if (document.activeElement !== imeRef.current) {
+      focusIme(false);
     }
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
     transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: buttonName(e.button) });
@@ -485,21 +577,54 @@ export function RemoteCanvas({
     return () => canvas.removeEventListener('wheel', onNativeWheel);
   }, []);
 
-  // Desktop keyboard handler
+  // Desktop keyboard handler (primarily active during pointer lock on canvas)
   const handleKeyDown = (e) => {
-    if (!canControl) return;
+    if (!canControl || isImeEvent(e)) return;
+    const hasMod = e.ctrlKey || e.altKey || e.metaKey;
+    if (isUnicodePacketEvent(e)) {
+      if (!hasMod && typeof e.key === 'string' && Array.from(e.key).length === 1) {
+        e.preventDefault();
+        transport?.sendJson({ type: MSG.INPUT_TEXT, text: e.key });
+      }
+      return;
+    }
+    if (!hasMod && typeof e.key === 'string' && Array.from(e.key).length === 1 && !isAsciiPrintable(e.key)) {
+      e.preventDefault();
+      transport?.sendJson({ type: MSG.INPUT_TEXT, text: e.key });
+      return;
+    }
     const vk = eventToVk(e);
     if (!vk) return;
+    const code = resolveEventCode(e, vk);
     e.preventDefault();
-    transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code: e.code });
+    const keyId = code || String(vk);
+    const modFamily = modifierFamily(vk, code);
+    if (!e.repeat || !pressedKeysRef.current.has(keyId)) {
+      pressedKeysRef.current.set(keyId, { vk, code, modFamily });
+    }
+    transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code });
   };
 
   const handleKeyUp = (e) => {
-    if (!canControl) return;
+    if (!canControl || isImeEvent(e) || isUnicodePacketEvent(e)) return;
     const vk = eventToVk(e);
     if (!vk) return;
+    const code = resolveEventCode(e, vk);
+    const keyId = code || String(vk);
+    if (pressedKeysRef.current.has(keyId)) {
+      const entry = pressedKeysRef.current.get(keyId);
+      pressedKeysRef.current.delete(keyId);
+      e.preventDefault();
+      transport?.sendJson({
+        type: MSG.INPUT_KEY,
+        action: 'up',
+        vk: entry.vk || vk,
+        code: entry.code || code,
+      });
+      return;
+    }
     e.preventDefault();
-    transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code: e.code });
+    transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code });
   };
 
   // Touch helpers & handlers (Direct Touch default + Pointer/Trackpad + Focal Pinch Zoom)
@@ -904,7 +1029,7 @@ export function RemoteCanvas({
     gestureRef.current = null;
   };
 
-  const sendHotkey = (vk, mods = {}) => {
+  const sendHotkey = (vk, mods = {}, code = '') => {
     if (!canControl) return;
     const merged = {
       ctrl: Boolean(mods.ctrl || stickyMods.ctrl),
@@ -912,91 +1037,54 @@ export function RemoteCanvas({
       shift: Boolean(mods.shift || stickyMods.shift),
       meta: Boolean(mods.meta || stickyMods.meta),
     };
-    transport?.sendJson({ type: MSG.INPUT_HOTKEY, vk, mods: merged });
+    transport?.sendJson({
+      type: MSG.INPUT_HOTKEY,
+      vk,
+      ...(code ? { code } : null),
+      mods: merged,
+    });
     if (stickyMods.ctrl || stickyMods.alt || stickyMods.shift || stickyMods.meta) {
       setStickyMods({ ctrl: false, alt: false, shift: false, meta: false });
     }
   };
 
-  // ---- Direct keyboard / IME bridge: type straight into the remote screen,
-  // No separate "send" step. A hidden textarea holds focus so Chinese IME
-  // composition works, then the committed characters are injected as Unicode.
-  const SPECIAL_KEY_VK = {
-    Enter: 0x0d,
-    Tab: 0x09,
-    Backspace: 0x08,
-    Delete: 0x2e,
-    Escape: 0x1b,
-    ArrowLeft: 0x25,
-    ArrowUp: 0x26,
-    ArrowRight: 0x27,
-    ArrowDown: 0x28,
-    Home: 0x24,
-    End: 0x23,
-    PageUp: 0x21,
-    PageDown: 0x22,
-    Insert: 0x2d,
-    PrintScreen: 0x2c,
-    Pause: 0x13,
-    CapsLock: 0x14,
-    ContextMenu: 0x5d,
-    F1: 0x70,
-    F2: 0x71,
-    F3: 0x72,
-    F4: 0x73,
-    F5: 0x74,
-    F6: 0x75,
-    F7: 0x76,
-    F8: 0x77,
-    F9: 0x78,
-    F10: 0x79,
-    F11: 0x7a,
-    F12: 0x7b,
-  };
+  // ---- Direct keyboard / IME bridge: physical ASCII/special keys use real
+  // VK+scancode INPUT_KEY events so nested remote desktops work natively, while
+  // non-ASCII / IME compositions still go through the hidden textarea as Unicode.
   const STANDALONE_MODIFIERS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
-  const pressedModsRef = useRef(new Map());
-
-  const releaseAllImeMods = () => {
-    if (pressedModsRef.current.size === 0) return;
-    for (const [vk, code] of pressedModsRef.current) {
-      try {
-        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code });
-      } catch {}
-    }
-    pressedModsRef.current.clear();
-  };
 
   useEffect(() => {
-    const onWinBlur = () => releaseAllImeMods();
+    const onWinBlur = () => releaseAllPressedKeys();
+    const onWinFocus = () => {
+      if (canAutoFocusIme() && !document.pointerLockElement) {
+        focusIme(false);
+      }
+    };
     window.addEventListener('blur', onWinBlur);
+    window.addEventListener('focus', onWinFocus);
     return () => {
       window.removeEventListener('blur', onWinBlur);
-      releaseAllImeMods();
+      window.removeEventListener('focus', onWinFocus);
+      releaseAllPressedKeys();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport]);
 
   useEffect(() => {
-    if (!canControl) releaseAllImeMods();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canControl]);
-
-  const focusIme = (announce = true) => {
-    const el = imeRef.current;
-    if (!el) return;
-    try {
-      el.focus({ preventScroll: true });
-    } catch {
-      try {
-        el.focus();
-      } catch {}
+    if (!isActiveTab || !canControl) {
+      releaseAllPressedKeys();
+      return;
     }
-    if (announce) setDirectKeyboard(true);
-  };
+    if (canAutoFocusIme() && !document.pointerLockElement) {
+      focusIme(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveTab, canControl, isTouch]);
 
   const blurIme = () => {
     composingRef.current = false;
     setDirectKeyboard(false);
+    releaseAllPressedKeys();
     try {
       imeRef.current?.blur();
     } catch {}
@@ -1011,44 +1099,132 @@ export function RemoteCanvas({
     transport?.sendJson({ type: MSG.INPUT_TEXT, text });
   };
 
+  const allActiveModsTracked = (e) => (
+    (!e.ctrlKey || hasTrackedMod('ctrl'))
+    && (!e.altKey || hasTrackedMod('alt'))
+    && (!e.shiftKey || hasTrackedMod('shift'))
+    && (!e.metaKey || hasTrackedMod('meta'))
+  );
+
   const handleImeKeyDown = (e) => {
-    if (!canControl) return;
-    if (e.isComposing || composingRef.current || e.keyCode === 229) return;
+    if (!canControl || isImeEvent(e)) return;
+    if (composingRef.current) {
+      if (!imeRef.current?.value) {
+        composingRef.current = false;
+      } else {
+        return;
+      }
+    }
+    if (isUnicodePacketEvent(e)) return;
+
+    const vk = eventToVk(e);
+    const code = resolveEventCode(e, vk);
+    const useDownUp = remotePlatform !== 'darwin' && remotePlatform !== 'linux';
+
     if (STANDALONE_MODIFIERS.has(e.key)) {
-      const vk = eventToVk(e);
+      if (e.key === 'Alt') e.preventDefault();
       if (vk && !e.repeat) {
-        pressedModsRef.current.set(vk, e.code || '');
-        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code: e.code });
+        const keyId = code || String(vk);
+        pressedKeysRef.current.set(keyId, { vk, code, modFamily: modifierFamily(vk, code) });
+        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code });
       }
       return;
     }
+
     const hasMod = e.ctrlKey || e.altKey || e.metaKey;
-    const specialVk = SPECIAL_KEY_VK[e.key];
-    if (specialVk && !hasMod) {
-      e.preventDefault();
-      transport?.sendJson({
-        type: MSG.INPUT_KEY,
-        action: 'tap',
-        vk: specialVk,
-        mods: { shift: Boolean(e.shiftKey) },
-      });
-      return;
-    }
     if (hasMod) {
-      const vk = eventToVk(e);
       if (!vk) return;
       e.preventDefault();
-      sendHotkey(vk, { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey });
+      if (useDownUp && allActiveModsTracked(e)) {
+        const keyId = code || String(vk);
+        if (!e.repeat || !pressedKeysRef.current.has(keyId)) {
+          pressedKeysRef.current.set(keyId, { vk, code, modFamily: '' });
+        }
+        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code });
+      } else {
+        sendHotkey(vk, { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey }, code);
+      }
+      return;
     }
-    // Plain printable keys fall through to the `input` event (IME-safe).
+
+    const specialVk = SPECIAL_KEY_VK[e.key];
+    if (specialVk) {
+      e.preventDefault();
+      if (useDownUp && (!e.shiftKey || hasTrackedMod('shift'))) {
+        const keyId = code || String(specialVk);
+        if (!e.repeat || !pressedKeysRef.current.has(keyId)) {
+          pressedKeysRef.current.set(keyId, { vk: specialVk, code, modFamily: '' });
+        }
+        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk: specialVk, code });
+      } else {
+        transport?.sendJson({
+          type: MSG.INPUT_KEY,
+          action: 'tap',
+          vk: specialVk,
+          ...(code ? { code } : null),
+          mods: { shift: Boolean(e.shiftKey) },
+        });
+      }
+      return;
+    }
+
+    if (shouldForwardPrintableAsKey(e, { isTouch, remotePlatform }) && vk) {
+      e.preventDefault();
+      if (e.shiftKey && !hasTrackedMod('shift')) {
+        transport?.sendJson({
+          type: MSG.INPUT_KEY,
+          action: 'tap',
+          vk,
+          ...(code ? { code } : null),
+          mods: { shift: true },
+        });
+      } else {
+        const keyId = code || String(vk);
+        if (!e.repeat || !pressedKeysRef.current.has(keyId)) {
+          pressedKeysRef.current.set(keyId, { vk, code, modFamily: '' });
+        }
+        transport?.sendJson({ type: MSG.INPUT_KEY, action: 'down', vk, code });
+      }
+      return;
+    }
+    // Non-ASCII / IME-composed keys fall through to the hidden textarea `input` event.
   };
 
   const handleImeKeyUp = (e) => {
-    if (!canControl || !STANDALONE_MODIFIERS.has(e.key)) return;
+    if (!canControl) return;
     const vk = eventToVk(e);
-    if (vk) {
-      pressedModsRef.current.delete(vk);
-      transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code: e.code });
+    const code = resolveEventCode(e, vk);
+    const keyId = code || String(vk);
+    if (keyId && pressedKeysRef.current.has(keyId)) {
+      const entry = pressedKeysRef.current.get(keyId);
+      pressedKeysRef.current.delete(keyId);
+      e.preventDefault();
+      transport?.sendJson({
+        type: MSG.INPUT_KEY,
+        action: 'up',
+        vk: entry.vk || vk,
+        code: entry.code || code,
+      });
+      return;
+    }
+
+    const modFamily = STANDALONE_MODIFIERS.has(e.key) ? modifierFamily(vk, code) : '';
+    if (modFamily || vk) {
+      for (const [trackedId, entry] of pressedKeysRef.current.entries()) {
+        const matchMod = modFamily && entry.modFamily === modFamily;
+        const matchVk = vk && entry.vk === vk;
+        if (matchMod || matchVk) {
+          pressedKeysRef.current.delete(trackedId);
+          e.preventDefault();
+          transport?.sendJson({
+            type: MSG.INPUT_KEY,
+            action: 'up',
+            vk: entry.vk || vk,
+            code: entry.code || code,
+          });
+          if (!modFamily) break;
+        }
+      }
     }
   };
 
@@ -1119,21 +1295,27 @@ export function RemoteCanvas({
           composingRef.current = false;
           flushImeText();
         }}
-        onInput={() => {
-          if (!composingRef.current) flushImeText();
+        onInput={(e) => {
+          if (!composingRef.current && !e.nativeEvent?.isComposing) flushImeText();
         }}
         onKeyDown={handleImeKeyDown}
         onKeyUp={handleImeKeyUp}
         onBlur={() => {
           composingRef.current = false;
           setDirectKeyboard(false);
-          releaseAllImeMods();
+          releaseAllPressedKeys();
         }}
       />
       <div
         ref={stageRef}
         className={`canvas-stage view-${viewMode}`}
         onContextMenu={(e) => e.preventDefault()}
+        onMouseDown={(e) => {
+          if (canControl && !isTouch && e.target === stageRef.current) {
+            e.preventDefault();
+            focusIme(false);
+          }
+        }}
         onDragOver={(e) => {
           if (e.dataTransfer?.types?.includes('Files')) {
             e.preventDefault();
@@ -1210,6 +1392,7 @@ export function RemoteCanvas({
             onMouseUp={handleMouseUp}
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
+            onBlur={releaseAllPressedKeys}
           />
           {hasFrame && cursorShape?.png && !useNativeDesktopCursor && (() => {
             const rawW = cursorShape.w || 32;

@@ -4,7 +4,7 @@ import { Want, common } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { ThemeColors, getTheme } from '../theme/Theme';
 import { IS_AGC_RELEASE } from '../protocol/AppChannel';
-import { DEFAULT_SERVER } from '../protocol/Protocol';
+import { DEFAULT_SERVER, formatNetworkError } from '../protocol/Protocol';
 import {
   AppGalleryUpdateResult,
   HarmonyUpdateInfo,
@@ -23,6 +23,11 @@ const PHONE_ID_KEY = 'phone_device_id';
 interface JsonHeader {
   'Content-Type': string;
   Authorization?: string;
+}
+
+interface HttpErrorLike {
+  message?: string;
+  code?: number;
 }
 
 interface AuthBody {
@@ -97,11 +102,18 @@ async function request(
       parsed.status = res.responseCode;
       return parsed;
     } catch {
-      return { ok: false, status: res.responseCode, error: `HTTP ${res.responseCode || 0}` };
+      const code = res.responseCode || 0;
+      const httpErr = code === 0
+        ? '无法连接到服务器，请稍后重试'
+        : (code >= 500 ? '服务器暂时不可用，请稍后重试' : `请求失败 (HTTP ${code})`);
+      return { ok: false, status: code, error: httpErr };
     }
   } catch (err) {
-    const msg = (err as Error)?.message ?? '网络错误';
-    const failed: ApiResult = { ok: false, error: msg };
+    const e = err as HttpErrorLike;
+    const failed: ApiResult = {
+      ok: false,
+      error: formatNetworkError(e?.message ?? '', '网络连接失败，请检查网络后重试', e?.code ?? 0),
+    };
     return failed;
   } finally {
     req.destroy();
@@ -120,6 +132,7 @@ export struct AccountPane {
   onConnectDevice: (id: string) => void = () => {};
   onAccountChanged: () => void = () => {};
   onToast: (msg: string) => void = () => {};
+  onOpenLegalDoc: (docType: string) => void = () => {};
   private t(): ThemeColors { return getTheme(this.isDark); }
 
   @State token: string = '';
@@ -172,7 +185,7 @@ export struct AccountPane {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, url);
       pasteboard.getSystemPasteboard().setData(data).then(() => {
-        this.onToast('已复制下载链接');
+        this.onToast('已复制链接');
       }).catch(() => {
         this.onToast('复制链接失败');
       });
@@ -349,7 +362,7 @@ export struct AccountPane {
       const body: EmailBody = { email: this.nameInput.trim() };
       const res = await postJson(`${this.server}/api/auth/email/code`, body);
       if (res.ok === true) this.codeSent = true;
-      else this.errorMsg = res.error ?? '发送失败';
+      else this.errorMsg = formatNetworkError(res.error ?? '', '发送失败');
     } finally {
       this.busy = false;
     }
@@ -357,6 +370,19 @@ export struct AccountPane {
 
   private async submit(): Promise<void> {
     if (this.busy) return;
+    const trimmedName = this.nameInput.trim();
+    if (trimmedName.length === 0) {
+      this.errorMsg = '请输入用户名或邮箱';
+      return;
+    }
+    if (this.registerMode && this.passwordInput.length < 6) {
+      this.errorMsg = '密码至少需要 6 位';
+      return;
+    }
+    if (!this.registerMode && this.passwordInput.length === 0) {
+      this.errorMsg = '请输入密码';
+      return;
+    }
     const server = (this.server.trim() || DEFAULT_SERVER).replace(/\/+$/, '');
     this.busy = true;
     this.errorMsg = '';
@@ -365,14 +391,14 @@ export struct AccountPane {
       await this.writePref(SERVER_KEY, server);
       const path = this.registerMode ? '/api/auth/register' : '/api/auth/login';
       const body: AuthBody = {
-        username: this.nameInput.trim(),
+        username: trimmedName,
         password: this.passwordInput,
         code: this.isEmailInput() ? this.codeInput.trim() : undefined,
       };
       const res = await postJson(`${this.server}${path}`, body);
       const token = res.token ?? '';
       if (res.ok !== true || token.length === 0) {
-        this.errorMsg = res.error ?? '操作失败';
+        this.errorMsg = formatNetworkError(res.error ?? '', '操作失败');
         return;
       }
       await this.writePref(TOKEN_KEY, token);
@@ -396,7 +422,7 @@ export struct AccountPane {
       this.onAccountChanged();
       this.onToast('已移除');
     } else {
-      this.onToast(res.error ?? '移除失败');
+      this.onToast(formatNetworkError(res.error ?? '', '移除失败'));
     }
   }
 
@@ -427,7 +453,7 @@ export struct AccountPane {
         await this.logout();
         this.onToast('账号已永久注销');
       } else {
-        this.deleteError = res.error ?? '注销失败，请检查密码或网络';
+        this.deleteError = formatNetworkError(res.error ?? '', '注销失败，请检查密码或网络');
       }
     } finally {
       this.deletingAccount = false;
@@ -557,11 +583,11 @@ export struct AccountPane {
         Text('用户协议')
           .fontSize(12)
           .fontColor(this.t().accent)
-          .onClick(() => { this.openUpdateUrl(`${this.server}/terms`); })
+          .onClick(() => { this.onOpenLegalDoc('terms'); })
         Text('隐私政策')
           .fontSize(12)
           .fontColor(this.t().accent)
-          .onClick(() => { this.openUpdateUrl(`${this.server}/privacy`); })
+          .onClick(() => { this.onOpenLegalDoc('privacy'); })
       }
       .margin({ top: 4 })
     }
@@ -703,11 +729,11 @@ export struct AccountPane {
         Text('用户协议')
           .fontSize(12)
           .fontColor(this.t().accent)
-          .onClick(() => { this.openUpdateUrl(`${this.server}/terms`); })
+          .onClick(() => { this.onOpenLegalDoc('terms'); })
         Text('隐私政策')
           .fontSize(12)
           .fontColor(this.t().accent)
-          .onClick(() => { this.openUpdateUrl(`${this.server}/privacy`); })
+          .onClick(() => { this.onOpenLegalDoc('privacy'); })
       }
     }
     .width('100%')
