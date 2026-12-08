@@ -7,6 +7,7 @@ import {
   DEFAULT_RELAY_URL,
   accountApiBase,
   getToken as getAccountToken,
+  isCapacitorNative,
   listDevices as listAccountDevices,
   registerDevice as registerAccountDevice,
   setAccountApiBase,
@@ -101,6 +102,8 @@ export function ConnectView({
   const [showPinInput, setShowPinInput] = useState(false);
   const [defaultLaunchTab, setDefaultLaunchTab] = useState('screen');
 
+  const desktopHost = Boolean(desktopApi);
+  const nativeMobile = isCapacitorNative();
   const isLoopbackOrigin = typeof window !== 'undefined' && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname);
   const [isHostOrigin, setIsHostOrigin] = useState(Boolean(desktopApi));
   const [deviceSubTab, setDeviceSubTab] = useState('recent'); // 'account' | 'recent' | 'book' | 'lan'
@@ -169,6 +172,12 @@ export function ConnectView({
   };
 
   const fetchLanDevices = async () => {
+    if (nativeMobile) {
+      setIsHostOrigin(false);
+      setLanDevices([]);
+      setLoadingDevices(false);
+      return;
+    }
     setLoadingDevices(true);
     try {
       let selfId = '';
@@ -955,6 +964,16 @@ export function ConnectView({
               setTimeout(() => connectInputRef.current?.focus(), 40);
             }}
           />
+        )}
+
+        {!desktopHost && !nativeMobile && (
+          <footer className="icp-footer" aria-label="网站备案信息">
+            <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">
+              湘ICP备2026033802号-1
+            </a>
+            <a href="/privacy" target="_blank" rel="noopener noreferrer">隐私政策</a>
+            <a href="/terms" target="_blank" rel="noopener noreferrer">用户协议</a>
+          </footer>
         )}
       </main>
 

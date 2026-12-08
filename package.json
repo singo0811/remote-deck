@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "build": "npm --workspace @remote-deck/web run build",
+    "build:android": "npm --workspace @remote-deck/mobile run build:android",
     "build:harmony": "node apps/harmony/scripts/build-hap.mjs",
     "build:native": "npm --workspace @remote-deck/host-agent run build:native",
     "build:tsnet": "npm --workspace @remote-deck/host-agent run build:tsnet",
@@ -20,6 +21,7 @@
     "start:agent": "node packages/host-agent/src/cli.mjs",
     "start:mcp": "node packages/mcp-server/src/index.mjs",
     "start:cli": "node packages/cli/src/cli.mjs",
+    "sync:mobile": "npm run build && npm --workspace @remote-deck/mobile run sync",
     "test": "node --test tests/*.test.mjs"
   },
   "engines": {

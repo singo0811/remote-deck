@@ -60,3 +60,18 @@ npm-debug.log*
 
 # native build artifact produced by cross-compiles
 packages/host-agent/native/native
+
+# capacitor mobile build artifacts and synced web copies
+apps/mobile/android/build/
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/mobile/android/local.properties
+apps/mobile/android/app/src/main/assets/public/
+apps/mobile/ios/App/App/public/
+apps/mobile/ios/App/Pods/
+apps/mobile/ios/App/build/
+apps/mobile/ios/App/App.xcworkspace/xcuserdata/
+apps/mobile/ios/App/App.xcodeproj/xcuserdata/
+*.apk
+*.aab
+*.ipa

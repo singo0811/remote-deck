@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">RemoteDeck远程桌面</string>
+    <string name="title_activity_main">RemoteDeck远程桌面</string>
+    <string name="package_name">online.miaosizhineng.remotedeck</string>
+    <string name="custom_url_scheme">online.miaosizhineng.remotedeck</string>
+</resources>

@@ -1,0 +1,32 @@
+{
+  "appId": "online.miaosizhineng.remotedeck",
+  "appName": "RemoteDeck远程桌面",
+  "webDir": "../web/dist",
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor",
+    "allowNavigation": [
+      "relay.miaosizhineng.online",
+      "miaosizhineng.online",
+      "*.miaosizhineng.online"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#121316"
+  },
+  "ios": {
+    "contentInset": "automatic",
+    "preferredContentMode": "mobile",
+    "backgroundColor": "#121316"
+  },
+  "plugins": {
+    "Keyboard": {
+      "resize": "native",
+      "resizeOnFullScreen": true
+    },
+    "StatusBar": {
+      "overlaysWebView": false
+    }
+  }
+}

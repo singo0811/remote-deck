@@ -3,6 +3,11 @@ const PROFILE_KEY = 'rd_account_profile';
 const BASE_KEY = 'rd_account_base';
 
 export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
+export const MOBILE_RELAY_URL = 'https://relay.miaosizhineng.online';
+
+export function isCapacitorNative() {
+  return Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
+}
 
 const isLoopbackUrl = (u) => /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(String(u || ''));
 
@@ -38,7 +43,7 @@ export function accountApiBase() {
   } catch {}
   const origin = String(window.location.origin || '').trim().replace(/\/+$/, '');
   if (origin && /^https?:\/\//i.test(origin) && !isHostAgentOrigin()) return origin;
-  return DEFAULT_RELAY_URL;
+  return isCapacitorNative() ? MOBILE_RELAY_URL : DEFAULT_RELAY_URL;
 }
 
 export function getToken() {
