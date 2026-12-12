@@ -31,6 +31,198 @@ const MIME_TYPES = {
 };
 
 const SIGNALING_TYPES = new Set([MSG.RTC_OFFER, MSG.RTC_ANSWER, MSG.RTC_ICE]);
+const DEVICE_ID_RE = /^[A-Z0-9][A-Z0-9_-]{2,47}$/;
+const MAX_SESSIONS = 4096;
+const MAX_SESSIONS_PER_IP = 32;
+
+function timingSafeStrEqual(a, b) {
+  const sA = String(a || '');
+  const sB = String(b || '');
+  if (!sA || !sB) return false;
+  const bufA = Buffer.from(sA, 'utf8');
+  const bufB = Buffer.from(sB, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function normalizeIp(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('::ffff:')) {
+    const v4 = s.slice(7);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v4)) return v4;
+  }
+  return s;
+}
+
+function ipv4ToInt(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const v = Number(p);
+    if (v < 0 || v > 255) return null;
+    n = ((n << 8) | v) >>> 0;
+  }
+  return n;
+}
+
+function parseCidrRule(entry) {
+  const [rawNet, rawBits] = entry.split('/');
+  const net = normalizeIp(rawNet);
+  if (!net) return null;
+  if (rawBits === undefined) {
+    return (ip) => ip === net;
+  }
+  const bits = Number(rawBits);
+  const baseInt = ipv4ToInt(net);
+  if (baseInt === null || !Number.isInteger(bits) || bits < 0 || bits > 32) {
+    return null;
+  }
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  const maskedNet = (baseInt & mask) >>> 0;
+  return (ip) => {
+    const ipInt = ipv4ToInt(ip);
+    return ipInt !== null && ((ipInt & mask) >>> 0) === maskedNet;
+  };
+}
+
+export function parseTrustedProxies(spec = 'loopback') {
+  const raw = String(spec ?? 'loopback').trim().toLowerCase();
+  if (!raw || raw === 'none' || raw === 'false' || raw === '0') return [];
+  const rules = [];
+  const addLoopback = () => {
+    const r4 = parseCidrRule('127.0.0.0/8');
+    if (r4) rules.push(r4);
+    rules.push((ip) => ip === '::1' || ip === 'localhost');
+  };
+  const addPrivate = () => {
+    addLoopback();
+    for (const cidr of ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']) {
+      const r = parseCidrRule(cidr);
+      if (r) rules.push(r);
+    }
+    rules.push((ip) => ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:'));
+  };
+  for (const token of raw.split(',').map((t) => t.trim()).filter(Boolean)) {
+    if (token === 'loopback') {
+      addLoopback();
+    } else if (token === 'private') {
+      addPrivate();
+    } else {
+      const rule = parseCidrRule(token);
+      if (rule) rules.push(rule);
+    }
+  }
+  return rules;
+}
+
+export function isTrustedProxy(ip, trustedRules) {
+  const norm = normalizeIp(ip);
+  if (!norm || !Array.isArray(trustedRules) || trustedRules.length === 0) return false;
+  return trustedRules.some((rule) => rule(norm));
+}
+
+export function resolveClientIp(req, trustedRules = parseTrustedProxies('loopback')) {
+  const remote = normalizeIp(req?.socket?.remoteAddress || 'unknown') || 'unknown';
+  if (!isTrustedProxy(remote, trustedRules)) {
+    return remote;
+  }
+  const rawXff = String(req?.headers?.['x-forwarded-for'] || '').trim();
+  if (rawXff) {
+    const entries = rawXff.split(',').map((s) => normalizeIp(s)).filter(Boolean);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (!isTrustedProxy(entries[i], trustedRules)) {
+        return entries[i];
+      }
+    }
+    const fallbackHdr = normalizeIp(req?.headers?.['x-real-ip'] || req?.headers?.['cf-connecting-ip'] || '');
+    if (fallbackHdr) return fallbackHdr;
+    if (entries.length > 0) return entries[0];
+  }
+  const directHdr = normalizeIp(req?.headers?.['x-real-ip'] || req?.headers?.['cf-connecting-ip'] || '');
+  return directHdr || remote;
+}
+
+function sanitizeDisplays(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const d of list.slice(0, 16)) {
+    if (!d || typeof d !== 'object') continue;
+    out.push({
+      id: typeof d.id === 'number' ? d.id : String(d.id ?? out.length).slice(0, 32),
+      name: String(d.name || '').slice(0, 64),
+      width: Number.isFinite(Number(d.width)) ? Number(d.width) : 0,
+      height: Number.isFinite(Number(d.height)) ? Number(d.height) : 0,
+      x: Number.isFinite(Number(d.x)) ? Number(d.x) : 0,
+      y: Number.isFinite(Number(d.y)) ? Number(d.y) : 0,
+      primary: Boolean(d.primary),
+      scale: Number.isFinite(Number(d.scale)) ? Number(d.scale) : 1,
+    });
+  }
+  return out;
+}
+
+function sanitizeLanEndpoints(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list.slice(0, 16)) {
+    if (typeof item === 'string') {
+      const s = item.trim().slice(0, 256);
+      if (s) out.push(s);
+    } else if (item && typeof item === 'object') {
+      const entry = {};
+      if (item.iface !== undefined) entry.iface = String(item.iface).slice(0, 64);
+      if (item.ip !== undefined) entry.ip = String(item.ip).slice(0, 64);
+      if (item.wsUrl !== undefined) entry.wsUrl = String(item.wsUrl).slice(0, 256);
+      if (item.httpUrl !== undefined) entry.httpUrl = String(item.httpUrl).slice(0, 256);
+      if (item.kind !== undefined) entry.kind = String(item.kind).slice(0, 24);
+      if (item.port !== undefined && Number.isFinite(Number(item.port))) entry.port = Number(item.port);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function sanitizeTunnelUrl(val) {
+  const s = String(val || '').trim();
+  if (!s || s.length > 256) return null;
+  if (!/^https?:\/\/\S+$/i.test(s)) return null;
+  return s;
+}
+
+function sanitizeCapabilities(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (count >= 32) break;
+    const key = String(k || '').slice(0, 48);
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (typeof v === 'boolean' || typeof v === 'number') {
+      out[key] = v;
+      count += 1;
+    } else if (typeof v === 'string') {
+      out[key] = v.slice(0, 64);
+      count += 1;
+    }
+  }
+  return out;
+}
+
+function parseCookie(cookieHeader, name) {
+  const raw = String(cookieHeader || '');
+  if (!raw) return '';
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return part.slice(eq + 1).trim();
+    }
+  }
+  return '';
+}
 
 function sendJson(ws, obj) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -88,22 +280,11 @@ function checkRateLimit(bucketMap, key, limit, windowMs = 60_000) {
   return true;
 }
 
-function resolveClientIp(req) {
-  const remote = String(req?.socket?.remoteAddress || 'unknown');
-  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-  if (isLoopback) {
-    const fwd = String(req.headers['x-real-ip'] || req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || '')
-      .split(',')[0]
-      .trim();
-    if (fwd) return fwd;
-  }
-  return remote;
-}
-
 export function createRelayServer(options = {}) {
   const port = Number(options.port ?? 9600);
   const host = options.host ?? '0.0.0.0';
   const relaySecret = options.relaySecret ?? '';
+  const trustedProxyRules = parseTrustedProxies(options.trustedProxies ?? process.env.TRUSTED_PROXIES ?? 'loopback');
   const corsOrigin = options.corsOrigin ?? '*';
   const publicDevices = Boolean(options.publicDevices);
   const webDistDir = options.webDistDir ? path.resolve(options.webDistDir) : null;
@@ -147,15 +328,15 @@ export function createRelayServer(options = {}) {
   function resolveRequestOrigin(req) {
     const configuredOrigin = String(options.publicOrigin ?? process.env.PUBLIC_ORIGIN ?? '').trim().replace(/\/+$/, '');
     if (configuredOrigin) return configuredOrigin;
-    const remote = String(req?.socket?.remoteAddress || '');
-    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    const rawProto = isLoopback
+    const remote = normalizeIp(req?.socket?.remoteAddress || '');
+    const trusted = isTrustedProxy(remote, trustedProxyRules);
+    const rawProto = trusted
       ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
       : '';
     const proto = rawProto === 'http' || rawProto === 'https'
       ? rawProto
       : (req.socket?.encrypted ? 'https' : 'http');
-    const rawHost = String((isLoopback && req.headers['x-forwarded-host']) || req.headers.host || '')
+    const rawHost = String((trusted && req.headers['x-forwarded-host']) || req.headers.host || '')
       .split(',')[0]
       .trim();
     if (!rawHost || !/^[A-Za-z0-9.:_-]+$/.test(rawHost)) return '';
@@ -389,9 +570,9 @@ export function createRelayServer(options = {}) {
             if (expectedName && asset.name && String(expectedName).trim() !== String(asset.name).trim()) return;
             asset.sha256 = normSha;
           };
-          applyManifestSha(picked.windows, hm.windowsExeSha256, hm.windowsExeName);
-          applyManifestSha(picked.webHot, hm.webHotSha256, hm.webHotAssetName);
-          applyManifestSha(picked.harmony, hm.harmonySha256, hm.harmonyHapName);
+          applyManifestSha(picked.windows, hm.windowsExeSha256, hm.windowsExeAsset || hm.windowsExeName);
+          applyManifestSha(picked.webHot, hm.webHotSha256, hm.webHotAsset || hm.webHotAssetName);
+          applyManifestSha(picked.harmony, hm.harmonySha256, hm.harmonyAsset || hm.harmonyHapName);
         }
         const hasCompleteWinSha = !picked.windows || /^[a-f0-9]{64}$/i.test(String(picked.windows.sha256 || '').trim());
         const payload = {
@@ -781,9 +962,12 @@ export function createRelayServer(options = {}) {
     secret: options.accountSecret ?? process.env.ACCOUNT_SECRET ?? '',
   });
   const ownerFile = resolvedDataDir ? path.join(resolvedDataDir, 'device-owners.json') : '';
+  const maxDeviceOwners = Math.max(1, Number(options.maxDeviceOwners ?? 10000));
   /** @type {Map<string, string>} */
   const deviceOwners = new Map();
   let ownersLoaded = false;
+  let ownersSaveInFlight = null;
+  let ownersSavePending = false;
   async function loadDeviceOwners() {
     if (ownersLoaded || !ownerFile) { ownersLoaded = true; return; }
     ownersLoaded = true;
@@ -797,11 +981,29 @@ export function createRelayServer(options = {}) {
     } catch {}
   }
   function saveDeviceOwners() {
-    if (!ownerFile) return;
-    const obj = Object.fromEntries(deviceOwners.entries());
-    void fs.mkdir(path.dirname(ownerFile), { recursive: true })
-      .then(() => fs.writeFile(ownerFile, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 }))
-      .catch(() => {});
+    if (!ownerFile) return Promise.resolve();
+    ownersSavePending = true;
+    if (ownersSaveInFlight) return ownersSaveInFlight;
+    ownersSaveInFlight = (async () => {
+      try {
+        while (ownersSavePending) {
+          ownersSavePending = false;
+          const obj = Object.fromEntries(deviceOwners.entries());
+          const dir = path.dirname(ownerFile);
+          await fs.mkdir(dir, { recursive: true });
+          const tmp = `${ownerFile}.tmp.${process.pid}.${Date.now()}`;
+          await fs.writeFile(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
+          await fs.rename(tmp, ownerFile);
+        }
+      } catch {} finally {
+        ownersSaveInFlight = null;
+      }
+    })();
+    return ownersSaveInFlight;
+  }
+  async function flushDeviceOwners() {
+    if (ownersSaveInFlight) await ownersSaveInFlight;
+    if (ownersSavePending) await saveDeviceOwners();
   }
 
   function renderLegalHtml(title, bodyHtml) {
@@ -866,7 +1068,7 @@ export function createRelayServer(options = {}) {
   const devices = new Map(); // deviceId -> device record
   /** @type {Map<string, any>} */
   const sessions = new Map(); // sessionId -> { sessionId, deviceId, controllerWs, agentSessionWs, relayReady, pendingFrames, pendingBytes }
-  const wechatStates = new Map(); // oauth state -> expiry timestamp
+  const wechatStates = new Map(); // oauth state -> { exp, nonceHash }
   const rateLimits = {
     loginIp: new Map(),
     loginUser: new Map(),
@@ -881,6 +1083,7 @@ export function createRelayServer(options = {}) {
     devicesList: new Map(),
     iceServers: new Map(),
     wsConnect: new Map(),
+    agentRegister: new Map(),
   };
 
   async function serveStatic(req, res) {
@@ -962,7 +1165,7 @@ export function createRelayServer(options = {}) {
       }
 
       const url = new URL(req.url || '/', 'http://localhost');
-      const clientIp = resolveClientIp(req);
+      const clientIp = resolveClientIp(req, trustedProxyRules);
       if (url.pathname === '/privacy' && req.method === 'GET') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
         res.end(PRIVACY_HTML);
@@ -1085,7 +1288,8 @@ export function createRelayServer(options = {}) {
           const appId = process.env.WECHAT_APP_ID || '';
           if (!appId) { json(503, { ok: false, error: '微信登录未配置' }); return; }
           const now = Date.now();
-          for (const [k, exp] of wechatStates) {
+          for (const [k, rec] of wechatStates) {
+            const exp = typeof rec === 'number' ? rec : (rec?.exp || 0);
             if (now > exp) wechatStates.delete(k);
           }
           if (wechatStates.size >= 4096) {
@@ -1093,8 +1297,13 @@ export function createRelayServer(options = {}) {
             if (firstKey !== undefined) wechatStates.delete(firstKey);
           }
           const oauthState = crypto.randomBytes(16).toString('hex');
-          wechatStates.set(oauthState, now + 10 * 60 * 1000);
+          const oauthCookie = crypto.randomBytes(16).toString('hex');
+          wechatStates.set(oauthState, {
+            exp: now + 10 * 60 * 1000,
+            nonceHash: crypto.createHash('sha256').update(oauthCookie).digest('hex'),
+          });
           const origin = resolveRequestOrigin(req) || url.origin;
+          const isHttps = origin.startsWith('https://');
           const redirect = `${origin}/api/auth/wechat/callback`;
           const target = new URL('https://open.weixin.qq.com/connect/qrconnect');
           target.searchParams.set('appid', appId);
@@ -1102,7 +1311,10 @@ export function createRelayServer(options = {}) {
           target.searchParams.set('response_type', 'code');
           target.searchParams.set('scope', 'snsapi_login');
           target.searchParams.set('state', oauthState);
-          res.writeHead(302, { location: target.toString() });
+          res.writeHead(302, {
+            location: target.toString(),
+            'set-cookie': `rd_wx_oauth=${oauthCookie}; HttpOnly; SameSite=Lax; Path=/api/auth/wechat; Max-Age=600${isHttps ? '; Secure' : ''}`,
+          });
           res.end();
           return;
         }
@@ -1111,10 +1323,23 @@ export function createRelayServer(options = {}) {
           const appSecret = process.env.WECHAT_APP_SECRET || '';
           const code = url.searchParams.get('code') || '';
           const stateParam = url.searchParams.get('state') || '';
-          const stateExp = wechatStates.get(stateParam) || 0;
+          const origin = resolveRequestOrigin(req) || url.origin;
+          const isHttps = origin.startsWith('https://');
+          const clearCookie = `rd_wx_oauth=; HttpOnly; SameSite=Lax; Path=/api/auth/wechat; Max-Age=0${isHttps ? '; Secure' : ''}`;
+          const cookieVal = parseCookie(req.headers.cookie, 'rd_wx_oauth');
+          const stateRec = wechatStates.get(stateParam) || null;
           wechatStates.delete(stateParam);
-          if (!appId || !appSecret || !code || !stateParam || Date.now() > stateExp) {
-            res.writeHead(302, { location: '/?login=wechat_failed' });
+          const expectedHash = stateRec?.nonceHash || '';
+          const cookieHash = cookieVal ? crypto.createHash('sha256').update(cookieVal).digest('hex') : '';
+          const stateValid = Boolean(
+            stateRec &&
+            Date.now() <= (stateRec.exp || 0) &&
+            expectedHash &&
+            cookieHash &&
+            timingSafeStrEqual(cookieHash, expectedHash),
+          );
+          if (!appId || !appSecret || !code || !stateParam || !stateValid) {
+            res.writeHead(302, { location: '/?login=wechat_failed', 'set-cookie': clearCookie });
             res.end();
             return;
           }
@@ -1129,10 +1354,13 @@ export function createRelayServer(options = {}) {
             const openid = tokenJson?.openid;
             if (!openid) throw new Error(tokenJson?.errmsg || '微信授权失败');
             const result = accounts.loginWithWechat(openid, '');
-            res.writeHead(302, { location: `/#account_token=${encodeURIComponent(result.token)}` });
+            res.writeHead(302, {
+              location: `/#account_token=${encodeURIComponent(result.token)}`,
+              'set-cookie': clearCookie,
+            });
             res.end();
           } catch {
-            res.writeHead(302, { location: '/?login=wechat_failed' });
+            res.writeHead(302, { location: '/?login=wechat_failed', 'set-cookie': clearCookie });
             res.end();
           }
           return;
@@ -1144,8 +1372,19 @@ export function createRelayServer(options = {}) {
           }
           const body = await readBody();
           if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
-          const result = accounts.upsertDevice(token, body);
-          json(result.ok ? 200 : (result.error === '未登录' ? 401 : 400), result);
+          const reqDeviceId = String(body?.deviceId || '').trim().toUpperCase();
+          const knownOwnerHash = reqDeviceId ? (deviceOwners.get(reqDeviceId) || '') : '';
+          let verifiedOwner = false;
+          if (body?.agentKey !== undefined && String(body.agentKey)) {
+            const providedHash = crypto.createHash('sha256').update(String(body.agentKey)).digest('hex');
+            if (knownOwnerHash && !timingSafeStrEqual(providedHash, knownOwnerHash)) {
+              json(403, { ok: false, error: '设备密钥校验失败' });
+              return;
+            }
+            verifiedOwner = Boolean(knownOwnerHash && timingSafeStrEqual(providedHash, knownOwnerHash));
+          }
+          const result = accounts.upsertDevice(token, body, { verifiedOwner });
+          json(result.ok ? 200 : (result.status || (result.error === '未登录' ? 401 : 400)), result);
           return;
         }
         if (action === 'devices' && req.method === 'GET') {
@@ -1177,8 +1416,17 @@ export function createRelayServer(options = {}) {
           }
           const body = await readBody();
           if (body.__tooLarge) { json(413, { ok: false, error: '请求体过大' }); return; }
+          const reqDeviceId = String(body?.deviceId || '').trim().toUpperCase();
+          const knownOwnerHash = reqDeviceId ? (deviceOwners.get(reqDeviceId) || '') : '';
+          if (body?.agentKey !== undefined && String(body.agentKey)) {
+            const providedHash = crypto.createHash('sha256').update(String(body.agentKey)).digest('hex');
+            if (knownOwnerHash && !timingSafeStrEqual(providedHash, knownOwnerHash)) {
+              json(403, { ok: false, error: '设备密钥校验失败' });
+              return;
+            }
+          }
           const result = accounts.bindDevice(token, body.deviceId);
-          json(result.ok ? 200 : (result.error === '未登录' ? 401 : 400), result);
+          json(result.ok ? 200 : (result.status || (result.error === '未登录' ? 401 : 400)), result);
           return;
         }
         if (action === 'unbind' && req.method === 'POST') {
@@ -1210,7 +1458,7 @@ export function createRelayServer(options = {}) {
           return;
         }
         const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
-        const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
+        const hasSecretAccess = Boolean(relaySecret && timingSafeStrEqual(providedSecret, relaySecret));
         const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
         const hasUserAccess = Boolean(token && accounts.auth(token));
         const allIce = getIceServers();
@@ -1273,7 +1521,7 @@ export function createRelayServer(options = {}) {
           return;
         }
         const providedSecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
-        const hasSecretAccess = Boolean(relaySecret && providedSecret && providedSecret === relaySecret);
+        const hasSecretAccess = Boolean(relaySecret && timingSafeStrEqual(providedSecret, relaySecret));
         const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
         const user = !publicDevices && !hasSecretAccess && token ? accounts.auth(token) : null;
 
@@ -1367,7 +1615,8 @@ export function createRelayServer(options = {}) {
 
   wss.on('connection', (ws, req, url) => {
     ws.on('error', () => {});
-    const clientIp = resolveClientIp(req);
+    const clientIp = resolveClientIp(req, trustedProxyRules);
+    const wsRelaySecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
     ws.missedPongs = 0;
     ws.on('pong', () => {
       ws.missedPongs = 0;
@@ -1477,9 +1726,13 @@ export function createRelayServer(options = {}) {
 
       // Host Agent registers on Relay
       if (msg.type === MSG.AGENT_REGISTER) {
-        if (relaySecret && msg.relaySecret !== relaySecret) {
+        if (relaySecret && !timingSafeStrEqual(msg.relaySecret, relaySecret)) {
           sendJson(ws, { type: MSG.ERROR, code: 'invalid_relay_secret', error: 'Invalid relay secret' });
           ws.close(4001, 'invalid relay secret');
+          return;
+        }
+        if (!checkRateLimit(rateLimits.agentRegister, clientIp, 30)) {
+          sendJson(ws, { type: MSG.ERROR, code: 'rate_limited', error: '注册请求过于频繁，请稍后再试' });
           return;
         }
         const deviceId = String(msg.deviceId || '').trim().toUpperCase();
@@ -1487,18 +1740,37 @@ export function createRelayServer(options = {}) {
           sendJson(ws, { type: MSG.ERROR, code: 'missing_device_id', error: 'deviceId is required' });
           return;
         }
+        if (!DEVICE_ID_RE.test(deviceId)) {
+          sendJson(ws, { type: MSG.ERROR, code: 'invalid_device_id', error: 'Invalid deviceId format' });
+          return;
+        }
         const agentKeyHash = msg.agentKey
           ? crypto.createHash('sha256').update(String(msg.agentKey)).digest('hex')
           : '';
         const knownOwnerHash = deviceOwners.get(deviceId) || '';
-        if (knownOwnerHash && agentKeyHash !== knownOwnerHash) {
+        if (knownOwnerHash && !timingSafeStrEqual(agentKeyHash, knownOwnerHash)) {
           sendJson(ws, { type: MSG.ERROR, code: 'device_id_in_use', error: '设备 ID 归属校验失败，无法注册' });
           ws.close(4008, 'device id ownership mismatch');
           return;
         }
+        if (agentKeyHash && !knownOwnerHash && deviceOwners.size >= maxDeviceOwners) {
+          let evicted = false;
+          for (const candidateKey of deviceOwners.keys()) {
+            if (!devices.has(candidateKey)) {
+              deviceOwners.delete(candidateKey);
+              evicted = true;
+              break;
+            }
+          }
+          if (!evicted && deviceOwners.size >= maxDeviceOwners) {
+            sendJson(ws, { type: MSG.ERROR, code: 'capacity_exceeded', error: 'Relay capacity exceeded' });
+            ws.close(4010, 'capacity exceeded');
+            return;
+          }
+        }
         const existing = devices.get(deviceId);
         if (existing && existing.controlWs !== ws && existing.controlWs.readyState === WebSocket.OPEN) {
-          const mismatchKey = Boolean(existing.agentKeyHash) && agentKeyHash !== existing.agentKeyHash;
+          const mismatchKey = Boolean(existing.agentKeyHash) && !timingSafeStrEqual(agentKeyHash, existing.agentKeyHash);
           const mismatchLegacyIp = !existing.agentKeyHash && !agentKeyHash && existing.clientIp && clientIp && existing.clientIp !== clientIp;
           if (mismatchKey || mismatchLegacyIp) {
             sendJson(ws, { type: MSG.ERROR, code: 'device_id_in_use', error: '该设备 ID 当前已在线' });
@@ -1519,12 +1791,12 @@ export function createRelayServer(options = {}) {
         boundDeviceId = deviceId;
         devices.set(deviceId, {
           deviceId,
-          deviceName: msg.deviceName || deviceId,
-          platform: msg.platform || 'unknown',
-          capabilities: msg.capabilities || {},
-          displays: Array.isArray(msg.displays) ? msg.displays : [],
-          lanEndpoints: Array.isArray(msg.lanEndpoints) ? msg.lanEndpoints : [],
-          tunnelUrl: msg.tunnelUrl || null,
+          deviceName: String(msg.deviceName || deviceId).trim().slice(0, 64) || deviceId,
+          platform: String(msg.platform || 'unknown').trim().slice(0, 32) || 'unknown',
+          capabilities: sanitizeCapabilities(msg.capabilities),
+          displays: sanitizeDisplays(msg.displays),
+          lanEndpoints: sanitizeLanEndpoints(msg.lanEndpoints),
+          tunnelUrl: sanitizeTunnelUrl(msg.tunnelUrl),
           controlWs: ws,
           agentKeyHash,
           clientIp,
@@ -1546,9 +1818,9 @@ export function createRelayServer(options = {}) {
         const dev = devices.get(boundDeviceId);
         if (dev) {
           dev.lastSeenAt = Date.now();
-          if (Array.isArray(msg.displays)) dev.displays = msg.displays;
-          if (Array.isArray(msg.lanEndpoints)) dev.lanEndpoints = msg.lanEndpoints;
-          if (msg.tunnelUrl !== undefined) dev.tunnelUrl = msg.tunnelUrl;
+          if (Array.isArray(msg.displays)) dev.displays = sanitizeDisplays(msg.displays);
+          if (Array.isArray(msg.lanEndpoints)) dev.lanEndpoints = sanitizeLanEndpoints(msg.lanEndpoints);
+          if (msg.tunnelUrl !== undefined) dev.tunnelUrl = sanitizeTunnelUrl(msg.tunnelUrl);
         }
         sendJson(ws, {
           type: MSG.PONG,
@@ -1569,6 +1841,11 @@ export function createRelayServer(options = {}) {
 
       // Controller initiates connection to a target deviceId
       if (msg.type === MSG.CONTROLLER_CONNECT) {
+        if (relaySecret && !timingSafeStrEqual(msg.relaySecret || wsRelaySecret, relaySecret)) {
+          sendJson(ws, { type: MSG.ERROR, code: 'invalid_relay_secret', error: 'Invalid relay secret' });
+          ws.close(4001, 'invalid relay secret');
+          return;
+        }
         if (!checkRateLimit(rateLimits.wsConnect, clientIp, 30)) {
           sendJson(ws, {
             type: MSG.ERROR,
@@ -1578,6 +1855,14 @@ export function createRelayServer(options = {}) {
           return;
         }
         const targetId = String(msg.deviceId || '').trim().toUpperCase();
+        if (!targetId || !DEVICE_ID_RE.test(targetId)) {
+          sendJson(ws, {
+            type: MSG.ERROR,
+            code: 'device_offline',
+            error: `Device ${targetId || '(empty)'} is offline`,
+          });
+          return;
+        }
         const dev = devices.get(targetId);
         if (!dev || dev.controlWs.readyState !== WebSocket.OPEN) {
           sendJson(ws, {
@@ -1587,12 +1872,36 @@ export function createRelayServer(options = {}) {
           });
           return;
         }
+        if (sessions.size >= MAX_SESSIONS) {
+          sendJson(ws, {
+            type: MSG.ERROR,
+            code: 'too_many_sessions',
+            error: '当前连接数过多，请稍后再试',
+          });
+          return;
+        }
+        let ipSessions = 0;
+        for (const s of sessions.values()) {
+          if (s.controllerIp === clientIp) {
+            ipSessions += 1;
+            if (ipSessions >= MAX_SESSIONS_PER_IP) break;
+          }
+        }
+        if (ipSessions >= MAX_SESSIONS_PER_IP) {
+          sendJson(ws, {
+            type: MSG.ERROR,
+            code: 'too_many_sessions',
+            error: '当前连接数过多，请稍后再试',
+          });
+          return;
+        }
 
         const sessionId = crypto.randomUUID();
         boundControllerSessionId = sessionId;
         sessions.set(sessionId, {
           sessionId,
           deviceId: targetId,
+          controllerIp: clientIp,
           controllerWs: ws,
           agentSessionWs: null,
           relayReady: false,
@@ -1702,6 +2011,7 @@ export function createRelayServer(options = {}) {
         wsHeartbeatTimer = null;
       }
       await accounts.flush();
+      await flushDeviceOwners();
       serverAbort.abort(new Error('server stopped'));
       for (const client of wss.clients) {
         client.close(1001, 'server shutting down');

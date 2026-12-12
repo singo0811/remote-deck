@@ -10,6 +10,7 @@ import { HostAgent, FileService } from '@remote-deck/host-agent';
 import { sendWakeOnLan, compareSemver, DEFAULT_RELAY_URL } from '@remote-deck/shared';
 import { buildAppIconPng } from './tray-icon.mjs';
 import { DEFAULT_GITHUB_REPO, createDesktopUpdater } from './updater.mjs';
+import { buildRobocopyStageCommand, buildServiceAclCommands, validateLocalReadChunkArgs } from './service-helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const bundledWebDistDir = path.resolve(__dirname, '../../web/dist');
@@ -74,7 +75,8 @@ let webDistDir = initialHotWeb.dir;
 
 // Launched by the SYSTEM-session watchdog: let the native helper follow the
 // secure (lock-screen) desktop for capture and input injection.
-if (process.argv.includes('--secure-desktop')) {
+const isSecureDesktopInstance = process.argv.includes('--secure-desktop') || process.env.REMOTEDECK_SECURE_DESKTOP === '1';
+if (isSecureDesktopInstance) {
   process.env.REMOTEDECK_SECURE_DESKTOP = '1';
 }
 
@@ -82,7 +84,7 @@ if (process.argv.includes('--secure-desktop')) {
 // immediately instead of creating a duplicate Tray + BrowserWindow. The headless
 // boot-service instance skips `requestSingleInstanceLock()`, so GUI launches
 // started after boot-service still obtain the lock and reuse the port client.
-const isHeadlessInstance = process.argv.includes('--headless') || process.env.REMOTEDECK_SECURE_DESKTOP === '1';
+const isHeadlessInstance = process.argv.includes('--headless') || isSecureDesktopInstance;
 
 function writeDesktopLog(msg) {
   try {
@@ -188,22 +190,20 @@ function controlTokenPaths(identityDir = '') {
     out.push(path.join(app.getPath('userData'), 'control-token'));
   } catch {}
   try {
-    out.push(path.join(servicePaths().dir, 'control-token'));
+    out.push(path.join(servicePaths().systemStateDir, 'control-token'));
   } catch {}
   return [...new Set(out)];
 }
 
 async function ensureHostControlToken(identityPath) {
-  const dir = path.dirname(identityPath);
+  const sysDir = servicePaths().systemStateDir;
   // Normal user GUI keeps its own control-token inside userData (user-private),
-  // while headless/SYSTEM boot service places one in shared ProgramData so a
-  // later user GUI window can control the running boot-service host via IPC.
-  const primaryPath = isHeadlessInstance
-    ? path.join(dir, 'control-token')
+  // while the SYSTEM-session secure-desktop instance keeps its control-token
+  // exclusively inside ACL-locked service\state (SYSTEM + Administrators only).
+  const primaryPath = isSecureDesktopInstance
+    ? path.join(sysDir, 'control-token')
     : path.join(app.getPath('userData'), 'control-token');
-  const writeTargets = isHeadlessInstance
-    ? [primaryPath, path.join(servicePaths().dir, 'control-token'), path.join(app.getPath('userData'), 'control-token')]
-    : [primaryPath];
+  const writeTargets = [primaryPath];
 
   try {
     const existing = (await fs.readFile(primaryPath, 'utf8')).trim();
@@ -398,9 +398,11 @@ function servicePaths() {
   const base = process.env.ProgramData || path.join(process.env.SystemDrive || 'C:', 'ProgramData');
   const dir = path.join(base, 'RemoteDeck');
   const serviceDir = path.join(dir, 'service');
+  const systemStateDir = path.join(serviceDir, 'state');
   return {
     dir,
     serviceDir,
+    systemStateDir,
     config: path.join(serviceDir, 'svc-config.json'),
     legacyConfig: path.join(dir, 'svc-config.json'),
     legacyExe: path.join(dir, 'remote-deck-svc.exe'),
@@ -714,54 +716,67 @@ async function writeAutostartTaskXml(exePath) {
 async function loadSettings() {
   const userData = app.getPath('userData');
   const perUser = path.join(userData, 'settings.json');
-  const sharedDir = (() => {
-    const base = process.env.ProgramData || path.join(process.env.SystemDrive || 'C:', 'ProgramData');
-    return path.join(base, 'RemoteDeck');
-  })();
-  const shared = path.join(sharedDir, 'settings.json');
-  const sharedWritable = await canWriteDir(sharedDir);
+  const p = servicePaths();
+  const sysSettings = path.join(p.systemStateDir, 'settings.json');
+  const legacyShared = path.join(p.dir, 'settings.json');
 
-  let sharedData = null;
-  let sharedMtime = 0;
-  try {
-    const st = await fs.stat(shared);
-    sharedData = JSON.parse(await fs.readFile(shared, 'utf8'));
-    sharedMtime = st.mtimeMs || 0;
-  } catch {}
+  const readJsonFile = async (filePath) => {
+    try {
+      const st = await fs.stat(filePath);
+      const data = JSON.parse(await fs.readFile(filePath, 'utf8'));
+      return { data, mtime: st.mtimeMs || 0 };
+    } catch {
+      return { data: null, mtime: 0 };
+    }
+  };
 
-  let perUserData = null;
-  let perUserMtime = 0;
-  try {
-    const st = await fs.stat(perUser);
-    perUserData = JSON.parse(await fs.readFile(perUser, 'utf8'));
-    perUserMtime = st.mtimeMs || 0;
-  } catch {}
-
-  settingsPath = sharedWritable ? shared : perUser;
+  let targetPath = perUser;
   let loaded = false;
   let needsPersist = false;
-  if (!sharedWritable) {
-    if (perUserData) {
-      desktopSettings = { ...desktopSettings, ...perUserData };
+
+  if (isSecureDesktopInstance) {
+    // SYSTEM-session host must never read/trust world-readable ProgramData\RemoteDeck\settings.json.
+    targetPath = sysSettings;
+    const sysRes = await readJsonFile(sysSettings);
+    if (sysRes.data) {
+      desktopSettings = { ...desktopSettings, ...sysRes.data };
       loaded = true;
-    } else if (sharedData) {
-      desktopSettings = { ...desktopSettings, ...sharedData };
-      loaded = true;
+    } else {
       needsPersist = true;
     }
-  } else if (perUserData && (!sharedData || perUserMtime > sharedMtime + 50)) {
-    desktopSettings = { ...desktopSettings, ...perUserData };
-    loaded = true;
-    needsPersist = true;
-  } else if (sharedData) {
-    desktopSettings = { ...desktopSettings, ...sharedData };
-    loaded = true;
-  } else if (perUserData) {
-    desktopSettings = { ...desktopSettings, ...perUserData };
-    loaded = true;
-    needsPersist = true;
+  } else if (process.platform === 'win32' && isProcessElevated() && existsSync(p.systemStateDir) && (await canWriteDir(p.systemStateDir))) {
+    targetPath = sysSettings;
+    const sysRes = await readJsonFile(sysSettings);
+    const perUserRes = await readJsonFile(perUser);
+    if (sysRes.data) {
+      desktopSettings = { ...desktopSettings, ...sysRes.data };
+      loaded = true;
+    } else if (perUserRes.data) {
+      desktopSettings = { ...desktopSettings, ...perUserRes.data };
+      loaded = true;
+      needsPersist = true;
+    } else {
+      needsPersist = true;
+    }
+  } else {
+    targetPath = perUser;
+    const perUserRes = await readJsonFile(perUser);
+    if (perUserRes.data) {
+      desktopSettings = { ...desktopSettings, ...perUserRes.data };
+      loaded = true;
+    } else {
+      const legacyRes = await readJsonFile(legacyShared);
+      if (legacyRes.data) {
+        desktopSettings = { ...desktopSettings, ...legacyRes.data };
+        loaded = true;
+        needsPersist = true;
+      } else {
+        needsPersist = true;
+      }
+    }
   }
 
+  settingsPath = targetPath;
   if (!loaded) needsPersist = true;
   if (!String(desktopSettings.relayUrl || '').trim()) {
     desktopSettings.relayUrl = DEFAULT_RELAY_URL;
@@ -1073,29 +1088,39 @@ function showMainWindow() {
 
 /** Path of the shared identity file used by both the GUI and the SYSTEM watchdog. */
 async function ensureSharedIdentity(userData) {
-  const sharedDir = servicePaths().dir;
-  const shared = path.join(sharedDir, 'agent-identity.json');
-  const legacy = path.join(userData, 'agent-identity.json');
-  if (await canWriteDir(sharedDir)) {
+  const p = servicePaths();
+  const sysDir = p.systemStateDir;
+  const sysId = path.join(sysDir, 'agent-identity.json');
+  const legacyShared = path.join(p.dir, 'agent-identity.json');
+  const legacyUser = path.join(userData, 'agent-identity.json');
+
+  if (isSecureDesktopInstance) {
     try {
-      if (!existsSync(shared) && existsSync(legacy)) {
-        await fs.copyFile(legacy, shared);
+      await fs.mkdir(sysDir, { recursive: true });
+      if (!existsSync(sysId) && existsSync(legacyShared)) {
+        await fs.copyFile(legacyShared, sysId);
       }
-      // Verify the shared identity file itself isn't read-only due to legacy v1.2.13 ACLs.
-      if (existsSync(shared)) {
-        const fh = await fs.open(shared, 'r+');
-        await fh.close();
+      return sysId;
+    } catch {}
+    return sysId;
+  }
+
+  if (process.platform === 'win32' && isProcessElevated() && existsSync(sysDir) && (await canWriteDir(sysDir))) {
+    try {
+      if (!existsSync(sysId) && existsSync(legacyUser)) {
+        await fs.copyFile(legacyUser, sysId);
       }
-      return shared;
+      return sysId;
     } catch {}
   }
-  if (!existsSync(legacy) && existsSync(shared)) {
+
+  if (!existsSync(legacyUser) && existsSync(legacyShared)) {
     try {
       await fs.mkdir(userData, { recursive: true });
-      await fs.copyFile(shared, legacy);
+      await fs.copyFile(legacyShared, legacyUser);
     } catch {}
   }
-  return legacy;
+  return legacyUser;
 }
 
 async function startHostAgent() {
@@ -1516,12 +1541,19 @@ function registerIpc() {
   ipcMain.handle('rd:local-fs-rename', async (_ev, { oldPath, newPath }) => localFiles.rename(oldPath, newPath));
   ipcMain.handle('rd:local-fs-delete', async (_ev, targetPath) => localFiles.remove(targetPath));
   ipcMain.handle('rd:local-fs-read-chunk', async (_ev, { filePath, offset = 0, length = 65536 }) => {
-    const fh = await fs.open(filePath, 'r');
+    const validated = validateLocalReadChunkArgs({ filePath, offset, length });
+    const safePath = await localFiles.assertAllowed(validated.filePath);
+    const fh = await fs.open(safePath, 'r');
     try {
       const st = await fh.stat();
-      const readLen = Math.max(0, Math.min(Number(length) || 65536, st.size - offset));
-      const buf = Buffer.allocUnsafe(readLen);
-      const { bytesRead } = readLen > 0 ? await fh.read(buf, 0, readLen, offset) : { bytesRead: 0 };
+      if (!st.isFile()) {
+        throw new Error('只能读取普通文件');
+      }
+      const readLen = validated.offset >= st.size
+        ? 0
+        : Math.min(validated.length, st.size - validated.offset);
+      const buf = Buffer.alloc(readLen);
+      const { bytesRead } = readLen > 0 ? await fh.read(buf, 0, readLen, validated.offset) : { bytesRead: 0 };
       return { ok: true, size: st.size, bytes: new Uint8Array(buf.subarray(0, bytesRead)) };
     } finally {
       await fh.close();
@@ -1709,16 +1741,32 @@ function registerIpc() {
           `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
           `mkdir "${p.dir}" 2>nul || ver >nul`,
           `mkdir "${p.serviceDir}" 2>nul || ver >nul`,
-          // Restore normal write access to ProgramData\RemoteDeck (in case v1.2.13 locked it down)
-          // while isolating and locking ProgramData\RemoteDeck\service for LocalSystem integrity.
-          `icacls "${p.dir}" /reset /T /C /Q || ver >nul`,
-          `icacls "${p.dir}" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-11:(OI)(CI)M" /T /C /Q`,
+          `del /F /Q "${path.join(p.dir, 'control-token')}" 2>nul || ver >nul`,
         ];
+        if (mode === 'system') {
+          cmds.push(`mkdir "${p.systemStateDir}" 2>nul || ver >nul`);
+          const userDataDir = app.getPath('userData');
+          const seedIdentity = [
+            path.join(userDataDir, 'agent-identity.json'),
+            path.join(p.dir, 'agent-identity.json'),
+          ].find((c) => existsSync(c));
+          const targetSysIdentity = path.join(p.systemStateDir, 'agent-identity.json');
+          if (seedIdentity) {
+            cmds.push(`if not exist "${targetSysIdentity}" copy /Y "${seedIdentity}" "${targetSysIdentity}"`);
+          }
+          const seedSettings = [
+            path.join(userDataDir, 'settings.json'),
+            path.join(p.dir, 'settings.json'),
+          ].find((c) => existsSync(c));
+          const targetSysSettings = path.join(p.systemStateDir, 'settings.json');
+          if (seedSettings) {
+            cmds.push(`if not exist "${targetSysSettings}" copy /Y "${seedSettings}" "${targetSysSettings}"`);
+          }
+        }
         if (needProgramFilesStage && path.resolve(currentAppDir).toLowerCase() !== path.resolve(programFilesAppDir).toLowerCase()) {
           cmds.push(
             `mkdir "${programFilesAppDir}" 2>nul || ver >nul`,
-            // Run robocopy inside a child cmd shell so exit /b 0 only exits the child, never the outer batch script.
-            `cmd /c "robocopy ""${currentAppDir}"" ""${programFilesAppDir}"" /MIR /NFL /NDL /NJH /NJS /NP & if errorlevel 8 (exit /b 1) else (exit /b 0)"`,
+            buildRobocopyStageCommand(currentAppDir, programFilesAppDir),
           );
         }
         if (needProgramFilesStage) {
@@ -1736,8 +1784,12 @@ function registerIpc() {
           cmds.push(`copy /Y "${svcExe}" "${stagedSvcExe}"`);
         }
         cmds.push(
-          `icacls "${p.serviceDir}" /setowner "*S-1-5-32-544" /T /C /Q`,
-          `icacls "${p.serviceDir}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /C /Q`,
+          ...buildServiceAclCommands({
+            dir: p.dir,
+            serviceDir: p.serviceDir,
+            systemStateDir: p.systemStateDir,
+            mode,
+          }),
           `schtasks /Create /TN "${BOOT_TASK}" /XML "${xmlPath}" /F`,
           `schtasks /Run /TN "${BOOT_TASK}"`,
         );
@@ -1783,10 +1835,11 @@ function registerIpc() {
         `schtasks /Delete /TN "${BOOT_TASK}" /F || ver >nul`,
         `taskkill /IM remote-deck-svc.exe /T /F || ver >nul`,
         `rmdir /S /Q "${p.serviceDir}" 2>nul || ver >nul`,
+        `del /F /Q "${path.join(p.dir, 'control-token')}" 2>nul || ver >nul`,
         `del /F /Q "${p.legacyConfig}" 2>nul || ver >nul`,
         `del /F /Q "${p.legacyExe}" 2>nul || ver >nul`,
-        `if exist "${p.dir}" icacls "${p.dir}" /reset /T /C /Q || ver >nul`,
-        `if exist "${p.dir}" icacls "${p.dir}" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-11:(OI)(CI)M" /T /C /Q || ver >nul`,
+        `if exist "${p.dir}" icacls "${p.dir}" /setowner "*S-1-5-32-544" /T /C /Q || ver >nul`,
+        `if exist "${p.dir}" icacls "${p.dir}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /C /Q || ver >nul`,
       ];
       if (isProcessElevated()) {
         for (const c of restoreCmds) {

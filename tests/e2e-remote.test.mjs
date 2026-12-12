@@ -368,7 +368,7 @@ test('E2E WAN Relay + Signaling + WebRTC DataChannel P2P upgrade', async () => {
         };
 
         ctrlWs.on('open', () => {
-          ctrlWs.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId: 'RD-8002-0002' }));
+          ctrlWs.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId: 'RD-8002-0002', relaySecret }));
         });
 
         ctrlWs.on('message', async (data, isBinary) => {

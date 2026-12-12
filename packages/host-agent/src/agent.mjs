@@ -1647,16 +1647,19 @@ export class HostAgent {
               return;
             }
             const resolvedDir = path.resolve(nextDir);
-            if (Array.isArray(this.hotWebAllowedRoots) && this.hotWebAllowedRoots.length > 0) {
-              const insideAllowed = this.hotWebAllowedRoots.some((root) => {
-                const relRoot = path.relative(root, resolvedDir);
-                return relRoot === '' || (relRoot !== '..' && !relRoot.startsWith(`..${path.sep}`) && !relRoot.startsWith('../') && !path.isAbsolute(relRoot));
-              });
-              if (!insideAllowed) {
-                res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({ ok: false, error: 'Hot-web path outside allowed directory' }));
-                return;
-              }
+            if (!Array.isArray(this.hotWebAllowedRoots) || this.hotWebAllowedRoots.length === 0) {
+              res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Hot-web updates are disabled' }));
+              return;
+            }
+            const insideAllowed = this.hotWebAllowedRoots.some((root) => {
+              const relRoot = path.relative(root, resolvedDir);
+              return relRoot === '' || (relRoot !== '..' && !relRoot.startsWith(`..${path.sep}`) && !relRoot.startsWith('../') && !path.isAbsolute(relRoot));
+            });
+            if (!insideAllowed) {
+              res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Hot-web path outside allowed directory' }));
+              return;
             }
             const stHtml = await fs.stat(path.join(resolvedDir, 'index.html')).catch(() => null);
             const stJs = await fs.stat(path.join(resolvedDir, 'app.js')).catch(() => null);
@@ -1818,7 +1821,7 @@ export class HostAgent {
         const qPin = String(url.searchParams.get('pin') || '').trim();
         if (!directLoopback) {
           const pinCheck = checkHttpPinAttempt(req, qPin);
-          if (!pinCheck.ok || this.requireApproval || !this.permissions.view) {
+          if (!pinCheck.ok || this.requireApproval || !this.permissions.view || !this.permissions.control) {
             socket.destroy();
             return;
           }
@@ -2145,8 +2148,10 @@ export class HostAgent {
   }
 
   #handleRelaySessionRequest(sessionId, iceServers, controllerIp = '') {
+    const approvalGate = { promise: null };
+
     // 1. Prepare WebRTC PeerConnection for P2P upgrade first so sessionWs open can coordinate cleanly
-    const entry = this.#prepareRtcPeer(sessionId, iceServers);
+    const entry = this.#prepareRtcPeer(sessionId, iceServers, approvalGate);
 
     // 2. Open dedicated relay session data WebSocket for seamless fallback
     let u;
@@ -2172,6 +2177,7 @@ export class HostAgent {
     });
     sessionWs.on('open', () => {
       const session = this.#attachSession(wrapWsTransport(sessionWs, 'relay', controllerIp), sessionWs, {
+        approvalGate,
         onAuthenticated: () => {
           if (entry?.rtcAuthed) {
             session.markSuperseded?.();
@@ -2205,7 +2211,7 @@ export class HostAgent {
     });
   }
 
-  #prepareRtcPeer(sessionId, iceServers) {
+  #prepareRtcPeer(sessionId, iceServers, approvalGate = null) {
     this.#closeRtcPeer(sessionId);
     try {
       const pc = new RTCPeerConnection({ iceServers, maxMessageSize: 262144 });
@@ -2213,6 +2219,7 @@ export class HostAgent {
         pc,
         pendingCandidates: [],
         sessionId,
+        approvalGate,
         controlDc: null,
         rtcSession: null,
         rtcAuthed: false,
@@ -2318,6 +2325,7 @@ export class HostAgent {
     const dcAssembler = new DcMessageAssembler();
     entry.controlDc = dc;
     const session = this.#createSessionController(transport, {
+      approvalGate: entry.approvalGate,
       onAuthenticated: () => {
         entry.rtcAuthed = true;
         entry.relaySession?.markSuperseded?.();
@@ -2668,10 +2676,24 @@ export class HostAgent {
                 session.sendJson({ type: MSG.AUTH_PENDING, message: '等待被控端确认允许连接...' });
                 let allowed = false;
                 try {
-                  allowed = await this.onApproveSession({
-                    channel: transport.channelName,
-                    deviceId: this.deviceId,
-                  });
+                  const gate = opts.approvalGate;
+                  if (gate) {
+                    if (!gate.promise) {
+                      gate.promise = Promise.resolve()
+                        .then(() => this.onApproveSession({
+                          channel: transport.channelName,
+                          deviceId: this.deviceId,
+                        }))
+                        .then(Boolean)
+                        .catch(() => false);
+                    }
+                    allowed = await gate.promise;
+                  } else {
+                    allowed = await this.onApproveSession({
+                      channel: transport.channelName,
+                      deviceId: this.deviceId,
+                    });
+                  }
                 } catch {
                   allowed = false;
                 }

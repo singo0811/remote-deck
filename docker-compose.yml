@@ -10,5 +10,11 @@ services:
     environment:
       RELAY_PORT: "9600"
       RELAY_HOST: "0.0.0.0"
+      RELAY_DATA_DIR: "/data"
       # Optional shared secret for private relay deployments:
       # RELAY_SECRET: "change-me"
+    volumes:
+      - relay_data:/data
+
+volumes:
+  relay_data:

@@ -13,9 +13,14 @@ COPY packages/shared packages/shared
 COPY packages/relay-server packages/relay-server
 COPY apps/web/dist apps/web/dist
 
+RUN mkdir -p /data && chown -R node:node /app /data
+USER node
+
 ENV RELAY_PORT=9600
 ENV RELAY_HOST=0.0.0.0
+ENV RELAY_DATA_DIR=/data
 
 EXPOSE 9600
+VOLUME ["/data"]
 
 CMD ["node", "packages/relay-server/src/cli.mjs"]

@@ -420,17 +420,17 @@ func captureDisplay(req captureReq) (map[string]any, []byte, error) {
 	return res.meta, res.data, res.err
 }
 
+var captureDesktopTracker stickyDesktopTracker
+
 func captureDisplayWorker(req captureReq) (map[string]any, []byte, error) {
 	startedAt := time.Now()
 	captureMu.Lock()
 	defer captureMu.Unlock()
 
-	// When running as SYSTEM in the interactive session, follow the visible
-	// desktop only when it actually changes so locked UI stays accessible without
-	// thrashing DXGI Desktop Duplication on every frame.
-	if detach := attachInputDesktopWithHooks(func() { dxgiState.release() }); detach != nil {
-		defer detach()
-	}
+	// When running as SYSTEM in the interactive session, stay attached to the
+	// active input desktop across frames and only release DXGI when the desktop
+	// actually transitions (Default <-> Winlogon).
+	captureDesktopTracker.syncInputDesktop(func() { dxgiState.release() })
 
 	disp, err := resolveDisplay(req.DisplayID)
 	if err != nil {

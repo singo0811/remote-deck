@@ -1051,11 +1051,11 @@ test('pickReleaseAssets backfills missing asset sha256 from hotManifest only whe
     webHot: { name: 'RemoteDeck-1.2.15-web-hot.zip', url: 'https://example.invalid/web-hot.zip', sha256: '' },
     harmony: { name: 'RemoteDeck-1.2.15-harmony.hap', url: 'https://example.invalid/app.hap', sha256: '' },
     hotManifest: {
-      windowsExeName: 'RemoteDeck-1.2.15-Setup-win-x64.exe',
+      windowsExeAsset: 'RemoteDeck-1.2.15-Setup-win-x64.exe',
       windowsExeSha256: winSha.toUpperCase(),
-      webHotAssetName: 'RemoteDeck-1.2.15-web-hot.zip',
+      webHotAsset: 'RemoteDeck-1.2.15-web-hot.zip',
       webHotSha256: hotSha,
-      harmonyHapName: 'OTHER-MISMATCH.hap',
+      harmonyAsset: 'OTHER-MISMATCH.hap',
       harmonySha256: hapSha,
     },
   });
@@ -1096,9 +1096,9 @@ test('updater full-installer path backfills sha256 from hotManifest.windowsExeSh
             hotManifest: {
               version: '1.2.15',
               minNativeVersion: '1.2.15',
-              windowsExeName: manifestWinName,
+              windowsExeAsset: manifestWinName,
               windowsExeSha256: installerSha,
-              webHotAssetName: 'RemoteDeck-1.2.15-web-hot.zip',
+              webHotAsset: 'RemoteDeck-1.2.15-web-hot.zip',
               webHotSha256: 'a'.repeat(64),
             },
           }),

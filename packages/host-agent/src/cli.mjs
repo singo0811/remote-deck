@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,11 +22,36 @@ function parseArgs(argv) {
     else if (arg === '--tunnel') out.quickTunnel = true;
     else if (arg === '--view-only') out.viewOnly = true;
     else if (arg === '--config' && argv[i + 1]) out.configPath = argv[++i];
+    else if (arg === '--control-token' && argv[i + 1]) out.controlToken = argv[++i];
+    else if (arg === '--hot-web-root' && argv[i + 1]) out.hotWebRoot = argv[++i];
   }
   return out;
 }
 
+async function ensureCliControlToken(configPath, explicitToken = '') {
+  const clean = String(explicitToken || '').trim();
+  if (clean) return clean;
+  const dir = path.dirname(path.resolve(configPath || defaultConfigPath));
+  const tokenPath = path.join(dir, 'control-token');
+  try {
+    const existing = (await fs.readFile(tokenPath, 'utf8')).trim();
+    if (existing) return existing;
+  } catch {}
+  const token = crypto.randomBytes(24).toString('hex');
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  return token;
+}
+
 const args = parseArgs(process.argv.slice(2));
+const resolvedConfigPath = args.configPath ?? defaultConfigPath;
+const controlToken = await ensureCliControlToken(
+  resolvedConfigPath,
+  args.controlToken ?? process.env.CONTROL_TOKEN ?? '',
+);
+const extraHotWebRoot = String(args.hotWebRoot ?? process.env.HOT_WEB_ROOT ?? '').trim();
+const hotWebAllowedRoots = [defaultWebDist, ...(extraHotWebRoot ? [path.resolve(extraHotWebRoot)] : [])];
+
 const agent = new HostAgent({
   lanPort: args.lanPort ?? Number(process.env.AGENT_PORT || 9601),
   relayUrl: args.relayUrl ?? process.env.RELAY_URL ?? '',
@@ -32,7 +59,9 @@ const agent = new HostAgent({
   deviceName: args.deviceName ?? process.env.DEVICE_NAME,
   pin: args.pin ?? process.env.DEVICE_PIN,
   quickTunnel: args.quickTunnel ?? process.env.QUICK_TUNNEL === '1',
-  configPath: args.configPath ?? defaultConfigPath,
+  configPath: resolvedConfigPath,
+  controlToken,
+  hotWebAllowedRoots,
   webDistDir: defaultWebDist,
   permissions: args.viewOnly
     ? { view: true, control: false, terminal: false, files: false }

@@ -547,6 +547,7 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
         int fd = -1;
         int64_t deadlineMs = 0;
         std::string buf;
+        bool isUsb = false;
     };
     std::vector<PendingClient> pending;
 
@@ -654,7 +655,11 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
             socklen_t peerLen = sizeof(peer);
             int cfd = ::accept(ufd, reinterpret_cast<struct sockaddr*>(&peer), &peerLen);
             if (cfd >= 0) {
-                promoteClient(cfd, true);
+                if (pending.size() >= 16) {
+                    ::close(cfd);
+                } else {
+                    pending.push_back(PendingClient{ cfd, NowMs() + 3000, "", true });
+                }
             }
         }
 
@@ -700,7 +705,7 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
                                     (line.rfind("RDPH1 ", 0) == 0 && PinEquals(line.substr(6), expectedPin)) ||
                                     (expectedPin.empty() && line == "RDPH1");
                                 if (ok) {
-                                    promoteClient(p.fd, false);
+                                    promoteClient(p.fd, p.isUsb);
                                 } else {
                                     const char* errMsg = "RDPH_ERR\n";
                                     SendAllNonFatal(p.fd, reinterpret_cast<const uint8_t*>(errMsg), 9);

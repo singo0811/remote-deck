@@ -22,6 +22,8 @@
 	<string>10215</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于发现并直连同一局域网内的被控电脑</string>
 	<key>NSAppTransportSecurity</key>

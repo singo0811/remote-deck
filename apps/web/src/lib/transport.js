@@ -14,6 +14,7 @@ import {
   RtcVideoAssembler,
   packetizeDcMessage,
 } from '@remote-deck/shared/rtc-video';
+import { isCapacitorNative } from './account.js';
 
 function isAuthFailure(err) {
   const m = String(err?.message || '');
@@ -45,6 +46,28 @@ export function toHttpBase(inputUrl) {
   if (raw.startsWith('wss://')) return `https://${raw.slice(6).replace(/\/ws$/, '')}`;
   const normalized = raw.startsWith('http://') || raw.startsWith('https://') ? raw : `http://${raw}`;
   return normalized.replace(/\/+$/, '');
+}
+
+export function filterUsableLanCandidates(candidates, { isPageHttps } = {}) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  const defaultIsPageHttps =
+    typeof window !== 'undefined' &&
+    window.location?.protocol === 'https:' &&
+    !isCapacitorNative();
+  const blockInsecureWs = typeof isPageHttps === 'boolean' ? isPageHttps : defaultIsPageHttps;
+  const seen = new Set();
+  return candidates
+    .map((c) => {
+      if (typeof c === 'string') return { wsUrl: toWsUrl(c), ip: c, kind: 'lan' };
+      const wsUrl = c?.wsUrl ? toWsUrl(c.wsUrl) : (c?.httpUrl ? toWsUrl(c.httpUrl) : '');
+      return { ...c, wsUrl };
+    })
+    .filter((c) => {
+      if (!c?.wsUrl || seen.has(c.wsUrl)) return false;
+      if (blockInsecureWs && c.wsUrl.startsWith('ws://')) return false;
+      seen.add(c.wsUrl);
+      return true;
+    });
 }
 
 /**
@@ -122,6 +145,7 @@ export class RemoteTransport {
     serverUrl = '',
     deviceId = '',
     pin = '',
+    relaySecret = '',
     fallbackUrl = '',
     lanCandidates = [],
     tunnelUrl = '',
@@ -132,7 +156,7 @@ export class RemoteTransport {
     this.wasAuthenticated = false;
     this.reconnectAttempt = 0;
     clearTimeout(this.reconnectTimer);
-    this.lastConnectArgs = { mode, serverUrl, deviceId, pin, fallbackUrl, lanCandidates, tunnelUrl, relayUrl };
+    this.lastConnectArgs = { mode, serverUrl, deviceId, pin, relaySecret, fallbackUrl, lanCandidates, tunnelUrl, relayUrl };
     await this.#connectAttempt(this.lastConnectArgs, false);
   }
 
@@ -142,6 +166,7 @@ export class RemoteTransport {
       serverUrl = '',
       deviceId = '',
       pin = '',
+      relaySecret = '',
       fallbackUrl = '',
       lanCandidates = [],
       tunnelUrl = '',
@@ -171,7 +196,7 @@ export class RemoteTransport {
           this.emitStatus('connecting', '正在连接服务器...');
         }
         if (deviceId && relayUrl && fbWs === toWsUrl(relayUrl)) {
-          await this.#connectViaRelay(fbWs, deviceId, pin);
+          await this.#connectViaRelay(fbWs, deviceId, pin, relaySecret);
         } else {
           await this.#connectDirectWs(fbWs, pin, 'tunnel', 12000);
         }
@@ -184,7 +209,7 @@ export class RemoteTransport {
         this.emitLog(`连接服务器: ${wsUrl}`);
         this.emitStatus('connecting', '正在查找设备并探测最优链路...');
       }
-      await this.#connectViaRelay(wsUrl, deviceId, pin);
+      await this.#connectViaRelay(wsUrl, deviceId, pin, relaySecret);
       return;
     }
 
@@ -209,7 +234,7 @@ export class RemoteTransport {
           this.emitLog(`连接跨网通道: ${rWs}`);
           this.emitStatus('connecting', '正在建立跨网连接...');
         }
-        await this.#connectViaRelay(rWs, deviceId, pin);
+        await this.#connectViaRelay(rWs, deviceId, pin, relaySecret);
         return;
       } catch (err) {
         if (isAuthFailure(err)) throw err;
@@ -317,21 +342,7 @@ export class RemoteTransport {
   }
 
   async #raceLanCandidates(candidates, pin) {
-    if (!Array.isArray(candidates) || candidates.length === 0) return null;
-    const isPageHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
-    const seen = new Set();
-    const usable = candidates
-      .map((c) => {
-        if (typeof c === 'string') return { wsUrl: toWsUrl(c), ip: c, kind: 'lan' };
-        const wsUrl = c?.wsUrl ? toWsUrl(c.wsUrl) : (c?.httpUrl ? toWsUrl(c.httpUrl) : '');
-        return { ...c, wsUrl };
-      })
-      .filter((c) => {
-        if (!c?.wsUrl || seen.has(c.wsUrl)) return false;
-        if (isPageHttps && c.wsUrl.startsWith('ws://')) return false;
-        seen.add(c.wsUrl);
-        return true;
-      });
+    const usable = filterUsableLanCandidates(candidates);
     if (usable.length === 0) return null;
 
     this.emitLog(`探测局域网地址 (${usable.map((u) => u.ip || u.wsUrl).join(', ')})...`);
@@ -362,7 +373,7 @@ export class RemoteTransport {
     }
   }
 
-  #connectViaRelay(relayWsUrl, deviceId, pin) {
+  #connectViaRelay(relayWsUrl, deviceId, pin, relaySecret = '') {
     return new Promise((resolve, reject) => {
       let settled = false;
       let relayAuthStarted = false;
@@ -403,7 +414,11 @@ export class RemoteTransport {
           try { ws.close(); } catch {}
           return;
         }
-        ws.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId }));
+        ws.send(JSON.stringify({
+          type: MSG.CONTROLLER_CONNECT,
+          deviceId,
+          ...(relaySecret ? { relaySecret } : {}),
+        }));
       };
 
       ws.onerror = () => fail(new Error(`无法连接服务器 ${relayWsUrl}`));
@@ -470,8 +485,20 @@ export class RemoteTransport {
 
           // 2. Try WebRTC P2P in background while keeping Relay ready
           if (typeof RTCPeerConnection !== 'undefined' && this.signalingWs === ws && !this.closed) {
-            this.#startWebRtcUpgrade(ws, msg.iceServers || [], pin, () => {
-              doneResolve();
+            this.#startWebRtcUpgrade(ws, msg.iceServers || [], pin, {
+              onConnected: () => doneResolve(),
+              onAuthPending: (message) => {
+                if (!this.activeChannel) {
+                  clearConnectTimer();
+                  this.emitStatus('connecting', message || '等待被控端确认允许连接...');
+                }
+              },
+              onAuthError: (err) => {
+                if (!this.activeChannel) {
+                  fail(err);
+                  try { ws.close(); } catch {}
+                }
+              },
             });
           }
           return;
@@ -567,7 +594,11 @@ export class RemoteTransport {
     });
   }
 
-  async #startWebRtcUpgrade(signalingWs, iceServers, pin, onConnected) {
+  async #startWebRtcUpgrade(signalingWs, iceServers, pin, callbacksOrOnConnected) {
+    const callbacks = typeof callbacksOrOnConnected === 'function'
+      ? { onConnected: callbacksOrOnConnected }
+      : (callbacksOrOnConnected || {});
+    const onConnected = callbacks.onConnected || (() => {});
     try {
       const pc = new RTCPeerConnection({ iceServers });
       this.rtcPc = pc;
@@ -666,6 +697,18 @@ export class RemoteTransport {
         if (!authed && msg.type === MSG.AUTH_CHALLENGE) {
           const proof = computeChallengeProof(pin, msg.nonce, msg.deviceId);
           dc.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof, dcChunking: true }));
+          return;
+        }
+        if (!authed && msg.type === MSG.AUTH_PENDING) {
+          callbacks.onAuthPending?.(msg.message);
+          return;
+        }
+        if (!authed && msg.type === MSG.AUTH_ERROR) {
+          if (this.rtcDc === dc) this.rtcDc = null;
+          if (this.rtcPc === pc) this.rtcPc = null;
+          try { dc.onclose = null; dc.close(); } catch {}
+          try { pc.onconnectionstatechange = null; pc.close(); } catch {}
+          callbacks.onAuthError?.(new Error(msg.error || '密码错误'));
           return;
         }
         if (!authed && msg.type === MSG.AUTH_OK) {

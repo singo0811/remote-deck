@@ -106,9 +106,9 @@ export function pickReleaseAssets(releaseJson, repo = DEFAULT_GITHUB_REPO) {
       checksumsUrl: String(releaseJson.checksumsUrl || ''),
       hotManifestUrl: String(releaseJson.hotManifestUrl || ''),
       hotManifest: hm,
-      windows: withManifestSha(sanitizeAsset(releaseJson.windows), hm?.windowsExeSha256, hm?.windowsExeName),
-      webHot: withManifestSha(sanitizeAsset(releaseJson.webHot), hm?.webHotSha256, hm?.webHotAssetName),
-      harmony: withManifestSha(sanitizeAsset(releaseJson.harmony), hm?.harmonySha256, hm?.harmonyHapName),
+      windows: withManifestSha(sanitizeAsset(releaseJson.windows), hm?.windowsExeSha256, hm?.windowsExeAsset || hm?.windowsExeName),
+      webHot: withManifestSha(sanitizeAsset(releaseJson.webHot), hm?.webHotSha256, hm?.webHotAsset || hm?.webHotAssetName),
+      harmony: withManifestSha(sanitizeAsset(releaseJson.harmony), hm?.harmonySha256, hm?.harmonyAsset || hm?.harmonyHapName),
     };
   }
 

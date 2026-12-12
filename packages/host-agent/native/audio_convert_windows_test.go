@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"testing"
+	"time"
 )
 
 // buildFloat32Stereo makes `frames` of a sine at `amp` (0..1) as float32 stereo.
@@ -112,5 +113,49 @@ func TestConvertInt16PassThrough(t *testing.T) {
 	}
 	if got := int16(binary.LittleEndian.Uint16(pcm[2:4])); got != 2000 {
 		t.Fatalf("right = %d, want 2000", got)
+	}
+}
+
+func TestShouldRebindWasapiError(t *testing.T) {
+	recoverable := []uint32{
+		hrAudclntEDeviceInvalidated,
+		hrAudclntEDeviceInUse,
+		hrAudclntEEndpointCreateFailed,
+		hrAudclntEServiceNotRunning,
+		hrAudclntEResourcesInvalidated,
+		hrENotFound,
+	}
+	for _, hr := range recoverable {
+		if !shouldRebindWasapiError(hr) {
+			t.Fatalf("expected HRESULT 0x%x to trigger WASAPI rebind", hr)
+		}
+	}
+	nonRecoverable := []uint32{0, 0x80070005, 0x80070057}
+	for _, hr := range nonRecoverable {
+		if shouldRebindWasapiError(hr) {
+			t.Fatalf("did not expect HRESULT 0x%x to trigger WASAPI rebind", hr)
+		}
+	}
+}
+
+func TestNextWasapiRebindBackoff(t *testing.T) {
+	steps := []time.Duration{
+		nextWasapiRebindBackoff(0),
+		nextWasapiRebindBackoff(300 * time.Millisecond),
+		nextWasapiRebindBackoff(600 * time.Millisecond),
+		nextWasapiRebindBackoff(1200 * time.Millisecond),
+		nextWasapiRebindBackoff(2000 * time.Millisecond),
+	}
+	want := []time.Duration{
+		300 * time.Millisecond,
+		600 * time.Millisecond,
+		1200 * time.Millisecond,
+		2000 * time.Millisecond,
+		2000 * time.Millisecond,
+	}
+	for i := range want {
+		if steps[i] != want[i] {
+			t.Fatalf("step %d: got %v, want %v", i, steps[i], want[i])
+		}
 	}
 }

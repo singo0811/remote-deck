@@ -9,7 +9,6 @@ import (
 	"image"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"

@@ -455,7 +455,9 @@ export function createDesktopUpdater(options = {}) {
         );
         const selectedMode = hotEligible ? 'hot' : 'full';
         const selectedAsset = hotEligible ? picked.webHot : picked.windows;
-        const manifestName = hotEligible ? hotManifest?.webHotAssetName : hotManifest?.windowsExeName;
+        const manifestName = hotEligible
+          ? (hotManifest?.webHotAsset || hotManifest?.webHotAssetName)
+          : (hotManifest?.windowsExeAsset || hotManifest?.windowsExeName);
         const manifestSha = hotEligible ? hotManifest?.webHotSha256 : hotManifest?.windowsExeSha256;
         if (
           selectedAsset &&

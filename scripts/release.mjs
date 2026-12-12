@@ -20,6 +20,7 @@ const GITHUB_REPO = 'singo0811/remote-deck';
 const PACKAGE_JSON_PATHS = [
   'package.json',
   'apps/desktop/package.json',
+  'apps/mobile/package.json',
   'apps/web/package.json',
   'packages/cli/package.json',
   'packages/host-agent/package.json',
@@ -87,7 +88,7 @@ async function readVersion() {
   return String(pkg.version || '1.0.0').trim();
 }
 
-function computeHarmonyVersionCode(semver) {
+export function computeHarmonyVersionCode(semver) {
   const m = semver.match(/^(\d+)\.(\d+)\.(\d+)$/);
   if (!m) {
     throw new Error(`Invalid semver "${semver}". Expected x.y.z (e.g. 1.2.0)`);
@@ -98,8 +99,20 @@ function computeHarmonyVersionCode(semver) {
   return major * 1000000 + minor * 1000 + patch;
 }
 
+export function computeMobileVersionCode(semver) {
+  const m = semver.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) {
+    throw new Error(`Invalid semver "${semver}". Expected x.y.z (e.g. 1.2.0)`);
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  return major * 10000 + minor * 100 + patch;
+}
+
 async function bumpVersions(nextVersion) {
   const versionCode = computeHarmonyVersionCode(nextVersion);
+  const mobileCode = computeMobileVersionCode(nextVersion);
 
   for (const rel of PACKAGE_JSON_PATHS) {
     const abs = path.join(repoRoot, rel);
@@ -126,6 +139,36 @@ async function bumpVersions(nextVersion) {
     );
     await fs.writeFile(updaterEtsPath, updated, 'utf8');
     console.log(`Updated apps/harmony/entry/src/main/ets/protocol/Updater.ets -> ${nextVersion}`);
+  }
+
+  const gradlePath = path.join(repoRoot, 'apps/mobile/android/app/build.gradle');
+  if (existsSync(gradlePath)) {
+    const gradleRaw = await fs.readFile(gradlePath, 'utf8');
+    const updatedGradle = gradleRaw
+      .replace(/versionCode\s+\d+/, `versionCode ${mobileCode}`)
+      .replace(/versionName\s+"[^"]+"/, `versionName "${nextVersion}"`);
+    await fs.writeFile(gradlePath, updatedGradle, 'utf8');
+    console.log(`Updated apps/mobile/android/app/build.gradle -> versionName=${nextVersion}, versionCode=${mobileCode}`);
+  }
+
+  const iosPlistPath = path.join(repoRoot, 'apps/mobile/ios/App/App/Info.plist');
+  if (existsSync(iosPlistPath)) {
+    const plistRaw = await fs.readFile(iosPlistPath, 'utf8');
+    const updatedPlist = plistRaw
+      .replace(/(<key>CFBundleShortVersionString<\/key>\s*<string>)[^<]*(<\/string>)/, `$1${nextVersion}$2`)
+      .replace(/(<key>CFBundleVersion<\/key>\s*<string>)[^<]*(<\/string>)/, `$1${mobileCode}$2`);
+    await fs.writeFile(iosPlistPath, updatedPlist, 'utf8');
+    console.log(`Updated apps/mobile/ios/App/App/Info.plist -> ${nextVersion} (${mobileCode})`);
+  }
+
+  const pbxprojPath = path.join(repoRoot, 'apps/mobile/ios/App/App.xcodeproj/project.pbxproj');
+  if (existsSync(pbxprojPath)) {
+    const pbxRaw = await fs.readFile(pbxprojPath, 'utf8');
+    const updatedPbx = pbxRaw
+      .replace(/CURRENT_PROJECT_VERSION\s*=\s*\d+;/g, `CURRENT_PROJECT_VERSION = ${mobileCode};`)
+      .replace(/MARKETING_VERSION\s*=\s*[^;]+;/g, `MARKETING_VERSION = ${nextVersion};`);
+    await fs.writeFile(pbxprojPath, updatedPbx, 'utf8');
+    console.log(`Updated apps/mobile/ios/App/App.xcodeproj/project.pbxproj -> ${nextVersion} (${mobileCode})`);
   }
 }
 
@@ -373,7 +416,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err?.stack || err?.message || err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err?.stack || err?.message || err);
+    process.exit(1);
+  });
+}

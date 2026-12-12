@@ -8,7 +8,6 @@ import (
 	"image"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,10 +232,20 @@ func injectKeyPlatform(req keyReq) error {
 	return exec.Command("osascript", "-e", script).Run()
 }
 
+func buildMacKeystrokeArgs(text string) []string {
+	return []string{
+		"-e", "on run argv",
+		"-e", `tell application "System Events" to keystroke (item 1 of argv)`,
+		"-e", "end run",
+		"--", text,
+	}
+}
+
 func injectTextPlatform(text string) error {
-	escaped := strings.ReplaceAll(text, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-	return exec.Command("osascript", "-e", fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, escaped)).Run()
+	if text == "" {
+		return nil
+	}
+	return exec.Command("osascript", buildMacKeystrokeArgs(text)...).Run()
 }
 
 func getClipboardText() (string, error) {
@@ -265,19 +274,21 @@ func getClipboardImageBase64() string {
 	tmp := f.Name()
 	_ = f.Close()
 	defer os.Remove(tmp)
-	script := fmt.Sprintf(`
-try
-  set pngData to the clipboard as «class PNGf»
-  set f to open for access (POSIX file "%s") with write permission
-  set eof f to 0
-  write pngData to f
-  close access f
-on error
+	script := `on run argv
+  set outPath to item 1 of argv
   try
-    close access (POSIX file "%s")
+    set pngData to the clipboard as «class PNGf»
+    set f to open for access (POSIX file outPath) with write permission
+    set eof f to 0
+    write pngData to f
+    close access f
+  on error
+    try
+      close access (POSIX file outPath)
+    end try
   end try
-end try`, tmp, tmp)
-	if err := exec.Command("osascript", "-e", script).Run(); err != nil {
+end run`
+	if err := exec.Command("osascript", "-e", script, "--", tmp).Run(); err != nil {
 		return ""
 	}
 	raw, err := os.ReadFile(tmp)
@@ -302,8 +313,10 @@ func setClipboardImageBase64(b64 string) error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	script := fmt.Sprintf(`set the clipboard to (read (POSIX file "%s") as «class PNGf»)`, tmp)
-	return exec.Command("osascript", "-e", script).Run()
+	script := `on run argv
+  set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)
+end run`
+	return exec.Command("osascript", "-e", script, "--", tmp).Run()
 }
 
 func setPrivacyScreenPlatform(enabled bool) error {

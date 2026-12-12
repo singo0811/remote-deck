@@ -84,8 +84,19 @@ function findDevecocliRunner() {
       candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deveco', 'deveco-cli', 'dist', 'cli.js'));
     }
     for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
-      if (existsSync(path.join(dir, 'devecocli.cmd')) || existsSync(path.join(dir, 'devecocli'))) {
+      const cmdShim = path.join(dir, 'devecocli.cmd');
+      if (existsSync(cmdShim) || existsSync(path.join(dir, 'devecocli'))) {
         candidates.push(path.join(dir, 'node_modules', '@deveco', 'deveco-cli', 'dist', 'cli.js'));
+      }
+      if (existsSync(cmdShim)) {
+        try {
+          const raw = readFileSync(cmdShim, 'utf8');
+          const m = raw.match(/([^"'\r\n]*node_modules[\\/][^"'\r\n]+\.m?js)/i);
+          if (m) {
+            const resolved = m[1].replace(/%~?dp0[\\/]?/gi, `${dir}${path.sep}`);
+            candidates.push(path.normalize(resolved));
+          }
+        } catch {}
       }
     }
     candidates.push('D:\\Tools\\npm-global\\node_modules\\@deveco\\deveco-cli\\dist\\cli.js');
@@ -94,6 +105,23 @@ function findDevecocliRunner() {
     if (p && existsSync(p)) return { cmd: process.execPath, prefixArgs: [p], isCmd: false };
   }
   return { cmd: 'devecocli', prefixArgs: [], isCmd: process.platform === 'win32' };
+}
+
+export function validatePhoneTextInput(text, { isCmd = false, serial = '' } = {}) {
+  const s = String(text ?? '');
+  if (!s) return s;
+  if (s.length > 512) {
+    throw new Error('文本长度超过限制（最多 512 字符）');
+  }
+  if (/[\r\n\0]/.test(s) || s.startsWith('-')) {
+    throw new Error('文本内容包含非法控制字符或以 - 开头');
+  }
+  if (isCmd) {
+    if (/\s/.test(s) || /[&|<>^%"'!();`$]/.test(s) || /[&|<>^%"'!();`$\s]/.test(String(serial || ''))) {
+      throw new Error('当前环境缺少 devecocli Node 入口，暂不支持空格或特殊命令符号');
+    }
+  }
+  return s;
 }
 
 export function parseJpegDimensions(buf) {
@@ -271,15 +299,10 @@ export async function sendPhoneInput(serial, msg = {}) {
   }
 
   if (action === 'text') {
-    const text = String(msg.text || '');
-    if (!text) return { ok: true, action: 'text', length: 0 };
-    if (/[\r\n\0]/.test(text) || text.startsWith('-')) {
-      throw new Error('文本内容包含非法控制字符或以 - 开头');
-    }
+    const rawText = String(msg.text || '');
+    if (!rawText) return { ok: true, action: 'text', length: 0 };
     const { cmd, prefixArgs, isCmd } = findDevecocliRunner();
-    if (isCmd && (/[&|<>^%"]/.test(text) || /[&|<>^%"]/.test(cleanSerial))) {
-      throw new Error('当前环境缺少 devecocli Node 入口，暂不支持特殊命令符号');
-    }
+    const text = validatePhoneTextInput(rawText, { isCmd, serial: cleanSerial });
     await execFileAsync(cmd, [...prefixArgs, 'ui', 'text', text, '--device', cleanSerial], {
       timeout: 15000,
       windowsHide: true,
@@ -449,12 +472,9 @@ export async function connectPhoneH264Stream({ serial = '', host = '', port = 96
       connected = true;
       sock.setTimeout(0);
       const cleanPin = String(phonePin || '').trim();
-      const shouldSendAuth = Boolean(cleanPin) || Boolean(viaTsnet) || (!target.viaUsbLoopback && target.host !== '127.0.0.1' && target.host !== '::1');
-      if (shouldSendAuth) {
-        try {
-          sock.write(`RDPH1 ${cleanPin}\n`);
-        } catch {}
-      }
+      try {
+        sock.write(cleanPin ? `RDPH1 ${cleanPin}\n` : 'RDPH1\n');
+      } catch {}
       if (!settled) {
         settled = true;
         resolve({ target: { host: target.host, port: target.port }, close: closeHandle });

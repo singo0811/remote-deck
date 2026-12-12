@@ -126,9 +126,9 @@ func logf(format string, a ...any) {
 func sysLogPath() string {
 	base := os.Getenv("ProgramData")
 	if base == "" {
-		base = filepath.Join(os.Getenv("SystemDrive") + `\`, "ProgramData")
+		base = filepath.Join(os.Getenv("SystemDrive")+`\`, "ProgramData")
 	}
-	dir := filepath.Join(base, "RemoteDeck")
+	dir := filepath.Join(base, "RemoteDeck", "service")
 	_ = os.MkdirAll(dir, 0o755)
 	return filepath.Join(dir, "svc.log")
 }

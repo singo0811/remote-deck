@@ -65,6 +65,7 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState(() => new Set());
   const [preview, setPreview] = useState(null);
+  const [nameDialog, setNameDialog] = useState(null);
 
   // Local pane state (Electron desktop)
   const [localRoots, setLocalRoots] = useState([]);
@@ -91,6 +92,35 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
     const reqId = `fs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     transport?.sendJson({ type, reqId, ...extra });
     return reqId;
+  };
+
+  const openNameDialog = ({ title, placeholder = '', initialValue = '', submitLabel = '确定', onSubmit }) => {
+    setNameDialog({
+      title,
+      placeholder,
+      value: initialValue,
+      submitLabel,
+      error: '',
+      busy: false,
+      onSubmit,
+    });
+  };
+
+  const submitNameDialog = async (e) => {
+    e?.preventDefault?.();
+    if (!nameDialog || nameDialog.busy) return;
+    const trimmed = String(nameDialog.value || '').trim();
+    if (!isSafeSingleSegmentName(trimmed)) {
+      setNameDialog((prev) => (prev ? { ...prev, error: '请输入有效名称（不能包含 / \\ : 且不能为 . 或 ..）' } : null));
+      return;
+    }
+    const handler = nameDialog.onSubmit;
+    setNameDialog(null);
+    try {
+      await handler?.(trimmed);
+    } catch (err) {
+      onNotify?.(`操作失败: ${err?.message || err}`);
+    }
   };
 
   const openRemoteDir = (dirPath) => {
@@ -473,8 +503,13 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
             type="button"
             className="btn-ghost"
             onClick={() => {
-              const name = window.prompt('输入新建远程文件夹名称:');
-              if (name?.trim() && currentPath) sendFs(MSG.FS_MKDIR, { path: joinFsPath(currentPath, name.trim()) });
+              if (!currentPath) return;
+              openNameDialog({
+                title: '新建远程文件夹',
+                placeholder: '输入文件夹名称',
+                submitLabel: '创建',
+                onSubmit: (name) => sendFs(MSG.FS_MKDIR, { path: joinFsPath(currentPath, name) }),
+              });
             }}
           >
             + 文件夹
@@ -539,10 +574,17 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                   type="button"
                   className="btn-ghost"
                   onClick={() => {
-                    const next = window.prompt('新名称:', item.name);
-                    if (next?.trim() && next !== item.name) {
-                      sendFs(MSG.FS_RENAME, { oldPath: item.path, newPath: joinFsPath(currentPath, next.trim()) });
-                    }
+                    openNameDialog({
+                      title: '重命名远程项目',
+                      placeholder: '输入新名称',
+                      initialValue: item.name,
+                      submitLabel: '重命名',
+                      onSubmit: (next) => {
+                        if (next !== item.name) {
+                          sendFs(MSG.FS_RENAME, { oldPath: item.path, newPath: joinFsPath(currentPath, next) });
+                        }
+                      },
+                    });
                   }}
                 >
                   重命名
@@ -640,12 +682,17 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
           <button
             type="button"
             className="btn-ghost"
-            onClick={async () => {
-              const name = window.prompt('输入新建本地文件夹名称:');
-              if (name?.trim() && localPath) {
-                await desktopApi.localFsMkdir(joinFsPath(localPath, name.trim()));
-                void openLocalDir(localPath);
-              }
+            onClick={() => {
+              if (!localPath) return;
+              openNameDialog({
+                title: '新建本地文件夹',
+                placeholder: '输入文件夹名称',
+                submitLabel: '创建',
+                onSubmit: async (name) => {
+                  await desktopApi.localFsMkdir(joinFsPath(localPath, name));
+                  void openLocalDir(localPath);
+                },
+              });
             }}
           >
             + 文件夹
@@ -706,12 +753,19 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={async () => {
-                    const next = window.prompt('新名称:', item.name);
-                    if (next?.trim() && next !== item.name) {
-                      await desktopApi.localFsRename(item.path, joinFsPath(localPath, next.trim()));
-                      void openLocalDir(localPath);
-                    }
+                  onClick={() => {
+                    openNameDialog({
+                      title: '重命名本地项目',
+                      placeholder: '输入新名称',
+                      initialValue: item.name,
+                      submitLabel: '重命名',
+                      onSubmit: async (next) => {
+                        if (next !== item.name) {
+                          await desktopApi.localFsRename(item.path, joinFsPath(localPath, next));
+                          void openLocalDir(localPath);
+                        }
+                      },
+                    });
                   }}
                 >
                   重命名
@@ -827,6 +881,44 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                 </button>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {nameDialog && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setNameDialog(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              setNameDialog(null);
+            }
+          }}
+        >
+          <div className="modal-card" style={{ maxWidth: '400px' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <strong>{nameDialog.title}</strong>
+              <button type="button" className="btn-ghost" onClick={() => setNameDialog(null)}>关闭</button>
+            </div>
+            <form onSubmit={submitNameDialog}>
+              <input
+                type="text"
+                className="fs-path-input"
+                style={{ width: '100%' }}
+                autoFocus
+                placeholder={nameDialog.placeholder}
+                value={nameDialog.value}
+                onChange={(e) => setNameDialog((prev) => (prev ? { ...prev, value: e.target.value, error: '' } : null))}
+              />
+              {nameDialog.error && (
+                <div className="alert-warn" style={{ marginTop: '8px' }}>{nameDialog.error}</div>
+              )}
+              <div className="modal-foot" style={{ marginTop: '14px' }}>
+                <button type="button" className="btn-ghost" onClick={() => setNameDialog(null)}>取消</button>
+                <button type="submit" className="btn-primary">{nameDialog.submitLabel}</button>
+              </div>
+            </form>
           </div>
         </div>
       )}

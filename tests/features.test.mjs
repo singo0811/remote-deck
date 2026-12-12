@@ -312,6 +312,7 @@ test('HarmonyOS H.264 phone stream decoder and /ws/phone-stream relay work end-t
   assert.equal(all[1].height, 1280);
 
   const tcpSrv = net.createServer((sock) => {
+    sock.resume();
     sock.write(p1);
     sock.write(p2);
   });

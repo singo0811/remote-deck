@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 const scryptAsync = promisify(crypto.scrypt);
+const DEVICE_ID_RE = /^[A-Z0-9][A-Z0-9_-]{2,47}$/;
 
 /**
  * Account store: password, email one-time code and WeChat openid logins all
@@ -282,13 +283,14 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
 
     bindDevice(token, deviceId) {
       const username = verifyToken(token);
+      if (!username || !state.users[username]) return { ok: false, status: 401, error: '未登录' };
       const id = String(deviceId || '').trim().toUpperCase();
-      if (!username || !id) return { ok: false, error: '未登录' };
+      if (!id || !DEVICE_ID_RE.test(id)) return { ok: false, status: 400, error: '设备 ID 格式无效' };
       const user = state.users[username];
       user.devices = Array.isArray(user.devices) ? user.devices : [];
       if (!user.devices.includes(id)) {
         if (user.devices.length >= 64) {
-          return { ok: false, error: '绑定设备数量已达上限' };
+          return { ok: false, status: 400, error: '绑定设备数量已达上限' };
         }
         user.devices.push(id);
       }
@@ -298,8 +300,8 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
 
     unbindDevice(token, deviceId) {
       const username = verifyToken(token);
+      if (!username || !state.users[username]) return { ok: false, status: 401, error: '未登录' };
       const id = String(deviceId || '').trim().toUpperCase();
-      if (!username) return { ok: false, error: '未登录' };
       const user = state.users[username];
       user.devices = (user.devices || []).filter((d) => d !== id);
       if (user.deviceMeta) delete user.deviceMeta[id];
@@ -308,19 +310,32 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
     },
 
     /** Register/refresh one machine that is signed in to this account. */
-    upsertDevice(token, device) {
+    upsertDevice(token, device, opts = {}) {
       const username = verifyToken(token);
-      const id = String(device?.deviceId || '').trim().toUpperCase();
-      if (!username || !id) return { ok: false, error: '未登录' };
+      if (!username || !state.users[username]) return { ok: false, status: 401, error: '未登录' };
       const user = state.users[username];
+      const id = String(device?.deviceId || '').trim().toUpperCase();
+      if (!id) return { ok: false, status: 400, error: '设备 ID 不能为空' };
       const kind = String(device?.kind || 'pc').trim().toLowerCase().slice(0, 16) || 'pc';
       if (id.startsWith('WEB-') || kind === 'web') {
         return { ok: true, ignored: true, user: publicUser(user) };
       }
+      if (!DEVICE_ID_RE.test(id)) {
+        return { ok: false, status: 400, error: '设备 ID 格式无效' };
+      }
+      for (const [otherName, otherUser] of Object.entries(state.users)) {
+        if (otherName === username) continue;
+        if (otherUser?.deviceMeta?.[id]?.signedIn === true) {
+          if (!opts.verifiedOwner) {
+            return { ok: false, status: 403, error: '该设备已绑定至其他账号' };
+          }
+          otherUser.deviceMeta[id].signedIn = false;
+        }
+      }
       user.devices = Array.isArray(user.devices) ? user.devices : [];
       if (!user.devices.includes(id)) {
         if (user.devices.length >= 64) {
-          return { ok: false, error: '绑定设备数量已达上限' };
+          return { ok: false, status: 400, error: '绑定设备数量已达上限' };
         }
         user.devices.push(id);
       }

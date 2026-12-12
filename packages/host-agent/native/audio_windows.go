@@ -37,8 +37,77 @@ var (
 	iidIAudioClient         = guid{0x1CB9AD4C, 0xDBFA, 0x4C32, [8]byte{0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}}
 	iidIAudioCaptureClient  = guid{0xC8ADBD64, 0xE71E, 0x48A0, [8]byte{0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}}
 	subtypeIEEEFloat        = guid{0x00000003, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}}
-	subtypePCM              = guid{0x00000001, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}}
+	subtypePCM     = guid{0x00000001, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}}
 )
+
+const (
+	hrAudclntEDeviceInvalidated    uint32 = 0x88890004
+	hrAudclntEDeviceInUse          uint32 = 0x8889000A
+	hrAudclntEEndpointCreateFailed uint32 = 0x8889000F
+	hrAudclntEServiceNotRunning    uint32 = 0x88890010
+	hrAudclntEResourcesInvalidated uint32 = 0x88890026
+	hrENotFound                    uint32 = 0x80070490
+)
+
+func shouldRebindWasapiError(hr uint32) bool {
+	switch hr {
+	case hrAudclntEDeviceInvalidated,
+		hrAudclntEDeviceInUse,
+		hrAudclntEEndpointCreateFailed,
+		hrAudclntEServiceNotRunning,
+		hrAudclntEResourcesInvalidated,
+		hrENotFound:
+		return true
+	default:
+		return false
+	}
+}
+
+func nextWasapiRebindBackoff(prev time.Duration) time.Duration {
+	if prev <= 0 {
+		return 300 * time.Millisecond
+	}
+	next := prev * 2
+	if next > 2000*time.Millisecond {
+		return 2000 * time.Millisecond
+	}
+	return next
+}
+
+func getDeviceId(device uintptr) string {
+	if device == 0 {
+		return ""
+	}
+	var pwstr *uint16
+	r, _, _ := syscall.SyscallN(comMethod(device, 5), device, uintptr(unsafe.Pointer(&pwstr)))
+	if r != 0 || pwstr == nil {
+		return ""
+	}
+	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(pwstr)))
+	var buf [512]uint16
+	base := unsafe.Pointer(pwstr)
+	for i := 0; i < len(buf); i++ {
+		ch := *(*uint16)(unsafe.Add(base, uintptr(i)*2))
+		if ch == 0 {
+			return syscall.UTF16ToString(buf[:i])
+		}
+		buf[i] = ch
+	}
+	return syscall.UTF16ToString(buf[:])
+}
+
+func getDefaultRenderDeviceId(enumerator uintptr) string {
+	if enumerator == 0 {
+		return ""
+	}
+	var dev uintptr
+	r, _, _ := syscall.SyscallN(comMethod(enumerator, 4), enumerator, 0, 0, uintptr(unsafe.Pointer(&dev)))
+	if r != 0 || dev == 0 {
+		return ""
+	}
+	defer comRelease(dev)
+	return getDeviceId(dev)
+}
 
 type waveFormatEx struct {
 	WFormatTag      uint16
@@ -222,27 +291,75 @@ func runWasapiLoopback(stopCh chan struct{}, doneCh chan struct{}) {
 	}
 	defer comRelease(enumerator)
 
+	backoff := 300 * time.Millisecond
+	isRebind := false
+	for {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		started := time.Now()
+		rebind, reason := runWasapiSession(enumerator, stopCh, isRebind)
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		if !rebind {
+			return
+		}
+		if reason != "" {
+			writeJSONFrame(evtJSON, map[string]any{"op": "audio_rebind", "reason": reason})
+		}
+		if time.Since(started) >= 2*time.Second {
+			backoff = 300 * time.Millisecond
+		}
+		isRebind = true
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(backoff):
+		}
+		backoff = nextWasapiRebindBackoff(backoff)
+	}
+}
+
+func runWasapiSession(enumerator uintptr, stopCh chan struct{}, isRebind bool) (bool, string) {
 	var device uintptr
-	r, _, _ = syscall.SyscallN(comMethod(enumerator, 4), enumerator, 0, 0, uintptr(unsafe.Pointer(&device))) // eRender, eConsole
+	r, _, _ := syscall.SyscallN(comMethod(enumerator, 4), enumerator, 0, 0, uintptr(unsafe.Pointer(&device))) // eRender, eConsole
 	if r != 0 || device == 0 {
-		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("GetDefaultAudioEndpoint failed: 0x%x", r)})
-		return
+		hr := uint32(r)
+		if shouldRebindWasapiError(hr) {
+			return true, fmt.Sprintf("GetDefaultAudioEndpoint recoverable error: 0x%x", hr)
+		}
+		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("GetDefaultAudioEndpoint failed: 0x%x", hr)})
+		return false, ""
 	}
 	defer comRelease(device)
+	activeDevId := getDeviceId(device)
 
 	var audioClient uintptr
 	r, _, _ = syscall.SyscallN(comMethod(device, 3), device, uintptr(unsafe.Pointer(&iidIAudioClient)), 23, 0, uintptr(unsafe.Pointer(&audioClient)))
 	if r != 0 || audioClient == 0 {
-		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("Activate IAudioClient failed: 0x%x", r)})
-		return
+		hr := uint32(r)
+		if shouldRebindWasapiError(hr) {
+			return true, fmt.Sprintf("Activate IAudioClient recoverable error: 0x%x", hr)
+		}
+		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("Activate IAudioClient failed: 0x%x", hr)})
+		return false, ""
 	}
 	defer comRelease(audioClient)
 
 	var pwfx uintptr
 	r, _, _ = syscall.SyscallN(comMethod(audioClient, 8), audioClient, uintptr(unsafe.Pointer(&pwfx))) // GetMixFormat
 	if r != 0 || pwfx == 0 {
-		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("GetMixFormat failed: 0x%x", r)})
-		return
+		hr := uint32(r)
+		if shouldRebindWasapiError(hr) {
+			return true, fmt.Sprintf("GetMixFormat recoverable error: 0x%x", hr)
+		}
+		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("GetMixFormat failed: 0x%x", hr)})
+		return false, ""
 	}
 	defer procCoTaskMemFree.Call(pwfx)
 
@@ -279,22 +396,34 @@ func runWasapiLoopback(stopCh chan struct{}, doneCh chan struct{}) {
 		0,
 	)
 	if r != 0 {
-		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("IAudioClient.Initialize failed: 0x%x", r)})
-		return
+		hr := uint32(r)
+		if shouldRebindWasapiError(hr) {
+			return true, fmt.Sprintf("IAudioClient.Initialize recoverable error: 0x%x", hr)
+		}
+		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("IAudioClient.Initialize failed: 0x%x", hr)})
+		return false, ""
 	}
 
 	var captureClient uintptr
 	r, _, _ = syscall.SyscallN(comMethod(audioClient, 14), audioClient, uintptr(unsafe.Pointer(&iidIAudioCaptureClient)), uintptr(unsafe.Pointer(&captureClient)))
 	if r != 0 || captureClient == 0 {
-		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("GetService(IAudioCaptureClient) failed: 0x%x", r)})
-		return
+		hr := uint32(r)
+		if shouldRebindWasapiError(hr) {
+			return true, fmt.Sprintf("GetService recoverable error: 0x%x", hr)
+		}
+		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("GetService(IAudioCaptureClient) failed: 0x%x", hr)})
+		return false, ""
 	}
 	defer comRelease(captureClient)
 
 	r, _, _ = syscall.SyscallN(comMethod(audioClient, 10), audioClient) // Start
 	if r != 0 {
-		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("IAudioClient.Start failed: 0x%x", r)})
-		return
+		hr := uint32(r)
+		if shouldRebindWasapiError(hr) {
+			return true, fmt.Sprintf("IAudioClient.Start recoverable error: 0x%x", hr)
+		}
+		writeJSONFrame(evtJSON, map[string]any{"op": "audio_error", "error": fmt.Sprintf("IAudioClient.Start failed: 0x%x", hr)})
+		return false, ""
 	}
 	defer syscall.SyscallN(comMethod(audioClient, 11), audioClient) // Stop
 
@@ -311,12 +440,13 @@ func runWasapiLoopback(stopCh chan struct{}, doneCh chan struct{}) {
 		"cbSize":       int(wfx.CbSize),
 		"subFormat":    fmt.Sprintf("0x%08x", subFormatID),
 		"lowBandwidth": audioLowBandwidth.Load(),
+		"rebound":      isRebind,
 	})
 
 	srcRate := int(wfx.NSamplesPerSec)
 	srcCh := int(wfx.NChannels)
 	if srcRate <= 0 || srcCh <= 0 {
-		return
+		return false, ""
 	}
 	outCh := 2
 	if srcCh == 1 {
@@ -429,22 +559,32 @@ func runWasapiLoopback(stopCh chan struct{}, doneCh chan struct{}) {
 
 	ticker := time.NewTicker(15 * time.Millisecond)
 	defer ticker.Stop()
+	tickCount := 0
 
 	for {
 		select {
 		case <-stopCh:
-			return
+			return false, ""
 		case <-ticker.C:
+			tickCount++
+			if tickCount%67 == 0 && activeDevId != "" {
+				if curId := getDefaultRenderDeviceId(enumerator); curId != "" && curId != activeDevId {
+					return true, "default audio endpoint changed"
+				}
+			}
 			for {
 				var packetFrames uint32
 				r, _, _ := syscall.SyscallN(comMethod(captureClient, 5), captureClient, uintptr(unsafe.Pointer(&packetFrames)))
 				if r != 0 {
-					// Was silently swallowed, which looked exactly like "no audio device".
+					hr := uint32(r)
+					if shouldRebindWasapiError(hr) {
+						return true, fmt.Sprintf("GetNextPacketSize recoverable error: 0x%x", hr)
+					}
 					writeJSONFrame(evtJSON, map[string]any{
 						"op":    "audio_error",
-						"error": fmt.Sprintf("GetNextPacketSize failed: 0x%x", r),
+						"error": fmt.Sprintf("GetNextPacketSize failed: 0x%x", hr),
 					})
-					return
+					return false, ""
 				}
 				if packetFrames == 0 {
 					break
@@ -462,6 +602,10 @@ func runWasapiLoopback(stopCh chan struct{}, doneCh chan struct{}) {
 					0,
 				)
 				if r != 0 {
+					hr := uint32(r)
+					if shouldRebindWasapiError(hr) {
+						return true, fmt.Sprintf("GetBuffer recoverable error: 0x%x", hr)
+					}
 					break
 				}
 
