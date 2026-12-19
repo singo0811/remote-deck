@@ -200,14 +200,23 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
     );
   }
 
+  const displayName = user.email || user.username || '用户';
+  const avatarInitial = String(displayName).trim().slice(0, 1).toUpperCase() || 'U';
+
   return (
-    <div className="rd-section-stack">
-      <div className="rd-page-head">
-        <div><h2>{user.email || user.username}</h2></div>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+    <div className="rd-section-stack rd-account-page">
+      <section className="rd-card rd-account-hero">
+        <div className="rd-account-profile">
+          <div className="rd-account-avatar" aria-hidden="true">{avatarInitial}</div>
+          <div className="rd-account-meta">
+            <h2>{displayName}</h2>
+            <p>已登录，设备跨端自动同步</p>
+          </div>
+        </div>
+        <div className="rd-account-hero-actions">
           <button
             type="button"
-            className="btn-ghost btn-xs"
+            className="btn-secondary btn-sm"
             onClick={() => {
               account.setToken('');
               setTokenState('');
@@ -219,17 +228,17 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
               onAccountChanged?.();
             }}
           >
-            退出
+            退出登录
           </button>
           <button
             type="button"
-            className="btn-danger-ghost"
+            className="btn-ghost rd-account-delete-trigger"
             onClick={() => { setDeleteOpen((v) => !v); setDeleteError(''); }}
           >
             注销账号
           </button>
         </div>
-      </div>
+      </section>
 
       {deleteOpen && (
         <section className="rd-card rd-feature-card">
@@ -293,19 +302,19 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
       <section className="rd-card rd-feature-card">
         <div className="rd-card-head">
           <h3>我的设备</h3>
-          <span className="muted" style={{ fontSize: '12px' }}>仅显示登录同一账号的设备</span>
+          <span className="muted" style={{ fontSize: '12px' }}>仅显示登录同一账号的设备（{devices.length}）</span>
         </div>
         {devices.length ? (
           <div className="device-list">
             {devices.map((dev) => (
               <div key={dev.deviceId} className="device-item">
                 <div className="device-main">
-                  <div className="device-title">
+                  <div className="rd-account-dev-title">
                     <span className={`status-dot ${dev.online ? 'ok' : ''}`} />
-                    <strong>{dev.name || dev.deviceId}</strong>
+                    <span className="rd-account-dev-name" title={dev.name || dev.deviceId}>{dev.name || dev.deviceId}</span>
                   </div>
                   <div className="device-sub">
-                    <span className="mono">{dev.deviceId}</span>
+                    <span className="tabular-nums">{dev.deviceId}</span>
                     <span>{dev.online ? '在线' : '离线'}</span>
                   </div>
                 </div>
@@ -315,7 +324,7 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
                   ) : (
                     <button
                       type="button"
-                      className="btn-primary btn-xs"
+                      className="btn-primary btn-sm"
                       disabled={!dev.online}
                       onClick={() => onConnectDevice?.(dev.deviceId)}
                     >
@@ -324,7 +333,7 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
                   )}
                   <button
                     type="button"
-                    className="btn-danger-ghost"
+                    className="btn-ghost"
                     onClick={async () => {
                       const res = await account.unbindDevice(dev.deviceId, token);
                       if (res.ok) { setUser(res.user); account.saveProfile(res.user); }
@@ -343,10 +352,9 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
         )}
       </section>
 
-      <div className="rd-muted-note" style={{ fontSize: '12px', textAlign: 'center', marginTop: '6px' }}>
-        <a href={`${account.accountApiBase()}/terms`} target="_blank" rel="noreferrer">《用户协议》</a>
-        {' | '}
-        <a href={`${account.accountApiBase()}/privacy`} target="_blank" rel="noreferrer">《隐私政策》</a>
+      <div className="rd-legal-links">
+        <a href={`${account.accountApiBase()}/terms`} target="_blank" rel="noreferrer">用户协议</a>
+        <a href={`${account.accountApiBase()}/privacy`} target="_blank" rel="noreferrer">隐私政策</a>
       </div>
     </div>
   );

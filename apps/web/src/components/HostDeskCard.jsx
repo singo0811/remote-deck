@@ -961,147 +961,26 @@ export function HostSettingsPanel({
         )}
 
         {section === 'network' && desktopApi && hostStatus && (
-          <>
-            <div className="settings-group">
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">智能连接</div>
-                  <div className="settings-row-desc">输入对方识别码即可连接，同网自动局域网直连，跨网自动 P2P 或中继转发，无需手动切换</div>
-                </div>
-                <span className={`badge-pill ${isWanReady ? 'ok' : ''}`}>
-                  {isWanReady ? '内外网就绪' : '仅局域网'}
-                </span>
+          <div className="settings-group">
+            <div className="settings-row">
+              <div>
+                <div className="settings-row-title">全自动连接</div>
+                <div className="settings-row-desc">输入对方识别码即可连接，同网自动直连，跨网自动 P2P 或中继转发，无需任何配置</div>
               </div>
-
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">高级网络设置</div>
-                  <div className="settings-row-desc">外网隧道与虚拟组网（已默认内置公网中继，无需手动配置）</div>
-                </div>
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  onClick={() => setAdvancedNetOpen((v) => !v)}
-                >
-                  {advancedNetOpen ? '收起' : '展开'}
-                </button>
-              </div>
+              <span className={`badge-pill ${isWanReady ? 'ok' : ''}`}>
+                {isWanReady ? '在线' : '连接中'}
+              </span>
             </div>
-
-            {advancedNetOpen && (
-              <div className="settings-group">
-                <div className="settings-row">
-                  <div>
-                    <div className="settings-row-title">公网中继服务</div>
-                    <div className="settings-row-desc">已默认内置，自动在线注册，无需手动维护</div>
-                  </div>
-                  <span className={`status-pill ${hostStatus.relayConnected ? 'ok' : ''}`}>
-                    {hostStatus.relayConnected ? '已连接' : '连接中...'}
-                  </span>
-                </div>
-
-                <SwitchRow
-                  title="Cloudflare 外网临时隧道"
-                  desc={hostStatus.tunnelUrl || `状态: ${hostStatus.tunnelState || 'idle'}`}
-                  checked={Boolean(hostStatus.quickTunnelEnabled)}
-                  onChange={(val) => desktopApi.setQuickTunnel?.(val)}
-                />
-
-                {hostStatus.quickTunnelEnabled && (
-                  <div className="settings-row" style={{ flexWrap: 'wrap' }}>
-                    <input
-                      type="password"
-                      className="input-control"
-                      style={{ flex: 1, minWidth: '160px', height: '30px' }}
-                      value={tunnelToken}
-                      onChange={(e) => setTunnelToken(e.target.value)}
-                      placeholder="Tunnel Token (可选)"
-                    />
-                    <input
-                      type="text"
-                      className="input-control"
-                      style={{ flex: 1, minWidth: '160px', height: '30px' }}
-                      value={tunnelHostname}
-                      onChange={(e) => setTunnelHostname(e.target.value)}
-                      placeholder="固定域名 (可选)"
-                    />
-                    <button
-                      type="button"
-                      className="btn-secondary btn-sm"
-                      onClick={async () => {
-                        await desktopApi.setTunnelConfig?.({ token: tunnelToken, hostname: tunnelHostname });
-                        flashMsg?.('隧道配置已保存');
-                      }}
-                    >
-                      保存
-                    </button>
-                  </div>
-                )}
-
-                {hostStatus.tsnet?.available !== false && (
-                  <>
-                    <SwitchRow
-                      title="内置组网 (Tailscale)"
-                      desc={hostStatus.tsnet?.tailscaleIp ? `节点 IP: ${hostStatus.tsnet.tailscaleIp}` : '直连 Mesh 内网穿透'}
-                      checked={Boolean(hostStatus.tsnet?.enabled)}
-                      onChange={(val) => desktopApi.setTsnetConfig?.({ enabled: val, authKey: tsnetAuthKey })}
-                    />
-                    <div className="settings-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
-                      <input
-                        type="password"
-                        className="input-control"
-                        style={{ flex: 1, minWidth: '180px', height: '30px' }}
-                        value={tsnetAuthKey || ''}
-                        onChange={(e) => setTsnetAuthKey?.(e.target.value)}
-                        placeholder="可选 Tailscale Auth Key (tskey-auth-...)"
-                      />
-                      {hostStatus.tsnet?.enabled && (
-                        <>
-                          <button
-                            type="button"
-                            className="btn-secondary btn-sm"
-                            onClick={() => desktopApi.setTsnetConfig?.({ enabled: true, authKey: tsnetAuthKey })}
-                          >
-                            应用密钥
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-danger-ghost btn-sm"
-                            onClick={async () => {
-                              await desktopApi.logoutTsnet?.();
-                              flashMsg?.('已退出 Tailscale 组网');
-                            }}
-                          >
-                            退出组网
-                          </button>
-                        </>
-                      )}
-                    </div>
-                    {hostStatus.tsnet?.authUrl && (
-                      <div className="settings-row" style={{ gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
-                        {tsAuthQrUrl ? (
-                          <img className="qr-img" src={tsAuthQrUrl} alt="Tailscale 登录二维码" style={{ width: '96px', height: '96px' }} />
-                        ) : null}
-                        <div style={{ flex: 1, minWidth: '180px', fontSize: '12px' }}>
-                          <div style={{ marginBottom: '6px' }}>请扫码或打开以下链接完成 Tailscale 节点授权:</div>
-                          <div className="mono" style={{ wordBreak: 'break-all', opacity: 0.85, marginBottom: '6px' }}>
-                            {hostStatus.tsnet.authUrl}
-                          </div>
-                          <button
-                            type="button"
-                            className="btn-secondary btn-xs"
-                            onClick={() => copyText?.(hostStatus.tsnet.authUrl, 'Tailscale 授权链接')}
-                          >
-                            复制授权链接
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </>
-                )}
+            <div className="settings-row">
+              <div>
+                <div className="settings-row-title">中继节点</div>
+                <div className="settings-row-desc">已内置默认高速中继，启动后自动保持在线</div>
               </div>
-            )}
-          </>
+              <span className={`status-pill ${hostStatus.relayConnected ? 'ok' : ''}`}>
+                {hostStatus.relayConnected ? '已连接' : '连接中'}
+              </span>
+            </div>
+          </div>
         )}
 
         {section === 'service' && desktopApi && hostStatus && (
