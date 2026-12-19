@@ -282,6 +282,25 @@ test('RemoteTransport mode=auto routes LAN first, falls back to Relay, and stops
     assert.equal(relayChannels[0].channel, 'relay');
     tRelay.disconnect(true);
 
+    // Case B2: allowRelayFallback=false never falls back to relay media WS and reports P2P_FAILED cleanly
+    const p2pOnlyChannels = [];
+    const tP2pOnly = new RemoteTransport({
+      onAuthenticated: (info, ch) => p2pOnlyChannels.push(ch),
+    });
+    await assert.rejects(
+      tP2pOnly.connect({
+        mode: 'auto',
+        deviceId: 'RD-7000-0001',
+        pin: 'AUTO1234',
+        lanCandidates: [{ httpUrl: `http://127.0.0.1:${closedPort}`, kind: 'lan' }],
+        relayUrl: relayHttpUrl,
+        allowRelayFallback: false,
+      }),
+      (err) => err?.code === 'P2P_FAILED',
+    );
+    assert.deepEqual(p2pOnlyChannels, []);
+    tP2pOnly.disconnect(true);
+
     // Case C: Wrong password on reachable LAN stops immediately instead of masking with relay fallback
     tBad = new RemoteTransport();
     await assert.rejects(

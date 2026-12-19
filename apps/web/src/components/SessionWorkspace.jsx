@@ -33,6 +33,8 @@ export function SessionWorkspace({
   const [connState, setConnState] = useState('connecting');
   const [sessionInfo, setSessionInfo] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [p2pFailed, setP2pFailed] = useState(false);
+  const allowRelayOnceRef = useRef(false);
   const [toast, setToast] = useState('');
   const [reconnectMsg, setReconnectMsg] = useState('');
 
@@ -322,6 +324,7 @@ export function SessionWorkspace({
         setActiveDisplayId(targetDisplay);
         setPrivacyEnabled(Boolean(authInfo.privacyEnabled));
         setErrorMsg('');
+        setP2pFailed(false);
         hostVideoRef.current = Boolean(authInfo.videoEncoder);
         const hCaps = authInfo.videoCapabilities || {
           h264: Boolean(authInfo.videoEncoder),
@@ -581,8 +584,10 @@ export function SessionWorkspace({
       lanCandidates: config.lanCandidates || [],
       tunnelUrl: config.tunnelUrl || '',
       relayUrl: config.relayUrl || '',
+      allowRelayFallback: allowRelayOnceRef.current,
     }).catch((err) => {
       setConnState('disconnected');
+      setP2pFailed(err?.code === 'P2P_FAILED');
       setErrorMsg(err?.message || '连接失败');
       onStateChange?.(tabId, { status: 'disconnected' });
     });
@@ -1246,24 +1251,42 @@ export function SessionWorkspace({
 
       <div className="session-stage">
         {connState === 'disconnected' ? (
-          <div className="modal-card" style={{ position: 'absolute', inset: 0, margin: 'auto', width: '360px', height: 'fit-content', zIndex: 28, textAlign: 'center' }}>
+          <div className="modal-card" style={{ position: 'absolute', inset: 0, margin: 'auto', width: 'min(420px, calc(100% - 32px))', height: 'fit-content', zIndex: 28, textAlign: 'center' }}>
             <div className="modal-header">
               <span>{sessionInfo ? '远程连接已断开' : '连接未成功'}</span>
             </div>
             <div className="alert-error">{errorMsg || '与远程主机的连接已中断'}</div>
-            <div className="modal-foot">
+            <div className="modal-foot" style={{ flexWrap: 'wrap', justifyContent: 'center' }}>
               <button type="button" className="btn-secondary" onClick={onCloseSelf}>关闭标签页</button>
+              {p2pFailed && !allowRelayOnceRef.current ? (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    allowRelayOnceRef.current = true;
+                    setP2pFailed(false);
+                    setErrorMsg('');
+                    setReconnectMsg('');
+                    setConnState('connecting');
+                    setReconnectNonce((n) => n + 1);
+                  }}
+                >
+                  临时走中继（较卡）
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="btn-primary"
                 onClick={() => {
+                  allowRelayOnceRef.current = false;
+                  setP2pFailed(false);
                   setErrorMsg('');
                   setReconnectMsg('');
                   setConnState('connecting');
                   setReconnectNonce((n) => n + 1);
                 }}
               >
-                重新连接
+                {p2pFailed ? '重试直连' : '重新连接'}
               </button>
             </div>
           </div>

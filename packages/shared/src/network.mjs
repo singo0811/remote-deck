@@ -111,9 +111,10 @@ export function buildIceServers(customServers = [], turnConfig = {}) {
   const servers = Array.isArray(customServers) && customServers.length > 0
     ? [...customServers]
     : [
-        { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun.miwifi.com:3478' },
+        { urls: 'stun:stun.chat.bilibili.com:3478' },
         { urls: 'stun:stun.qq.com:3478' },
+        { urls: 'stun:stun.cloudflare.com:3478' },
       ];
 
   const rawTurnUrls = turnConfig?.turnUrls ?? process.env.TURN_URLS ?? '';

@@ -2242,12 +2242,12 @@ export class HostAgent {
       }
     });
     sessionWs.on('close', () => {
-      if (entry && !entry.rtcAuthed && this.rtcPeers.get(sessionId) === entry) {
+      if (entry && !entry.rtcAuthed && !entry.rtcSession && this.rtcPeers.get(sessionId) === entry) {
         this.#closeRtcPeer(sessionId);
       }
     });
     sessionWs.on('error', () => {
-      if (entry && !entry.rtcAuthed && this.rtcPeers.get(sessionId) === entry) {
+      if (entry && !entry.rtcAuthed && !entry.rtcSession && this.rtcPeers.get(sessionId) === entry) {
         this.#closeRtcPeer(sessionId);
       }
     });
@@ -2256,15 +2256,28 @@ export class HostAgent {
   #prepareRtcPeer(sessionId, iceServers, approvalGate = null) {
     this.#closeRtcPeer(sessionId);
     try {
-      const effectiveIce = Array.isArray(iceServers) && iceServers.length > 0
-        ? iceServers
-        : [{
-            urls: [
-              'stun:stun.chat.bilibili.com:3478',
-              'stun:stun.miwifi.com:3478',
-              'stun:stun.cloudflare.com:3478',
-            ],
-          }];
+      const domesticStun = [
+        'stun:stun.miwifi.com:3478',
+        'stun:stun.chat.bilibili.com:3478',
+        'stun:stun.qq.com:3478',
+        'stun:stun.cloudflare.com:3478',
+      ];
+      const rawIce = Array.isArray(iceServers) ? iceServers : [];
+      const nonGoogle = rawIce.filter((entry) => {
+        const list = Array.isArray(entry?.urls) ? entry.urls : (entry?.urls ? [entry.urls] : []);
+        return list.length > 0 && !list.every((u) => String(u).includes('stun.l.google.com'));
+      });
+      const hasTurn = nonGoogle.some((entry) => {
+        const list = Array.isArray(entry?.urls) ? entry.urls : (entry?.urls ? [entry.urls] : []);
+        return list.some((u) => /^turns?:/i.test(String(u)));
+      });
+      const effectiveIce = [
+        { urls: domesticStun },
+        ...nonGoogle.filter((entry) => {
+          const list = Array.isArray(entry?.urls) ? entry.urls : (entry?.urls ? [entry.urls] : []);
+          return hasTurn && list.some((u) => /^turns?:/i.test(String(u)));
+        }),
+      ];
       const pc = new RTCPeerConnection({ iceServers: effectiveIce, maxMessageSize: 262144 });
       const entry = {
         pc,

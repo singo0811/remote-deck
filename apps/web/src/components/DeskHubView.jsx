@@ -128,6 +128,7 @@ function DeskHubTile({
         deviceId: item.deviceId,
         pin: item.pin,
         fallbackUrl,
+        allowRelayFallback: false,
       });
     } catch (err) {
       setStatus('error');

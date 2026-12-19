@@ -21,6 +21,28 @@ function isAuthFailure(err) {
   return m.includes('密码') || m.includes('配对码') || m.includes('PIN') || m.includes('拒绝');
 }
 
+const DOMESTIC_STUN_SERVERS = [
+  'stun:stun.miwifi.com:3478',
+  'stun:stun.chat.bilibili.com:3478',
+  'stun:stun.qq.com:3478',
+  'stun:stun.cloudflare.com:3478',
+];
+
+function preferDomesticIceServers(iceServers) {
+  const raw = Array.isArray(iceServers) ? iceServers : [];
+  const turnOnly = raw.filter((item) => {
+    const list = Array.isArray(item?.urls) ? item.urls : (item?.urls ? [item.urls] : []);
+    return list.some((u) => /^turns?:/i.test(String(u)));
+  });
+  return [{ urls: DOMESTIC_STUN_SERVERS }, ...turnOnly];
+}
+
+function makeP2pError(message) {
+  const err = new Error(message);
+  err.code = 'P2P_FAILED';
+  return err;
+}
+
 export function toWsUrl(inputUrl) {
   const raw = String(inputUrl || '').trim();
   if (!raw) {
@@ -150,13 +172,14 @@ export class RemoteTransport {
     lanCandidates = [],
     tunnelUrl = '',
     relayUrl = '',
+    allowRelayFallback = true,
   }) {
     this.disconnect(false);
     this.closed = false;
     this.wasAuthenticated = false;
     this.reconnectAttempt = 0;
     clearTimeout(this.reconnectTimer);
-    this.lastConnectArgs = { mode, serverUrl, deviceId, pin, relaySecret, fallbackUrl, lanCandidates, tunnelUrl, relayUrl };
+    this.lastConnectArgs = { mode, serverUrl, deviceId, pin, relaySecret, fallbackUrl, lanCandidates, tunnelUrl, relayUrl, allowRelayFallback };
     await this.#connectAttempt(this.lastConnectArgs, false);
   }
 
@@ -171,6 +194,7 @@ export class RemoteTransport {
       lanCandidates = [],
       tunnelUrl = '',
       relayUrl = '',
+      allowRelayFallback = true,
     } = args;
 
     const wsUrl = toWsUrl(serverUrl);
@@ -196,7 +220,7 @@ export class RemoteTransport {
           this.emitStatus('connecting', '正在连接服务器...');
         }
         if (deviceId && relayUrl && fbWs === toWsUrl(relayUrl)) {
-          await this.#connectViaRelay(fbWs, deviceId, pin, relaySecret);
+          await this.#connectViaRelay(fbWs, deviceId, pin, relaySecret, allowRelayFallback);
         } else {
           await this.#connectDirectWs(fbWs, pin, 'tunnel', 12000);
         }
@@ -207,13 +231,13 @@ export class RemoteTransport {
     if (mode === 'relay') {
       if (!isReconnect) {
         this.emitLog(`连接服务器: ${wsUrl}`);
-        this.emitStatus('connecting', '正在查找设备并探测最优链路...');
+        this.emitStatus('connecting', allowRelayFallback ? '正在查找设备并探测最优链路...' : '正在查找设备并尝试 P2P 直连...');
       }
-      await this.#connectViaRelay(wsUrl, deviceId, pin, relaySecret);
+      await this.#connectViaRelay(wsUrl, deviceId, pin, relaySecret, allowRelayFallback);
       return;
     }
 
-    // Unified Smart Auto-Routing ('auto'): LAN candidates -> Relay (+ LAN/WebRTC race) -> Tunnel
+    // Unified Smart Auto-Routing ('auto'): LAN candidates -> Signaling (LAN/WebRTC P2P) -> optional Tunnel/Relay
     if (Array.isArray(lanCandidates) && lanCandidates.length > 0) {
       if (!isReconnect) {
         this.emitStatus('connecting', '正在探测局域网直连...');
@@ -231,10 +255,10 @@ export class RemoteTransport {
       const rWs = toWsUrl(effectiveRelay);
       try {
         if (!isReconnect) {
-          this.emitLog(`连接跨网通道: ${rWs}`);
-          this.emitStatus('connecting', '正在建立跨网连接...');
+          this.emitLog(`连接跨网信令: ${rWs}`);
+          this.emitStatus('connecting', allowRelayFallback ? '正在建立跨网连接...' : '正在尝试 P2P 直连...');
         }
-        await this.#connectViaRelay(rWs, deviceId, pin, relaySecret);
+        await this.#connectViaRelay(rWs, deviceId, pin, relaySecret, allowRelayFallback);
         return;
       } catch (err) {
         if (isAuthFailure(err)) throw err;
@@ -373,7 +397,7 @@ export class RemoteTransport {
     }
   }
 
-  #connectViaRelay(relayWsUrl, deviceId, pin, relaySecret = '') {
+  #connectViaRelay(relayWsUrl, deviceId, pin, relaySecret = '', allowRelayFallback = true) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let relayAuthStarted = false;
@@ -405,9 +429,11 @@ export class RemoteTransport {
       };
 
       let connectTimer = setTimeout(() => {
-        fail(new Error('中继连接超时'));
+        fail(allowRelayFallback
+          ? new Error('中继连接超时')
+          : makeP2pError('无法建立 P2P 直连（当前网络可能为对称型 NAT 或防火墙限制）'));
         try { ws.close(); } catch {}
-      }, 15000);
+      }, allowRelayFallback ? 15000 : 12000);
 
       ws.onopen = () => {
         if (this.closed) {
@@ -483,9 +509,16 @@ export class RemoteTransport {
             return;
           }
 
-          // 2. Try WebRTC P2P in background while keeping Relay ready
-          if (typeof RTCPeerConnection !== 'undefined' && this.signalingWs === ws && !this.closed) {
-            this.#startWebRtcUpgrade(ws, msg.iceServers || [], pin, {
+          // 2. Try WebRTC P2P using domestic-first STUN (skip relay media when allowRelayFallback is false)
+          if (typeof RTCPeerConnection === 'undefined') {
+            if (!allowRelayFallback) {
+              fail(makeP2pError('当前环境不支持 WebRTC P2P 直连'));
+              try { ws.close(); } catch {}
+            }
+            return;
+          }
+          if (this.signalingWs === ws && !this.closed) {
+            this.#startWebRtcUpgrade(ws, preferDomesticIceServers(msg.iceServers), pin, {
               onConnected: () => doneResolve(),
               onAuthPending: (message) => {
                 if (!this.activeChannel) {
@@ -496,6 +529,12 @@ export class RemoteTransport {
               onAuthError: (err) => {
                 if (!this.activeChannel) {
                   fail(err);
+                  try { ws.close(); } catch {}
+                }
+              },
+              onFailed: (err) => {
+                if (!allowRelayFallback && !this.activeChannel) {
+                  fail(err || makeP2pError('无法建立 P2P 直连（当前网络可能为对称型 NAT 或防火墙限制）'));
                   try { ws.close(); } catch {}
                 }
               },
@@ -527,11 +566,13 @@ export class RemoteTransport {
         }
 
         if (msg.type === MSG.RELAY_READY) {
+          if (!allowRelayFallback) return;
           this.emitLog('服务器就绪，正在鉴权...');
           return;
         }
 
         if (msg.type === MSG.AUTH_CHALLENGE && !relayAuthStarted) {
+          if (!allowRelayFallback) return;
           relayAuthStarted = true;
           const proof = computeChallengeProof(pin, msg.nonce, msg.deviceId);
           ws.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
@@ -539,12 +580,14 @@ export class RemoteTransport {
         }
 
         if (msg.type === MSG.AUTH_PENDING && !this.activeChannel) {
+          if (!allowRelayFallback) return;
           clearConnectTimer();
           this.emitStatus('connecting', msg.message || '等待被控端确认允许连接...');
           return;
         }
 
         if (msg.type === MSG.AUTH_OK) {
+          if (!allowRelayFallback) return;
           if (this.closed) {
             try { ws.close(); } catch {}
             return;
@@ -624,6 +667,17 @@ export class RemoteTransport {
           !this.closed
         ) {
           this.#handleChannelDrop(this.activeChannel, 'P2P 连接已中断');
+        } else if (
+          pc.connectionState === 'failed' &&
+          !this.activeChannel &&
+          !this.closed &&
+          this.rtcPc === pc
+        ) {
+          if (this.rtcDc === dc) this.rtcDc = null;
+          this.rtcPc = null;
+          try { dc.onclose = null; dc.close(); } catch {}
+          try { pc.onconnectionstatechange = null; pc.close(); } catch {}
+          callbacks.onFailed?.(makeP2pError('无法建立 P2P 直连（当前网络可能为对称型 NAT 或防火墙限制）'));
         }
       };
 
@@ -830,6 +884,7 @@ export class RemoteTransport {
   #handleChannelDrop(channel, reason) {
     if (this.activeChannel !== channel || this.closed) return;
     if (
+      this.lastConnectArgs?.allowRelayFallback !== false &&
       channel.kind === 'webrtc' &&
       this.relayBackupChannel &&
       this.relayBackupChannel.ws === this.signalingWs &&
