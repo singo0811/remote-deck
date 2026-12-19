@@ -25,6 +25,7 @@ use remotedeck_protocol::{
 };
 use serde::Deserialize;
 use std::io::{self, BufReader};
+use std::sync::mpsc;
 use std::thread;
 
 #[derive(Deserialize, Default)]
@@ -63,6 +64,22 @@ fn main() {
 
     let stdin = io::stdin();
     let mut reader = BufReader::with_capacity(256 * 1024, stdin.lock());
+
+    // Dedicated single capture worker thread (no per-frame OS thread spawning,
+    // keeps input commands completely unblocked on the stdin reader thread).
+    let (cap_tx, cap_rx) = mpsc::channel::<CaptureReq>();
+    thread::spawn(move || {
+        while let Ok(req) = cap_rx.recv() {
+            match screen::capture_display(&req) {
+                Ok(out) => emit_screen_frame(&out.meta, &out.jpeg),
+                Err(err) => emit_json(&serde_json::json!({
+                    "reqId": req.req_id,
+                    "op": "capture_error",
+                    "error": err,
+                })),
+            }
+        }
+    });
 
     loop {
         let frame = match read_ipc_frame(&mut reader) {
@@ -106,15 +123,7 @@ fn main() {
             CMD_CAPTURE => {
                 match serde_json::from_slice::<CaptureReq>(&frame.payload) {
                     Ok(req) => {
-                        // Spawn off main loop so mouse/key/text commands are never starved.
-                        thread::spawn(move || match screen::capture_display(&req) {
-                            Ok(out) => emit_screen_frame(&out.meta, &out.jpeg),
-                            Err(err) => emit_json(&serde_json::json!({
-                                "reqId": req.req_id,
-                                "op": "capture_error",
-                                "error": err,
-                            })),
-                        });
+                        let _ = cap_tx.send(req);
                     }
                     Err(e) => emit_json(&serde_json::json!({
                         "op": "capture_error",

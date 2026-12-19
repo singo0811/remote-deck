@@ -36,6 +36,7 @@ export class H264Player {
     this.configKey = '';
     this.metaByTs = new Map();
     this.lastTsUs = 0;
+    this.lastKeyReqAt = 0;
     this.waitingForKey = true;
     this.hevcCodec = 'hev1.1.6.L150.90';
     this.hevc444Codec = 'hev1.4.10.L150.90';
@@ -116,20 +117,27 @@ export class H264Player {
       const formatOpt = streamCodec === 'hevc'
         ? { hevc: { format: 'annexb' } }
         : { avc: { format: 'annexb' } };
-      decoder.configure({
+      const baseCfg = {
         codec,
         ...formatOpt,
         codedWidth: width,
         codedHeight: height,
         optimizeForLatency: true,
-        hardwareAcceleration: 'prefer-hardware',
-        colorSpace: {
-          primaries: 'bt709',
-          transfer: 'bt709',
-          matrix: 'bt709',
-          fullRange: true,
-        },
-      });
+      };
+      try {
+        decoder.configure({
+          ...baseCfg,
+          hardwareAcceleration: 'prefer-hardware',
+          colorSpace: {
+            primaries: 'bt709',
+            transfer: 'bt709',
+            matrix: 'bt709',
+            fullRange: true,
+          },
+        });
+      } catch {
+        decoder.configure(baseCfg);
+      }
       this.decoder = decoder;
       this.configKey = key;
       this.codedWidth = width;
@@ -140,6 +148,13 @@ export class H264Player {
       this.onError?.(err);
       return false;
     }
+  }
+
+  #requestKeyFrame() {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - this.lastKeyReqAt < 2000) return;
+    this.lastKeyReqAt = now;
+    this.onNeedKeyFrame?.();
   }
 
   #draw(frame) {
@@ -157,7 +172,7 @@ export class H264Player {
         if (meta?.roi && meta.fullWidth > 0 && meta.fullHeight > 0) {
           if (canvas.width !== meta.fullWidth || canvas.height !== meta.fullHeight) {
             // Avoid transparent black flash outside ROI when full size changes.
-            this.onNeedKeyFrame?.();
+            this.#requestKeyFrame();
             return;
           }
           ctx.drawImage(
@@ -217,17 +232,17 @@ export class H264Player {
     // Resolution changed without a keyframe: pause deltas and ask host for an IDR.
     if (!isKey && width > 0 && height > 0 && this.codedWidth > 0 && (width !== this.codedWidth || height !== this.codedHeight)) {
       this.waitingForKey = true;
-      this.onNeedKeyFrame?.();
+      this.#requestKeyFrame();
       return false;
     }
     if (this.waitingForKey) {
       if (!isKey) return false;
       this.waitingForKey = false;
     }
-    // Bound decode queue depth tightly so latency never accumulates into slow-motion.
-    if (!isKey && this.decoder.decodeQueueSize > 2) {
+    // Bound decode queue depth without triggering restart loops on short network bursts.
+    if (!isKey && this.decoder.decodeQueueSize > 5) {
       this.waitingForKey = true;
-      this.onNeedKeyFrame?.();
+      this.#requestKeyFrame();
       return false;
     }
     try {

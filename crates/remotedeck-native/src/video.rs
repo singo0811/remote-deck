@@ -12,7 +12,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -21,7 +21,6 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static VIDEO_SEQ: AtomicU64 = AtomicU64::new(0);
-static VIDEO_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn configure_hidden(cmd: &mut Command) {
     #[cfg(windows)]
@@ -214,6 +213,8 @@ pub fn video_encoder_available() -> bool {
 struct ActiveEncoder {
     child: Child,
     stdin: ChildStdin,
+    running: Arc<AtomicBool>,
+    started_at: Instant,
     width: usize,
     height: usize,
     fps: i32,
@@ -276,7 +277,7 @@ fn select_encoder_args(
     let p = probed_encoders();
     let max_kbps = ((kbps as f32) * 1.5).round() as i32;
     let buf_kbps = ((kbps as f32) * 3.0).round().max(2000.0) as i32;
-    let gop = (fps * 2).clamp(40, 120).to_string();
+    let gop = (fps * 2).clamp(30, 60).to_string();
     let bt709_args = || -> Vec<String> {
         vec![
             "-vf".into(),
@@ -511,6 +512,7 @@ fn pump_video_packets(
     codec: &str,
     chroma444: bool,
     encoder_name: &str,
+    run_flag: &AtomicBool,
 ) {
     let is_hevc = codec == "hevc";
     let is_av1 = codec == "av1";
@@ -518,7 +520,7 @@ fn pump_video_packets(
 
     if is_av1 {
         while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 || !VIDEO_RUNNING.load(Ordering::Relaxed) {
+            if n == 0 || !run_flag.load(Ordering::Relaxed) {
                 break;
             }
             let seq = VIDEO_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -558,7 +560,7 @@ fn pump_video_packets(
                  vps: &[u8],
                  sps: &[u8],
                  pps: &[u8]| {
-        if !*au_has_vcl || !VIDEO_RUNNING.load(Ordering::Relaxed) {
+        if !*au_has_vcl || !run_flag.load(Ordering::Relaxed) {
             au.clear();
             *au_has_vcl = false;
             *au_has_idr = false;
@@ -755,9 +757,9 @@ fn pump_video_packets(
 }
 
 pub fn stop_video_encoder() {
-    VIDEO_RUNNING.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = encoder_slot().lock() {
         if let Some(mut enc) = guard.take() {
+            enc.running.store(false, Ordering::SeqCst);
             drop(enc.stdin);
             let _ = enc.child.kill();
             let _ = enc.child.wait();
@@ -792,15 +794,17 @@ pub fn start_video_encoder_if_needed(
     let (prev_w, prev_h, prev_k) = {
         let guard = encoder_slot().lock().map_err(|_| "encoder lock poisoned".to_string())?;
         if let Some(enc) = guard.as_ref() {
-            if !force_key
-                && VIDEO_RUNNING.load(Ordering::Relaxed)
+            let params_match = enc.running.load(Ordering::Relaxed)
                 && enc.width == w
                 && enc.height == h
                 && enc.fps == norm_fps
                 && enc.codec == norm_codec
                 && enc.chroma444 == chroma444
-                && !bitrate_changed_enough(enc.kbps, kbps)
-            {
+                && !bitrate_changed_enough(enc.kbps, kbps);
+            // Cooldown force_key restarts so rapid keyframe requests never enter a restart freeze loop.
+            let allow_reuse = params_match
+                && (!force_key || enc.started_at.elapsed() < Duration::from_millis(2000));
+            if allow_reuse {
                 return Ok(enc.encoder_name.clone());
             }
             (enc.width, enc.height, enc.kbps)
@@ -865,16 +869,19 @@ pub fn start_video_encoder_if_needed(
         });
     }
 
-    VIDEO_RUNNING.store(true, Ordering::SeqCst);
+    let run_flag = Arc::new(AtomicBool::new(true));
+    let run_flag_reader = Arc::clone(&run_flag);
     let codec_owned = norm_codec.to_string();
     let enc_name_clone = encoder_name.clone();
     thread::spawn(move || {
-        pump_video_packets(stdout, w, h, &codec_owned, chroma444, &enc_name_clone);
+        pump_video_packets(stdout, w, h, &codec_owned, chroma444, &enc_name_clone, &run_flag_reader);
         let tail = stderr_tail.lock().map(|g| g.trim().to_string()).unwrap_or_default();
-        if VIDEO_RUNNING.swap(false, Ordering::SeqCst) && !tail.is_empty() {
-            emit_json(&serde_json::json!({ "op": "video_error", "error": tail }));
-        } else {
-            emit_json(&serde_json::json!({ "op": "video_exit" }));
+        if run_flag_reader.swap(false, Ordering::SeqCst) {
+            if !tail.is_empty() {
+                emit_json(&serde_json::json!({ "op": "video_error", "error": tail }));
+            } else {
+                emit_json(&serde_json::json!({ "op": "video_exit" }));
+            }
         }
     });
 
@@ -882,6 +889,8 @@ pub fn start_video_encoder_if_needed(
         *guard = Some(ActiveEncoder {
             child,
             stdin,
+            running: run_flag,
+            started_at: Instant::now(),
             width: w,
             height: h,
             fps: norm_fps,

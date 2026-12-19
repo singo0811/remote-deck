@@ -1,19 +1,27 @@
 //! Windows SendInput mouse, keyboard, and full Unicode text injection.
 //!
-//! Parity with `packages/host-agent/native/input_windows.go`:
+//! Full parity with `packages/host-agent/native/input_windows.go`:
 //! - Never teleports cursor to (0, 0) when x/y are omitted (< 0)
 //! - Horizontal wheel (`MOUSEEVENTF_HWHEEL`) + vertical wheel
 //! - Hardware scan codes (`MapVirtualKeyW` + fallback table) & extended flags
 //! - Right/left modifier canonicalization (`ShiftRight`, `ControlRight`, `AltRight`)
 //! - Held-modifier guard on `tap`, `VK_PROCESSKEY`/`VK_PACKET` filter
+//! - Nested remote target detection (RDP/ToDesk/Sunlogin/VMware/RustDesk/RemoteDeck)
+//!   with `VkKeyScanExW` hardware keystroke translation for ASCII text
 //! - `\r\n`, standalone `\r`, `\n`, `\t`, and full UTF-16 Unicode injection
-//! - Best-effort `attach_input_desktop` for UAC/secure desktops + partial SendInput check
+//! - Retry with `attach_input_desktop` only on `SendInput` failure (zero overhead on normal desktop)
 
 use crate::screen::{get_window_rect, list_displays_cached};
 use remotedeck_protocol::{DisplayInfo, KeyReq, MouseReq};
 
 #[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -24,7 +32,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 #[cfg(windows)]
@@ -35,11 +44,21 @@ const MAPVK_VK_TO_VSC_EX: u32 = 4;
 const GENERIC_ALL_DESKTOP: u32 = 0x000F_01FF;
 
 #[cfg(windows)]
+const VK_TAB: u16 = 0x09;
+#[cfg(windows)]
+const VK_RETURN: u16 = 0x0D;
+#[cfg(windows)]
 const VK_SHIFT: u16 = 0x10;
 #[cfg(windows)]
 const VK_CONTROL: u16 = 0x11;
 #[cfg(windows)]
 const VK_MENU: u16 = 0x12;
+#[cfg(windows)]
+const VK_CAPITAL: u16 = 0x14;
+#[cfg(windows)]
+const VK_LWIN: u16 = 0x5B;
+#[cfg(windows)]
+const VK_RWIN: u16 = 0x5C;
 #[cfg(windows)]
 const VK_LSHIFT: u16 = 0xA0;
 #[cfg(windows)]
@@ -53,14 +72,6 @@ const VK_LMENU: u16 = 0xA4;
 #[cfg(windows)]
 const VK_RMENU: u16 = 0xA5;
 #[cfg(windows)]
-const VK_LWIN: u16 = 0x5B;
-#[cfg(windows)]
-const VK_RWIN: u16 = 0x5C;
-#[cfg(windows)]
-const VK_RETURN: u16 = 0x0D;
-#[cfg(windows)]
-const VK_TAB: u16 = 0x09;
-#[cfg(windows)]
 const VK_PROCESSKEY: u16 = 0xE5;
 #[cfg(windows)]
 const VK_PACKET: u16 = 0xE7;
@@ -70,6 +81,11 @@ const VK_PACKET: u16 = 0xE7;
 extern "system" {
     fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetKeyState(n_virt_key: i32) -> i16;
+    fn GetForegroundWindow() -> HWND;
+    fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetKeyboardLayout(id_thread: u32) -> *mut c_void;
+    fn VkKeyScanExW(ch: u16, dwhkl: *mut c_void) -> i16;
     fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
     fn GetThreadDesktop(dw_thread_id: u32) -> *mut c_void;
     fn SetThreadDesktop(h_desktop: *mut c_void) -> i32;
@@ -121,6 +137,125 @@ fn attach_input_desktop() -> Option<DesktopGuard> {
 #[cfg(windows)]
 fn is_async_key_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(windows)]
+fn is_key_toggled(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x0001) != 0 }
+}
+
+#[cfg(windows)]
+fn foreground_env() -> (*mut c_void, bool) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return (GetKeyboardLayout(0), false);
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+        let hkl = GetKeyboardLayout(tid);
+
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = if cls_len > 0 {
+            String::from_utf16_lossy(&cls_buf[..cls_len as usize]).to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+
+        let mut exe = String::new();
+        if pid != 0 {
+            let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !hp.is_null() {
+                let mut path_buf = [0u16; 512];
+                let mut path_len = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(hp, 0, path_buf.as_mut_ptr(), &mut path_len) != 0 {
+                    let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                    if let Some(name) = full.rsplit(['\\', '/']).next() {
+                        exe = name.to_ascii_lowercase();
+                    }
+                }
+                CloseHandle(hp);
+            }
+        }
+
+        let nested = is_nested_remote_target(&cls, &exe);
+        (hkl, nested)
+    }
+}
+
+#[cfg(windows)]
+fn is_nested_remote_target(cls: &str, exe: &str) -> bool {
+    if matches!(
+        cls,
+        "tscshellcontainerclass"
+            | "ihwindowclass"
+            | "opwindowclass"
+            | "uimainclass"
+            | "railwindowclass"
+            | "mksembedded"
+            | "vmuiframe"
+            | "vmplayerframe"
+            | "vmconnect"
+            | "transparent windows client"
+            | "vncviewer"
+    ) || cls.starts_with("msrdc")
+    {
+        return true;
+    }
+    if matches!(
+        exe,
+        "mstsc.exe"
+            | "msrdc.exe"
+            | "windowsapp.exe"
+            | "remotedeck.exe"
+            | "todesk.exe"
+            | "todesk_desktop.exe"
+            | "todesk_client.exe"
+            | "sunloginclient.exe"
+            | "aweray.exe"
+            | "awesun.exe"
+            | "rustdesk.exe"
+            | "anydesk.exe"
+            | "teamviewer.exe"
+            | "parsecd.exe"
+            | "parsec.exe"
+            | "moonlight.exe"
+            | "raylink.exe"
+            | "gameviewer.exe"
+            | "deskgo.exe"
+            | "splashtop.exe"
+            | "strwinclt.exe"
+            | "gotomypc.exe"
+            | "nomachine.exe"
+            | "nxplayer.exe"
+            | "nxclient.exe"
+            | "radmin.exe"
+            | "vncviewer.exe"
+            | "tvnviewer.exe"
+            | "winvnc.exe"
+            | "remmina.exe"
+            | "mremoteng.exe"
+            | "mobaxterm.exe"
+            | "royalts.exe"
+            | "vmware.exe"
+            | "vmware-vmrc.exe"
+            | "vmware-remotemks.exe"
+            | "vmplayer.exe"
+            | "vmconnect.exe"
+            | "virtualboxvm.exe"
+            | "vboxheadless.exe"
+            | "wfica32.exe"
+            | "cdviewer.exe"
+            | "scrcpy.exe"
+            | "qtscrcpy.exe"
+    ) {
+        return true;
+    }
+    exe.starts_with("qemu-system-")
+        || exe.starts_with("oray")
+        || exe.starts_with("sunlogin")
+        || exe.starts_with("todesk")
 }
 
 #[cfg(windows)]
@@ -177,20 +312,28 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     if inputs.is_empty() {
         return Ok(());
     }
+    let expected = inputs.len() as u32;
     let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        )
+        SendInput(expected, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
     };
-    if sent < inputs.len() as u32 {
+    if sent == expected {
+        return Ok(());
+    }
+    // Only touch desktop attachment as a fallback for UAC / secure desktops.
+    if let Some(_desk) = attach_input_desktop() {
+        let retry = unsafe {
+            SendInput(expected, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+        };
+        if retry == expected {
+            return Ok(());
+        }
         return Err(format!(
-            "SendInput partial/failed ({sent}/{} events; possible UIPI elevation mismatch)",
-            inputs.len()
+            "SendInput partial/failed ({retry}/{expected} events; possible UIPI elevation mismatch)"
         ));
     }
-    Ok(())
+    Err(format!(
+        "SendInput partial/failed ({sent}/{expected} events; possible UIPI elevation mismatch)"
+    ))
 }
 
 #[cfg(windows)]
@@ -218,7 +361,6 @@ fn target_rect_for_mouse(req: &MouseReq) -> (i32, i32, i32, i32) {
 
 #[cfg(windows)]
 pub fn inject_mouse(req: &MouseReq) -> Result<(), String> {
-    let _desk = attach_input_desktop();
     let mut inputs = Vec::with_capacity(6);
     if req.action == "move_rel" {
         let dx = req.dx.round() as i32;
@@ -476,7 +618,6 @@ pub fn inject_key(req: &KeyReq) -> Result<(), String> {
     if vk == VK_PROCESSKEY || vk == VK_PACKET {
         return Ok(());
     }
-    let _desk = attach_input_desktop();
     let mut inputs = Vec::with_capacity(10);
 
     match req.action.as_str() {
@@ -529,9 +670,16 @@ pub fn inject_text(text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
-    let _desk = attach_input_desktop();
+    let (hkl, nested_remote) = foreground_env();
+    let caps_lock = is_key_toggled(VK_CAPITAL);
+    let mut l_shift = is_async_key_down(VK_LSHIFT);
+    let r_shift = is_async_key_down(VK_RSHIFT);
+    if !l_shift && !r_shift && is_async_key_down(VK_SHIFT) {
+        l_shift = true;
+    }
+
     let utf16: Vec<u16> = text.encode_utf16().collect();
-    let mut inputs = Vec::with_capacity(utf16.len() * 2);
+    let mut inputs = Vec::with_capacity(utf16.len() * 2 + 8);
     let mut i = 0;
     while i < utf16.len() {
         let unit = utf16[i];
@@ -555,6 +703,44 @@ pub fn inject_text(text: &str) -> Result<(), String> {
             inputs.push(make_hw_key(VK_TAB, "Tab", true));
             i += 1;
             continue;
+        }
+        if nested_remote && (0x20..=0x7E).contains(&unit) {
+            let res = unsafe { VkKeyScanExW(unit, hkl) };
+            let shift_state = ((res as u16) >> 8) & 0xFF;
+            if res != -1 && (shift_state & !1) == 0 {
+                let vk = (res as u16) & 0xFF;
+                let mut want_shift = (shift_state & 1) != 0;
+                if (0x41..=0x5A).contains(&vk) && caps_lock {
+                    want_shift = !want_shift;
+                }
+                let shift_held = l_shift || r_shift;
+                if want_shift && !shift_held {
+                    inputs.push(make_hw_key(VK_LSHIFT, "ShiftLeft", false));
+                    inputs.push(make_hw_key(vk, "", false));
+                    inputs.push(make_hw_key(vk, "", true));
+                    inputs.push(make_hw_key(VK_LSHIFT, "ShiftLeft", true));
+                } else if !want_shift && shift_held {
+                    let mut released = Vec::new();
+                    if l_shift {
+                        inputs.push(make_hw_key(VK_LSHIFT, "ShiftLeft", true));
+                        released.push(VK_LSHIFT);
+                    }
+                    if r_shift {
+                        inputs.push(make_hw_key(VK_RSHIFT, "ShiftRight", true));
+                        released.push(VK_RSHIFT);
+                    }
+                    inputs.push(make_hw_key(vk, "", false));
+                    inputs.push(make_hw_key(vk, "", true));
+                    for &m in released.iter().rev() {
+                        inputs.push(make_hw_key(m, "", false));
+                    }
+                } else {
+                    inputs.push(make_hw_key(vk, "", false));
+                    inputs.push(make_hw_key(vk, "", true));
+                }
+                i += 1;
+                continue;
+            }
         }
         inputs.push(make_key(0, unit, KEYEVENTF_UNICODE));
         inputs.push(make_key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));

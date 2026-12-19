@@ -508,15 +508,15 @@ impl DxgiCapturer {
 
             let last_present = u64::from_le_bytes(frame_info[0..8].try_into().unwrap());
             let accum_frames = u32::from_le_bytes(frame_info[16..20].try_into().unwrap());
-            if last_present == 0
-                && accum_frames == 0
-                && self.cached_w == out_w
-                && self.cached_h == out_h
-                && !self.cached_bgra.is_empty()
-            {
+            if last_present == 0 && accum_frames == 0 {
                 com_release(res);
                 let _ = release_frame(self.dupl);
-                return Ok((&self.cached_bgra, false));
+                if self.cached_w == out_w && self.cached_h == out_h && !self.cached_bgra.is_empty() {
+                    return Ok((&self.cached_bgra, false));
+                }
+                // Very first DXGI AcquireNextFrame has no desktop present yet (black texture);
+                // let caller fall back to GDI for frame 0 while keeping DXGI warm for frame 1+.
+                return Err("dxgi initial blank frame".into());
             }
 
             let qi: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =

@@ -577,6 +577,10 @@ export function RemoteCanvas({
       transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: btn });
       return;
     }
+    if (composingRef.current) {
+      composingRef.current = false;
+      if (imeRef.current) imeRef.current.value = '';
+    }
     updateImeAnchor(e.clientX, e.clientY);
     focusIme(false);
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
@@ -1228,7 +1232,16 @@ export function RemoteCanvas({
   );
 
   const handleImeKeyDown = (e) => {
-    if (!canControl || isImeEvent(e) || composingRef.current || isUnicodePacketEvent(e)) return;
+    if (!canControl || isImeEvent(e) || isUnicodePacketEvent(e)) return;
+    if (composingRef.current) {
+      // Self-heal if Windows IME dropped compositionend (e.g. Shift/Esc/click):
+      // during a live composition, Chromium sets isComposing/229 or populates value.
+      if (!e.isComposing && e.keyCode !== 229 && !imeRef.current?.value) {
+        composingRef.current = false;
+      } else {
+        return;
+      }
+    }
 
     const vk = eventToVk(e);
     const code = resolveEventCode(e, vk);
@@ -1341,6 +1354,39 @@ export function RemoteCanvas({
       }
     }
   };
+
+  const handleImeKeyDownRef = useRef(handleImeKeyDown);
+  handleImeKeyDownRef.current = handleImeKeyDown;
+  const handleImeKeyUpRef = useRef(handleImeKeyUp);
+  handleImeKeyUpRef.current = handleImeKeyUp;
+
+  // Rescue typing even if focus drifted onto a toolbar button, tab, or body.
+  useEffect(() => {
+    const onWinKeyDown = (e) => {
+      if (!isActiveTabRef.current || !canControlRef.current || isTouchRef.current || showTextBridgeRef.current) return;
+      if (document.pointerLockElement === canvasRef.current) return;
+      if (e.target === imeRef.current || e.target === canvasRef.current) return;
+      if (!canAutoFocusIme()) return;
+      focusIme(false);
+      if (!isImeEvent(e)) {
+        handleImeKeyDownRef.current?.(e);
+      }
+    };
+    const onWinKeyUp = (e) => {
+      if (!isActiveTabRef.current || !canControlRef.current || isTouchRef.current || showTextBridgeRef.current) return;
+      if (document.pointerLockElement === canvasRef.current) return;
+      if (e.target === imeRef.current || e.target === canvasRef.current) return;
+      if (pressedKeysRef.current.size === 0) return;
+      handleImeKeyUpRef.current?.(e);
+    };
+    window.addEventListener('keydown', onWinKeyDown);
+    window.addEventListener('keyup', onWinKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onWinKeyDown);
+      window.removeEventListener('keyup', onWinKeyUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const sendTextToHost = (e) => {
     e.preventDefault();
