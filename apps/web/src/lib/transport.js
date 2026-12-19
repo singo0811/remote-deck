@@ -649,7 +649,7 @@ export class RemoteTransport {
             this.handlers.onVideoDiscontinuity?.();
             if (frame.gap) {
               const now = performance.now();
-              if (now - lastGapKeyReqAt > 900) {
+              if (now - lastGapKeyReqAt > 2500) {
                 lastGapKeyReqAt = now;
                 this.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
               }

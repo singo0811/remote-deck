@@ -5,7 +5,7 @@ export const QUALITY_TIERS = [
     auto: true,
     fps: 30,
     scale: 1.0,
-    quality: 84,
+    quality: 90,
     targetKbps: 0,
     defaultMaxWidth: 0,
     bypassChannelCap: false,

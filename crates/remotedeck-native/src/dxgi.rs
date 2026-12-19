@@ -141,7 +141,7 @@ struct DxgiCapturer {
     cached_w: i32,
     cached_h: i32,
     cached_bgra: Vec<u8>,
-    x_map: Vec<usize>,
+    x_map: Vec<(usize, usize, u32)>,
     x_map_key: (usize, usize),
     disabled_until: Option<Instant>,
 }
@@ -363,7 +363,7 @@ impl DxgiCapturer {
         out_w: usize,
         out_h: usize,
         dst: &mut Vec<u8>,
-        x_map: &mut Vec<usize>,
+        x_map: &mut Vec<(usize, usize, u32)>,
         x_map_key: &mut (usize, usize),
     ) {
         let need = out_w * out_h * 4;
@@ -381,29 +381,56 @@ impl DxgiCapturer {
                     );
                 }
             } else {
+                // Fast fixed-point bilinear scaling (cached x table) so text
+                // stays crisp instead of losing thin strokes via nearest-neighbor.
                 if *x_map_key != (src_w, out_w) {
                     x_map.clear();
                     x_map.reserve(out_w);
-                    let x_step = ((src_w as u64) << 16) / (out_w as u64);
-                    let mut xf: u64 = 0;
-                    for _ in 0..out_w {
-                        x_map.push(((xf >> 16) as usize).min(src_w - 1) * 4);
-                        xf += x_step;
+                    let max_sx = (src_w - 1) as u64;
+                    for x in 0..out_w {
+                        let fx = if out_w > 1 {
+                            ((x as u64) * max_sx << 8) / ((out_w - 1) as u64)
+                        } else {
+                            0
+                        };
+                        let sx0 = (fx >> 8) as usize;
+                        let sx1 = (sx0 + 1).min(src_w - 1);
+                        let wx = (fx & 0xFF) as u32;
+                        x_map.push((sx0 * 4, sx1 * 4, wx));
                     }
                     *x_map_key = (src_w, out_w);
                 }
-                let y_step = ((src_h as u64) << 16) / (out_h as u64);
-                let mut yf: u64 = 0;
-                let dst_ptr = dst.as_mut_ptr() as *mut u32;
+                let max_sy = (src_h - 1) as u64;
+                let dst_ptr = dst.as_mut_ptr();
                 for y in 0..out_h {
-                    let sy = ((yf >> 16) as usize).min(src_h - 1);
-                    let srow = src.add(sy * row_pitch);
-                    let drow = dst_ptr.add(y * out_w);
-                    for (x, &sx_off) in x_map.iter().enumerate() {
-                        let px = *(srow.add(sx_off) as *const u32);
-                        *drow.add(x) = px;
+                    let fy = if out_h > 1 {
+                        ((y as u64) * max_sy << 8) / ((out_h - 1) as u64)
+                    } else {
+                        0
+                    };
+                    let sy0 = (fy >> 8) as usize;
+                    let sy1 = (sy0 + 1).min(src_h - 1);
+                    let wy = (fy & 0xFF) as u32;
+                    let iwy = 256 - wy;
+                    let row0 = src.add(sy0 * row_pitch);
+                    let row1 = src.add(sy1 * row_pitch);
+                    let mut d = dst_ptr.add(y * out_w * 4);
+                    for &(ox0, ox1, wx) in x_map.iter() {
+                        let iwx = 256 - wx;
+                        let w00 = iwx * iwy;
+                        let w10 = wx * iwy;
+                        let w01 = iwx * wy;
+                        let w11 = wx * wy;
+                        let p00 = row0.add(ox0);
+                        let p10 = row0.add(ox1);
+                        let p01 = row1.add(ox0);
+                        let p11 = row1.add(ox1);
+                        *d = (((*p00 as u32) * w00 + (*p10 as u32) * w10 + (*p01 as u32) * w01 + (*p11 as u32) * w11 + 32768) >> 16) as u8;
+                        *d.add(1) = (((*p00.add(1) as u32) * w00 + (*p10.add(1) as u32) * w10 + (*p01.add(1) as u32) * w01 + (*p11.add(1) as u32) * w11 + 32768) >> 16) as u8;
+                        *d.add(2) = (((*p00.add(2) as u32) * w00 + (*p10.add(2) as u32) * w10 + (*p01.add(2) as u32) * w01 + (*p11.add(2) as u32) * w11 + 32768) >> 16) as u8;
+                        *d.add(3) = 255;
+                        d = d.add(4);
                     }
-                    yf += y_step;
                 }
             }
         }

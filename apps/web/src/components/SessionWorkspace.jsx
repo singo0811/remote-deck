@@ -309,11 +309,7 @@ export function SessionWorkspace({
         setTelemetry(stats);
         onStateChange?.(tabId, { rttMs: stats.rttMs, channel: stats.channel });
       },
-      onChannelUpgrade: (channel) => {
-        if (channel === 'webrtc') notify('链路已升级为 WebRTC P2P');
-        else if (channel === 'relay') notify('P2P 波动，已平滑切回中继通道');
-        else notify(`链路已切换为 ${channel}`);
-      },
+      onChannelUpgrade: () => {},
       onVideoDiscontinuity: () => videoRef.current?.reset(),
       onAuthenticated: (authInfo, channel) => {
         setReconnectMsg('');
@@ -354,8 +350,10 @@ export function SessionWorkspace({
           return found && found.maxWidth > 0 ? found.maxWidth : 0;
         };
         const tierObj = QUALITY_TIER_MAP[normalizeQualityKey(qualityPresetRef.current)] || QUALITY_TIER_MAP.auto;
-        const fitWidth = viewModeRef.current === 'original' ? 0 : (viewportPhysicalRef.current.width || 0);
         const rKey = resolutionKeyRef.current;
+        const fitWidth = (rKey === 'fit_window' && viewModeRef.current !== 'original')
+          ? (viewportPhysicalRef.current.width || 0)
+          : 0;
         const reqMaxW = resolvedMaxWidth(rKey, fitWidth);
         const reqFps = targetFpsRef.current || tierObj.fps;
         const customKbps = customBitrateKbpsRef.current || 0;
@@ -850,16 +848,15 @@ export function SessionWorkspace({
     if (!vp) return;
     const prevW = viewportPhysicalRef.current.width;
     viewportPhysicalRef.current = { width: vp.physicalWidth || 0, height: vp.physicalHeight || 0 };
-    if (viewModeRef.current === 'original' && resolutionKeyRef.current !== 'fit_window') return;
+    // Keep full native stream crisp at any window size; only resend when user
+    // explicitly selected "适应窗口" transmission scaling.
+    if (resolutionKeyRef.current !== 'fit_window' || viewModeRef.current === 'original') return;
     if (Math.abs((vp.physicalWidth || 0) - prevW) >= 48 && transportRef.current) {
-      const payload = {
+      transportRef.current.sendJson({
         type: MSG.SCREEN_CONFIG,
-        clientMaxWidth: viewModeRef.current === 'original' ? 0 : (vp.physicalWidth || 0),
-      };
-      if (resolutionKeyRef.current === 'fit_window') {
-        payload.maxWidth = vp.physicalWidth || 0;
-      }
-      transportRef.current.sendJson(payload);
+        clientMaxWidth: vp.physicalWidth || 0,
+        maxWidth: vp.physicalWidth || 0,
+      });
     }
   }, []);
 
@@ -938,7 +935,9 @@ export function SessionWorkspace({
       armH264Watchdog();
     }
 
-    const vpWidth = viewModeRef.current === 'original' ? 0 : (viewportPhysicalRef.current.width || 0);
+    const vpWidth = (rKey === 'fit_window' && viewModeRef.current !== 'original')
+      ? (viewportPhysicalRef.current.width || 0)
+      : 0;
     const maxWidth = resolveMaxWidthForKey(rKey, vpWidth);
     const bypassCap = Boolean(
       tierObj.bypassChannelCap ||
@@ -1101,7 +1100,9 @@ export function SessionWorkspace({
           setViewMode(nextMode);
           transportRef.current?.sendJson({
             type: MSG.SCREEN_CONFIG,
-            clientMaxWidth: nextMode === 'original' ? 0 : (viewportPhysicalRef.current.width || 0),
+            clientMaxWidth: (resolutionKeyRef.current === 'fit_window' && nextMode !== 'original')
+              ? (viewportPhysicalRef.current.width || 0)
+              : 0,
           });
         }}
         qualityPreset={qualityPreset}

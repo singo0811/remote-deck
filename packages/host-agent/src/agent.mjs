@@ -207,7 +207,7 @@ const MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB backpressure limit
  * delay.
  */
 const VIDEO_LATENCY_BUDGET_BYTES = 768 * 1024;
-const VIDEO_RELAY_LATENCY_BUDGET_BYTES = 384 * 1024;
+const VIDEO_RELAY_LATENCY_BUDGET_BYTES = 1024 * 1024;
 
 /** Read a small JSON request body. */
 function readJsonBody(req, maxBytes = 1024 * 1024) {
@@ -2979,8 +2979,8 @@ export class HostAgent {
       const rtcVideo = h264 && session.videoTransport?.isOpen();
       const wanSocket = transport.channelName === 'tunnel' || transport.channelName === 'relay';
       const screenBudget = transport.channelName === 'lan'
-        ? 1024 * 1024
-        : (transport.channelName === 'webrtc' ? 768 * 1024 : 384 * 1024);
+        ? 1536 * 1024
+        : (transport.channelName === 'webrtc' ? 1024 * 1024 : 768 * 1024);
       if (h264 && !rtcVideo && !wanSocket) {
         if (buffered > VIDEO_LATENCY_BUDGET_BYTES) {
           h264Congested = true;
@@ -3014,7 +3014,7 @@ export class HostAgent {
         : (buffered > screenBudget * 0.75 || clientRttMs > 300);
       if (congested) {
         abrCongestTicks = (typeof abrCongestTicks === 'number' ? abrCongestTicks : 0) + 1;
-        if ((abrCongestTicks >= 2 || buffered > screenBudget) && abrLevel < 3) {
+        if ((abrCongestTicks >= 4 || buffered > screenBudget) && abrLevel < 3) {
           abrLevel += 1;
           abrCongestTicks = 0;
         }
