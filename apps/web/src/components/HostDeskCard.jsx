@@ -51,6 +51,7 @@ export function useHostDesk(desktopApi) {
   const [svcStatus, setSvcStatus] = useState(null);
   const [svcMsg, setSvcMsg] = useState('');
   const [copiedMsg, setCopiedMsg] = useState('');
+  const [natState, setNatState] = useState({ status: 'idle', latencyMs: null, symmetric: false, mappedAddr: '', error: '' });
   const prevTunnelRef = useRef('');
 
   useEffect(() => {
@@ -225,6 +226,36 @@ export function useHostDesk(desktopApi) {
     setTimeout(() => setSvcMsg(''), 4000);
   };
 
+  const runNatProbe = async () => {
+    setNatState({ status: 'probing', latencyMs: null, symmetric: false, mappedAddr: '', error: '' });
+    try {
+      let payload = null;
+      if (desktopApi?.probeNat) {
+        payload = await desktopApi.probeNat();
+      } else {
+        const res = await fetch('/api/host/nat-probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+        payload = await res.json();
+      }
+      if (!payload?.ok || !payload?.report) {
+        setNatState({ status: 'error', latencyMs: null, symmetric: false, mappedAddr: '', error: payload?.error || '探测暂不可用' });
+        return;
+      }
+      const results = Array.isArray(payload.report.results) ? payload.report.results : [];
+      const okItem = results.filter((r) => r && r.ok && typeof r.rttMs === 'number').sort((a, b) => a.rttMs - b.rttMs)[0] || results.find((r) => r && r.ok);
+      const mapped = okItem?.mappedAddr || '';
+      const rtt = typeof okItem?.rttMs === 'number' ? Math.round(okItem.rttMs) : null;
+      setNatState({
+        status: okItem ? 'ok' : 'error',
+        latencyMs: rtt,
+        symmetric: Boolean(payload.report.symmetricSuspected),
+        mappedAddr: mapped,
+        error: okItem ? '' : '未收到 STUN 响应',
+      });
+    } catch {
+      setNatState({ status: 'error', latencyMs: null, symmetric: false, mappedAddr: '', error: '网络探测失败' });
+    }
+  };
+
   return {
     hostStatus,
     showPin,
@@ -246,6 +277,8 @@ export function useHostDesk(desktopApi) {
     svcStatus,
     svcMsg,
     copiedMsg,
+    natState,
+    runNatProbe,
     flashMsg,
     copyText,
     handleTogglePerm,
@@ -267,6 +300,8 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
     setQrTarget,
     qrDataUrl,
     copiedMsg,
+    natState,
+    runNatProbe,
     flashMsg,
     copyText,
     meshShareUrl,
@@ -293,12 +328,20 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
 
   const isWanReady = Boolean(hostStatus.relayConnected || hostStatus.tunnelUrl || hostStatus.tsnet?.tailscaleIp);
   const netLabel = isWanReady ? '内外网就绪' : '局域网就绪';
+  const engineName = hostStatus.engine === 'rust' ? 'Rust DXGI' : hostStatus.engine === 'go' ? 'Go 兼容' : '旧版宿主';
+  const isStaleBackend = Boolean(
+    hostStatus.reusedHost &&
+    ((hostStatus.uiVersion && hostStatus.hostVersion && hostStatus.hostVersion !== hostStatus.uiVersion) || !hostStatus.engine),
+  );
+  const shareBundle = hostStatus.pin
+    ? `识别码: ${hostStatus.deviceId}\n临时密码: ${hostStatus.pin}`
+    : `识别码: ${hostStatus.deviceId}`;
 
   return (
     <section className="host-desk-card">
       <div className="host-head-row">
         <div className="host-name-edit">
-          <span className="status-dot ok" />
+          <span className={`status-dot ${isStaleBackend ? 'warn' : 'ok'}`} />
           {editingName ? (
             <form
               style={{ display: 'flex', gap: '4px', flex: 1 }}
@@ -311,7 +354,7 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
               <input
                 type="text"
                 className="input-control"
-                style={{ height: '26px', fontSize: '12.5px' }}
+                style={{ height: '28px', fontSize: '13px' }}
                 value={nameDraft}
                 onChange={(e) => setNameDraft(e.target.value)}
                 autoFocus
@@ -333,7 +376,13 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <span
+            className={`rd-engine-pill ${hostStatus.engine === 'rust' ? 'rust' : ''}`}
+            title={isStaleBackend ? '当前连接的是后台旧版宿主服务' : '当前本机原生采集引擎'}
+          >
+            {engineName}
+          </span>
           {hostStatus.elevated ? (
             <span className="badge-pill ok">管理员</span>
           ) : desktopApi.relaunchAdmin ? (
@@ -367,16 +416,23 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
         </div>
       </div>
 
-      <div>
+      {isStaleBackend && (
+        <div className="host-stale-alert">
+          <strong>后台服务仍是旧版{hostStatus.hostVersion ? ` ${hostStatus.hostVersion}` : ''}</strong>
+          <span>当前界面为 {hostStatus.uiVersion}，重启看护服务后才会切换至 Rust 引擎。</span>
+        </div>
+      )}
+
+      <div className="host-cred-group">
         <div className="host-field-label">
-          <span>你的设备 ID</span>
+          <span>本机识别码</span>
           {copiedMsg ? <span className="badge-pill ok">{copiedMsg}</span> : null}
         </div>
         <div className="host-id-box">
-          <span className="host-id-value mono">{formatGroupedId(hostStatus.deviceId)}</span>
+          <span className="host-id-value tabular-nums">{formatGroupedId(hostStatus.deviceId)}</span>
           <button
             type="button"
-            className="btn-secondary btn-xs"
+            className="btn-ghost"
             onClick={() => copyText(hostStatus.deviceId, '设备 ID')}
           >
             复制
@@ -384,30 +440,39 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
         </div>
       </div>
 
-      <div>
+      <div className="host-cred-group">
         <div className="host-field-label">
           <span>临时访问密码</span>
           <span>{hostStatus.autoRotatePin ? '断开自动换码' : modeLabel}</span>
         </div>
         <div className="host-pin-box">
-          <span className="host-pin-value mono">{showPin ? hostStatus.pin : '••••••••'}</span>
-          <div style={{ display: 'flex', gap: '3px' }}>
+          <span className="host-pin-value tabular-nums">{showPin ? hostStatus.pin : '••••••'}</span>
+          <div style={{ display: 'flex', gap: '2px' }}>
             <button type="button" className="btn-ghost" onClick={() => setShowPin((v) => !v)}>
               {showPin ? '隐藏' : '显示'}
             </button>
-            <button type="button" className="btn-ghost" onClick={() => copyText(hostStatus.pin, '访问密码')}>
-              复制
-            </button>
             <button type="button" className="btn-ghost" onClick={() => desktopApi.regeneratePin()}>
-              刷新
+              换码
             </button>
           </div>
         </div>
       </div>
 
+      <button
+        type="button"
+        className="host-share-btn"
+        onClick={() => copyText(shareBundle, '识别码与密码')}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="9" y="9" width="13" height="13" rx="2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </svg>
+        <span>一键复制连接信息</span>
+      </button>
+
       <div className="host-perm-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
-          <span className="muted">固定密码 (无人值守)</span>
+          <span className="muted">固定密码（无人值守）</span>
           <button
             type="button"
             className="btn-ghost"
@@ -445,7 +510,7 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
         onClick={() => onOpenSettings?.('network')}
         title="点击查看网络状态与高级配置"
       >
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
           <span className={`status-dot ${isWanReady ? 'ok' : 'warn'}`} />
           <span>{netLabel}</span>
         </span>
@@ -467,9 +532,31 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
             )}
           </span>
         ) : (
-          <span>连接状态</span>
+          <button
+            type="button"
+            className="nat-probe-inline-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              void runNatProbe();
+            }}
+            disabled={natState?.status === 'probing'}
+          >
+            {natState?.status === 'probing' ? '探测中...' : '网络探测'}
+          </button>
         )}
       </div>
+
+      {natState?.status === 'ok' && (
+        <div className={`nat-result-bar ${natState.symmetric ? 'warn' : 'ok'}`}>
+          <span>{natState.symmetric ? '对称 NAT，跨网将自动走中继' : '直连条件良好'}</span>
+          {natState.latencyMs != null && <span className="tabular-nums">{natState.latencyMs} ms</span>}
+        </div>
+      )}
+      {natState?.status === 'error' && (
+        <div className="nat-result-bar warn">
+          <span>{natState.error || '探测失败'}</span>
+        </div>
+      )}
 
       {pwModalOpen && (
         <div className="modal-backdrop" onClick={() => setPwModalOpen(false)}>

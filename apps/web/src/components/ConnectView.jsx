@@ -582,14 +582,33 @@ export function ConnectView({
             <div className="home-main">
               <form className="connect-panel" onSubmit={(e) => handleSubmitConnect(e, defaultLaunchTab)}>
                 <div className="connect-panel-head">
-                  <span className="connect-panel-title">快速连接远程设备</span>
-                  <span className="connect-panel-sub">支持识别码、局域网/组网地址或直接粘贴连接链接</span>
+                  <div>
+                    <h1 className="connect-panel-title">远程连接</h1>
+                    <p className="connect-panel-sub">输入识别码、局域网或组网地址，也可直接粘贴分享链接</p>
+                  </div>
+                  {desktopApi?.probeNat && (
+                    <button
+                      type="button"
+                      className={`nat-probe-pill ${hostState.natState?.status === 'ok' ? (hostState.natState.symmetric ? 'warn' : 'ok') : ''}`}
+                      onClick={() => void hostState.runNatProbe()}
+                      disabled={hostState.natState?.status === 'probing'}
+                    >
+                      <span className={`status-dot ${hostState.natState?.status === 'ok' ? (hostState.natState.symmetric ? 'warn' : 'ok') : ''}`} />
+                      <span>
+                        {hostState.natState?.status === 'probing'
+                          ? '正在探测网络...'
+                          : hostState.natState?.status === 'ok'
+                            ? `${hostState.natState.symmetric ? '对称 NAT / 走中继' : '直连良好'}${hostState.natState.latencyMs != null ? ` ${hostState.natState.latencyMs} ms` : ''}`
+                            : '探测网络质量'}
+                      </span>
+                    </button>
+                  )}
                 </div>
                 <div className="connect-row">
                   <input
                     ref={connectInputRef}
                     type="text"
-                    className="input-control mono"
+                    className="input-control connect-hero-input tabular-nums"
                     value={deviceId}
                     onChange={(e) => {
                       const v = e.target.value;
@@ -606,20 +625,21 @@ export function ConnectView({
                           };
                           setDeviceId(norm);
                           if (p) setPin(p.toUpperCase());
+                          flashNotice(p ? '已自动识别链接中的识别码和密码' : '已自动识别链接中的识别码');
                           return;
                         } catch {}
                       }
                       pastedHintsRef.current = null;
                       setDeviceId(looksLikeAddress(v) ? v.trim() : v.toUpperCase());
                     }}
-                    placeholder="输入对方识别码 (如 RD-1234-5678)"
+                    placeholder="识别码（如 RD-1234-5678）或 IP 地址"
                   />
 
                   <div className="pin-input-wrap">
                     <input
                       type={showPinInput ? 'text' : 'password'}
-                      className="input-control mono"
-                      style={{ paddingRight: '32px' }}
+                      className="input-control connect-hero-input tabular-nums"
+                      style={{ paddingRight: '38px' }}
                       value={pin}
                       onChange={(e) => setPin(e.target.value)}
                       placeholder="临时或固定密码"
@@ -630,21 +650,20 @@ export function ConnectView({
                       aria-label="切换密码显示"
                       onClick={() => setShowPinInput((v) => !v)}
                     >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                         <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
                         <circle cx="12" cy="12" r="3" />
                       </svg>
                     </button>
                   </div>
 
-                  <button type="submit" className="btn-primary">
-                    立即连接
+                  <button type="submit" className="btn-primary connect-hero-btn">
+                    连接
                   </button>
                 </div>
 
                 <div className="connect-subrow">
-                  <div className="connect-quick-modes">
-                    <span className="muted" style={{ marginRight: '4px' }}>直达模式:</span>
+                  <div className="seg-switch" role="tablist" aria-label="默认打开方式">
                     {[
                       ['screen', '桌面控制'],
                       ['files', '文件传输'],
@@ -653,7 +672,7 @@ export function ConnectView({
                       <button
                         key={k}
                         type="button"
-                        className={`tag-chip ${defaultLaunchTab === k ? 'active' : ''}`}
+                        className={`seg-btn ${defaultLaunchTab === k ? 'active' : ''}`}
                         onClick={() => setDefaultLaunchTab(k)}
                       >
                         {lbl}

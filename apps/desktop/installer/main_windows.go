@@ -571,14 +571,22 @@ func pickFallbackDestDir(baseDir string) string {
 	return fmt.Sprintf("%s-%d", cleanBase, time.Now().Unix())
 }
 
+func isUserLocalRemoteDeckPath(appPath string) bool {
+	low := strings.ToLower(filepath.Clean(strings.TrimSpace(appPath)))
+	return strings.Contains(low, `\appdata\local\programs\remotedeck`)
+}
+
 func isSystemBootConfig(doc map[string]any) bool {
 	if doc == nil {
 		return false
 	}
-	if sys, _ := doc["systemSession"].(bool); sys {
+	if appPath, _ := doc["appPath"].(string); strings.Contains(strings.ToLower(appPath), `\program files\`) {
 		return true
 	}
-	if appPath, _ := doc["appPath"].(string); strings.Contains(strings.ToLower(appPath), `\program files\`) {
+	if appPath, _ := doc["appPath"].(string); isUserLocalRemoteDeckPath(appPath) {
+		return false
+	}
+	if sys, _ := doc["systemSession"].(bool); sys {
 		return true
 	}
 	if argsRaw, ok := doc["args"].([]any); ok {
@@ -820,6 +828,7 @@ func runInstall(opts installOpts, onProgress func(pct int, msg string)) error {
 		_ = runHidden("taskkill", "/IM", "remote-deck-svc.exe", "/T", "/F")
 		_ = runHidden("taskkill", "/IM", "RemoteDeck.exe", "/T", "/F")
 		_ = runHidden("taskkill", "/IM", "remote-native.exe", "/T", "/F")
+		_ = runHidden("taskkill", "/IM", "remote-native-rs.exe", "/T", "/F")
 		_ = runHidden("taskkill", "/IM", "remote-tsnet.exe", "/T", "/F")
 		_ = runHidden("taskkill", "/IM", "cloudflared.exe", "/T", "/F")
 		time.Sleep(500 * time.Millisecond)

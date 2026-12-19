@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('remoteDeckDesktop', {
   setPermanentPassword: (payload) => ipcRenderer.invoke('rd:set-permanent-password', payload),
   setDeviceName: (name) => ipcRenderer.invoke('rd:set-device-name', name),
   setPrivacy: (enabled) => ipcRenderer.invoke('rd:set-privacy', enabled),
+  probeNat: () => ipcRenderer.invoke('rd:probe-nat'),
   relaunchAdmin: () => ipcRenderer.invoke('rd:relaunch-admin'),
   relaunchSafeGpu: () => ipcRenderer.invoke('rd:relaunch-safe-gpu'),
   setQuickTunnel: (enabled) => ipcRenderer.invoke('rd:set-quick-tunnel', enabled),

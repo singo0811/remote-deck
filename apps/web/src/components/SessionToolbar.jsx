@@ -673,7 +673,7 @@ export function SessionToolbar({
           className={`rd-engine-pill ${(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'rust' : ''}`}
           title="远端原生采集引擎"
         >
-          {(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'Rust' : 'Go'}
+          {(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'Rust DXGI' : 'Go'}
         </span>
       )}
 

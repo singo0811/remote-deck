@@ -1,7 +1,7 @@
 import electron from 'electron';
 const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, Notification, powerSaveBlocker, screen, shell } = electron;
 import crypto from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -268,7 +268,8 @@ function syncPowerSaveBlocker(activeCount) {
 
 /** Status of the host this window drives: ours, or the one already on the port. */
 function currentStatus() {
-  return agent?.getHostStatus() || reusedHostStatus || null;
+  const st = agent?.getHostStatus() || reusedHostStatus || null;
+  return st ? { ...st, uiVersion: appVersion } : null;
 }
 
 /** Ask the host that owns the LAN port to perform an action for this window. */
@@ -1455,6 +1456,32 @@ function registerIpc() {
   ipcMain.handle('rd:disconnect-all-sessions', async () => {
     if (!agent && reusedHostStatus) return await callReusedHost('disconnect-all');
     return agent ? agent.disconnectAllSessions() : { ok: false, disconnected: 0 };
+  });
+  ipcMain.handle('rd:probe-nat', async () => {
+    const exeName = process.platform === 'win32' ? 'remotedeck-stun.exe' : 'remotedeck-stun';
+    const candidates = [
+      path.resolve(__dirname, '../../../node_modules/@remote-deck/host-agent/bin', exeName),
+      process.resourcesPath ? path.join(process.resourcesPath, 'app/node_modules/@remote-deck/host-agent/bin', exeName) : '',
+      path.resolve(__dirname, '../../../packages/host-agent/bin', exeName),
+    ].filter(Boolean);
+    const stunBin = candidates.find((p) => existsSync(p));
+    if (!stunBin) {
+      return { ok: false, error: '未找到 STUN 探测组件' };
+    }
+    return await new Promise((resolve) => {
+      execFile(stunBin, ['--timeout-ms', '1500'], { timeout: 6000 }, (err, stdout) => {
+        if (err) {
+          resolve({ ok: false, error: err.message || '网络探测超时' });
+          return;
+        }
+        try {
+          const report = JSON.parse(String(stdout || '{}').trim());
+          resolve({ ok: true, report });
+        } catch {
+          resolve({ ok: false, error: '探测结果解析失败' });
+        }
+      });
+    });
   });
   ipcMain.handle('rd:show-main-window', () => {
     showMainWindow();

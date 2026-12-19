@@ -45,6 +45,16 @@ import {
 } from './phone-bridge.mjs';
 import { NativeBridge, resolveStunBinaryPath } from './native-bridge.mjs';
 import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HOST_AGENT_VERSION = (() => {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');
+    return String(JSON.parse(fsSync.readFileSync(pkgPath, 'utf8')).version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+})();
 import { FileService } from './file-service.mjs';
 import { QuickTunnel } from './tunnel.mjs';
 import { TsnetBridge } from './tsnet-bridge.mjs';
@@ -810,6 +820,8 @@ export class HostAgent {
       displays: this.displays,
       permissions: { ...this.permissions },
       elevated: this.elevated,
+      engine: this.nativeEngine || 'go',
+      hostVersion: HOST_AGENT_VERSION,
       privacyEnabled: this.privacyEnabled,
       requireApproval: this.requireApproval,
       autoRotatePin: this.autoRotatePin,
@@ -1523,6 +1535,8 @@ export class HostAgent {
             deviceId: this.deviceId,
             deviceName: this.deviceName,
             platform: process.platform,
+            engine: this.nativeEngine || 'go',
+            hostVersion: HOST_AGENT_VERSION,
             permissions: this.permissions,
             displays: this.displays,
             lanEndpoints: this.getLanEndpoints(),
