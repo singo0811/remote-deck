@@ -1,4 +1,4 @@
-const THEME_STORAGE_KEY = 'remotedeck.theme.v1';
+const THEME_STORAGE_KEY = 'remotedeck.theme.v2';
 
 export function getThemeMode() {
   try {

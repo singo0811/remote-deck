@@ -327,7 +327,7 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
         : '允许双密码';
 
   const isWanReady = Boolean(hostStatus.relayConnected || hostStatus.tunnelUrl || hostStatus.tsnet?.tailscaleIp);
-  const netLabel = isWanReady ? '内外网就绪' : '局域网就绪';
+  const netLabel = isWanReady ? '在线，随时可被连接' : '局域网在线';
   const engineName = hostStatus.engine === 'rust' ? 'Rust DXGI' : hostStatus.engine === 'go' ? 'Go 兼容' : '旧版宿主';
   const isStaleBackend = Boolean(
     hostStatus.reusedHost &&
@@ -508,7 +508,7 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
       <div
         className="host-status-strip"
         onClick={() => onOpenSettings?.('network')}
-        title="点击查看网络状态与高级配置"
+        title="点击查看设置"
       >
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
           <span className={`status-dot ${isWanReady ? 'ok' : 'warn'}`} />
@@ -532,31 +532,9 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
             )}
           </span>
         ) : (
-          <button
-            type="button"
-            className="nat-probe-inline-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              void runNatProbe();
-            }}
-            disabled={natState?.status === 'probing'}
-          >
-            {natState?.status === 'probing' ? '探测中...' : '网络探测'}
-          </button>
+          <span style={{ fontSize: '11.5px', opacity: 0.7 }}>设置</span>
         )}
       </div>
-
-      {natState?.status === 'ok' && (
-        <div className={`nat-result-bar ${natState.symmetric ? 'warn' : 'ok'}`}>
-          <span>{natState.symmetric ? '对称 NAT，跨网将自动走中继' : '直连条件良好'}</span>
-          {natState.latencyMs != null && <span className="tabular-nums">{natState.latencyMs} ms</span>}
-        </div>
-      )}
-      {natState?.status === 'error' && (
-        <div className="nat-result-bar warn">
-          <span>{natState.error || '探测失败'}</span>
-        </div>
-      )}
 
       {pwModalOpen && (
         <div className="modal-backdrop" onClick={() => setPwModalOpen(false)}>

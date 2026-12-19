@@ -592,25 +592,8 @@ export function ConnectView({
                 <div className="connect-panel-head">
                   <div>
                     <h1 className="connect-panel-title">远程连接</h1>
-                    <p className="connect-panel-sub">输入识别码、局域网或组网地址，也可直接粘贴分享链接</p>
+                    <p className="connect-panel-sub">输入对方识别码和密码即可连接</p>
                   </div>
-                  {desktopApi?.probeNat && (
-                    <button
-                      type="button"
-                      className={`nat-probe-pill ${hostState.natState?.status === 'ok' ? (hostState.natState.symmetric ? 'warn' : 'ok') : ''}`}
-                      onClick={() => void hostState.runNatProbe()}
-                      disabled={hostState.natState?.status === 'probing'}
-                    >
-                      <span className={`status-dot ${hostState.natState?.status === 'ok' ? (hostState.natState.symmetric ? 'warn' : 'ok') : ''}`} />
-                      <span>
-                        {hostState.natState?.status === 'probing'
-                          ? '正在探测网络...'
-                          : hostState.natState?.status === 'ok'
-                            ? `${hostState.natState.symmetric ? '对称 NAT / 走中继' : '直连良好'}${hostState.natState.latencyMs != null ? ` ${hostState.natState.latencyMs} ms` : ''}`
-                            : '探测网络质量'}
-                      </span>
-                    </button>
-                  )}
                 </div>
                 <div className="connect-row">
                   <input
