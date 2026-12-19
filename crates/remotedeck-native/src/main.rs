@@ -219,6 +219,7 @@ fn main() {
                         codec,
                         req.target_kbps,
                         req.chroma444,
+                        false,
                     ) {
                         emit_json(&serde_json::json!({
                             "op": "video_error",

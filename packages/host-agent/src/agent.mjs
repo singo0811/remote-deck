@@ -2504,6 +2504,8 @@ export class HostAgent {
     };
     const ownedPtys = new Set();
     const ownedUploads = new Set();
+    const heldKeys = new Map();
+    const heldButtons = new Set();
     let authTimer = null;
 
     const clearStreamTimer = () => {
@@ -2590,6 +2592,28 @@ export class HostAgent {
           this.files.closeUpload(tid);
         }
         ownedUploads.clear();
+        // Release any held mouse buttons or keys so disconnects never leave stuck input.
+        if (heldButtons.size > 0) {
+          for (const btn of heldButtons) {
+            try { void this.native.injectMouse({ action: 'up', x: -1, y: -1, button: btn }, false); } catch {}
+          }
+          heldButtons.clear();
+        }
+        if (heldKeys.size > 0) {
+          const nonMods = [];
+          const mods = [];
+          for (const entry of heldKeys.values()) {
+            const isMod = entry.vk === 0x10 || entry.vk === 0x11 || entry.vk === 0x12
+              || entry.vk === 0x5B || entry.vk === 0x5C
+              || (entry.vk >= 0xA0 && entry.vk <= 0xA5);
+            if (isMod) mods.push(entry);
+            else nonMods.push(entry);
+          }
+          for (const entry of [...nonMods, ...mods]) {
+            try { this.native.injectKey({ action: 'up', vk: entry.vk, code: entry.code || '' }); } catch {}
+          }
+          heldKeys.clear();
+        }
         if (!this.sessions.has(session)) return;
         const wasAuthed = authenticated;
         this.sessions.delete(session);
@@ -2995,7 +3019,11 @@ export class HostAgent {
         ? 1536 * 1024
         : (transport.channelName === 'webrtc' ? 1024 * 1024 : 768 * 1024);
       if (h264 && !rtcVideo && !wanSocket) {
-        if (buffered > VIDEO_LATENCY_BUDGET_BYTES) {
+        const dynBudget = Math.max(
+          VIDEO_LATENCY_BUDGET_BYTES,
+          Math.min(4 * 1024 * 1024, Math.round(((streamConfig.targetKbps || 10000) * 1000) / 8 * 0.25)),
+        );
+        if (buffered > dynBudget) {
           h264Congested = true;
           scheduleNextFrame(16);
           return;
@@ -3092,7 +3120,7 @@ export class HostAgent {
               cursorX: meta.cursorX,
               cursorY: meta.cursorY,
               cursorShape: meta.cursorShape || undefined,
-              format: meta.format || 'png',
+              format: meta.format || (jpeg[0] === 0x89 && jpeg[1] === 0x50 ? 'png' : 'jpeg'),
               refined: true,
               ts: Date.now(),
             }, jpeg));
@@ -3607,10 +3635,13 @@ export class HostAgent {
             dx: msg.dx ?? 0,
             dy: msg.dy ?? 0,
             button: msg.button || 'left',
+            deltaX: msg.deltaX ?? 0,
             deltaY: msg.deltaY ?? msg.delta ?? 0,
             displayId: msg.displayId ?? streamConfig.displayId,
             windowId: Number.isFinite(msg.windowId) ? Math.max(0, Math.round(msg.windowId)) : (streamConfig.windowId || 0),
           };
+          if (msg.action === 'down') heldButtons.add(request.button);
+          else if (msg.action === 'up') heldButtons.delete(request.button);
           try {
             await this.native.injectMouse(request, acknowledge);
             if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
@@ -3625,10 +3656,16 @@ export class HostAgent {
         case MSG.INPUT_KEY: {
           if (!this.permissions.control) return;
           try {
+            const keyAction = msg.action || 'tap';
+            const keyVk = Number(msg.vk || 0);
+            const keyCode = msg.code || '';
+            const keyId = keyCode || String(keyVk);
+            if (keyAction === 'down' && keyVk > 0) heldKeys.set(keyId, { vk: keyVk, code: keyCode });
+            else if (keyAction === 'up') heldKeys.delete(keyId);
             this.native.injectKey({
-              action: msg.action || 'tap',
-              vk: Number(msg.vk || 0),
-              code: msg.code || '',
+              action: keyAction,
+              vk: keyVk,
+              code: keyCode,
               mods: msg.mods || {
                 ctrl: Boolean(msg.ctrl),
                 alt: Boolean(msg.alt),

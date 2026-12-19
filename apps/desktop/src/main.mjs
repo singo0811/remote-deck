@@ -2017,6 +2017,10 @@ if (gotLock) {
     },
   });
 
+  // Keep page zoom locked at 100% so remote canvas pixels stay aligned to physical DPR.
+  mainWindow.webContents.setZoomFactor(1);
+  mainWindow.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
+
   mainWindow.on('maximize', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('rd:win-maximized', true);

@@ -110,9 +110,11 @@ fn test_encoder(encoder: &str, muxer: &str, extra: &[&str]) -> bool {
 pub struct ProbedEncoders {
     pub caps: VideoCapabilities,
     pub h264_nvenc: bool,
+    pub h264_nvenc_444: bool,
     pub h264_qsv: bool,
     pub h264_amf: bool,
     pub hevc_nvenc: bool,
+    pub hevc_nvenc_444: bool,
     pub hevc_qsv: bool,
     pub hevc_amf: bool,
     pub av1_nvenc: bool,
@@ -128,9 +130,11 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
             return ProbedEncoders {
                 caps: VideoCapabilities::default(),
                 h264_nvenc: false,
+                h264_nvenc_444: false,
                 h264_qsv: false,
                 h264_amf: false,
                 hevc_nvenc: false,
+                hevc_nvenc_444: false,
                 hevc_qsv: false,
                 hevc_amf: false,
                 av1_nvenc: false,
@@ -138,9 +142,11 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
                 av1_amf: false,
             };
         }
-        let h264_nvenc = test_encoder("h264_nvenc", "h264", &["-preset", "p2", "-tune", "ull", "-zerolatency", "1", "-pix_fmt", "yuv420p"]);
-        let hevc_nvenc = test_encoder("hevc_nvenc", "hevc", &["-preset", "p2", "-tune", "ull", "-zerolatency", "1", "-pix_fmt", "yuv420p"]);
-        let av1_nvenc = test_encoder("av1_nvenc", "ivf", &["-preset", "p2", "-tune", "ull", "-pix_fmt", "yuv420p"]);
+        let h264_nvenc = test_encoder("h264_nvenc", "h264", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-pix_fmt", "yuv420p"]);
+        let h264_nvenc_444 = h264_nvenc && test_encoder("h264_nvenc", "h264", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-profile:v", "high444p", "-pix_fmt", "yuv444p"]);
+        let hevc_nvenc = test_encoder("hevc_nvenc", "hevc", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-pix_fmt", "yuv420p"]);
+        let hevc_nvenc_444 = hevc_nvenc && test_encoder("hevc_nvenc", "hevc", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-profile:v", "rext", "-pix_fmt", "yuv444p"]);
+        let av1_nvenc = test_encoder("av1_nvenc", "ivf", &["-preset", "p4", "-tune", "ull", "-pix_fmt", "yuv420p"]);
         let h264_qsv = !h264_nvenc && test_encoder("h264_qsv", "h264", &["-preset", "faster", "-look_ahead", "0"]);
         let hevc_qsv = !hevc_nvenc && test_encoder("hevc_qsv", "hevc", &["-preset", "faster", "-look_ahead", "0"]);
         let av1_qsv = !av1_nvenc && test_encoder("av1_qsv", "ivf", &["-preset", "faster"]);
@@ -171,7 +177,7 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
         let h264 = h264_nvenc || h264_qsv || h264_amf || libx264;
         let hevc = hevc_nvenc || hevc_qsv || hevc_amf || libx265;
         let av1 = av1_nvenc || av1_qsv || av1_amf;
-        let chroma444 = h264_nvenc || hevc_nvenc || libx264 || libx265;
+        let chroma444 = h264_nvenc_444 || hevc_nvenc_444 || libx264 || libx265;
 
         ProbedEncoders {
             caps: VideoCapabilities {
@@ -182,9 +188,11 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
                 encoders,
             },
             h264_nvenc,
+            h264_nvenc_444,
             h264_qsv,
             h264_amf,
             hevc_nvenc,
+            hevc_nvenc_444,
             hevc_qsv,
             hevc_amf,
             av1_nvenc,
@@ -266,24 +274,32 @@ fn select_encoder_args(
     chroma444: bool,
 ) -> (String, &'static str, Vec<String>) {
     let p = probed_encoders();
-    let max_kbps = ((kbps as f32) * 1.4).round() as i32;
-    let buf_kbps = ((kbps as f32) * 0.5).round().max(1000.0) as i32;
-    let gop = fps.max(15).to_string();
+    let max_kbps = ((kbps as f32) * 1.5).round() as i32;
+    let buf_kbps = ((kbps as f32) * 3.0).round().max(2000.0) as i32;
+    let gop = (fps * 2).clamp(40, 120).to_string();
+    let bt709_args = || -> Vec<String> {
+        vec![
+            "-vf".into(),
+            "scale=out_color_matrix=bt709:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int".into(),
+            "-color_range".into(), "pc".into(),
+            "-colorspace".into(), "bt709".into(),
+            "-color_primaries".into(), "bt709".into(),
+            "-color_trc".into(), "bt709".into(),
+        ]
+    };
 
     if codec == "av1" && (p.av1_nvenc || p.av1_qsv || p.av1_amf) {
         if p.av1_nvenc {
-            return (
-                "av1_nvenc".into(),
-                "ivf",
-                vec![
-                    "-c:v".into(), "av1_nvenc".into(), "-preset".into(), "p2".into(),
-                    "-tune".into(), "ull".into(), "-bf".into(), "0".into(),
-                    "-rc-lookahead".into(), "0".into(), "-rc".into(), "vbr".into(),
-                    "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
-                    "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
-                    "-pix_fmt".into(), "yuv420p".into(), "-g".into(), gop,
-                ],
-            );
+            let mut args = bt709_args();
+            args.extend([
+                "-c:v".into(), "av1_nvenc".into(), "-preset".into(), "p4".into(),
+                "-tune".into(), "ull".into(), "-bf".into(), "0".into(),
+                "-rc-lookahead".into(), "0".into(), "-rc".into(), "vbr".into(),
+                "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
+                "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
+                "-pix_fmt".into(), "yuv420p".into(), "-g".into(), gop,
+            ]);
+            return ("av1_nvenc".into(), "ivf", args);
         }
         if p.av1_amf {
             return (
@@ -309,22 +325,21 @@ fn select_encoder_args(
 
     if codec == "hevc" {
         if p.hevc_nvenc {
-            let (profile, pix) = if chroma444 { ("rext", "yuv444p") } else { ("main", "yuv420p") };
-            return (
-                "hevc_nvenc".into(),
-                "hevc",
-                vec![
-                    "-c:v".into(), "hevc_nvenc".into(), "-preset".into(), "p2".into(),
-                    "-tune".into(), "ull".into(), "-zerolatency".into(), "1".into(),
-                    "-bf".into(), "0".into(), "-rc-lookahead".into(), "0".into(),
-                    "-no-scenecut".into(), "1".into(), "-forced-idr".into(), "1".into(),
-                    "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
-                    "-profile:v".into(), profile.into(), "-rc".into(), "vbr".into(),
-                    "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
-                    "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
-                    "-pix_fmt".into(), pix.into(), "-g".into(), gop,
-                ],
-            );
+            let use_444 = chroma444 && p.hevc_nvenc_444;
+            let (profile, pix) = if use_444 { ("rext", "yuv444p") } else { ("main", "yuv420p") };
+            let mut args = bt709_args();
+            args.extend([
+                "-c:v".into(), "hevc_nvenc".into(), "-preset".into(), "p4".into(),
+                "-tune".into(), "ull".into(), "-zerolatency".into(), "1".into(),
+                "-bf".into(), "0".into(), "-rc-lookahead".into(), "0".into(),
+                "-no-scenecut".into(), "1".into(), "-forced-idr".into(), "1".into(),
+                "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
+                "-profile:v".into(), profile.into(), "-rc".into(), "vbr".into(),
+                "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
+                "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
+                "-pix_fmt".into(), pix.into(), "-g".into(), gop,
+            ]);
+            return ("hevc_nvenc".into(), "hevc", args);
         }
         if p.hevc_qsv {
             return (
@@ -366,22 +381,21 @@ fn select_encoder_args(
 
     // Default: H.264 ultra-low-latency
     if p.h264_nvenc {
-        let (profile, pix) = if chroma444 { ("high444p", "yuv444p") } else { ("high", "yuv420p") };
-        return (
-            "h264_nvenc".into(),
-            "h264",
-            vec![
-                "-c:v".into(), "h264_nvenc".into(), "-preset".into(), "p2".into(),
-                "-tune".into(), "ull".into(), "-zerolatency".into(), "1".into(),
-                "-bf".into(), "0".into(), "-rc-lookahead".into(), "0".into(),
-                "-no-scenecut".into(), "1".into(), "-forced-idr".into(), "1".into(),
-                "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
-                "-profile:v".into(), profile.into(), "-rc".into(), "vbr".into(),
-                "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
-                "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
-                "-pix_fmt".into(), pix.into(), "-g".into(), gop,
-            ],
-        );
+        let use_444 = chroma444 && p.h264_nvenc_444;
+        let (profile, pix) = if use_444 { ("high444p", "yuv444p") } else { ("high", "yuv420p") };
+        let mut args = bt709_args();
+        args.extend([
+            "-c:v".into(), "h264_nvenc".into(), "-preset".into(), "p4".into(),
+            "-tune".into(), "ull".into(), "-zerolatency".into(), "1".into(),
+            "-bf".into(), "0".into(), "-rc-lookahead".into(), "0".into(),
+            "-no-scenecut".into(), "1".into(), "-forced-idr".into(), "1".into(),
+            "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
+            "-profile:v".into(), profile.into(), "-rc".into(), "vbr".into(),
+            "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
+            "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
+            "-pix_fmt".into(), pix.into(), "-g".into(), gop,
+        ]);
+        return ("h264_nvenc".into(), "h264", args);
     }
     if p.h264_qsv {
         return (
@@ -411,16 +425,20 @@ fn select_encoder_args(
     (
         "libx264".into(),
         "h264",
-        vec![
-            "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(),
-            "-tune".into(), "zerolatency".into(),
-            "-profile:v".into(), if chroma444 { "high444" } else { "high" }.into(),
-            "-crf".into(), crf.to_string(),
-            "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
-            "-pix_fmt".into(), if chroma444 { "yuv444p" } else { "yuv420p" }.into(),
-            "-g".into(), gop,
-            "-x264-params".into(), "repeat-headers=1:scenecut=0:bframes=0:rc-lookahead=0:aq-mode=2:slice-max-size=65000".into(),
-        ],
+        {
+            let mut args = bt709_args();
+            args.extend([
+                "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(),
+                "-tune".into(), "zerolatency".into(),
+                "-profile:v".into(), if chroma444 { "high444" } else { "high" }.into(),
+                "-crf".into(), crf.to_string(),
+                "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
+                "-pix_fmt".into(), if chroma444 { "yuv444p" } else { "yuv420p" }.into(),
+                "-g".into(), gop,
+                "-x264-params".into(), "repeat-headers=1:scenecut=0:bframes=0:rc-lookahead=0:aq-mode=2:slice-max-size=65000".into(),
+            ]);
+            args
+        },
     )
 }
 
@@ -755,6 +773,7 @@ pub fn start_video_encoder_if_needed(
     codec: &str,
     target_kbps: i32,
     chroma444: bool,
+    force_key: bool,
 ) -> Result<String, String> {
     let w = width & !1;
     let h = height & !1;
@@ -773,7 +792,8 @@ pub fn start_video_encoder_if_needed(
     let (prev_w, prev_h, prev_k) = {
         let guard = encoder_slot().lock().map_err(|_| "encoder lock poisoned".to_string())?;
         if let Some(enc) = guard.as_ref() {
-            if VIDEO_RUNNING.load(Ordering::Relaxed)
+            if !force_key
+                && VIDEO_RUNNING.load(Ordering::Relaxed)
                 && enc.width == w
                 && enc.height == h
                 && enc.fps == norm_fps

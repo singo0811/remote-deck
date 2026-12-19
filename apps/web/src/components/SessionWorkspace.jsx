@@ -852,11 +852,13 @@ export function SessionWorkspace({
   const handleViewportSize = useCallback((vp) => {
     if (!vp) return;
     const prevW = viewportPhysicalRef.current.width;
+    const prevH = viewportPhysicalRef.current.height;
     viewportPhysicalRef.current = { width: vp.physicalWidth || 0, height: vp.physicalHeight || 0 };
     // Keep full native stream crisp at any window size; only resend when user
     // explicitly selected "适应窗口" transmission scaling.
     if (resolutionKeyRef.current !== 'fit_window' || viewModeRef.current === 'original') return;
-    if (Math.abs((vp.physicalWidth || 0) - prevW) >= 48 && transportRef.current) {
+    if (Math.abs((vp.physicalWidth || 0) - prevW) >= 48 || Math.abs((vp.physicalHeight || 0) - prevH) >= 48) {
+      if (!transportRef.current) return;
       transportRef.current.sendJson({
         type: MSG.SCREEN_CONFIG,
         clientMaxWidth: vp.physicalWidth || 0,
@@ -1103,11 +1105,17 @@ export function SessionWorkspace({
         onChangeViewMode={(nextMode) => {
           viewModeRef.current = nextMode;
           setViewMode(nextMode);
+          const fitW = (resolutionKeyRef.current === 'fit_window' && nextMode !== 'original')
+            ? (viewportPhysicalRef.current.width || 0)
+            : 0;
+          const rKey = resolutionKeyRef.current;
+          const nextMaxW = nextMode === 'original'
+            ? 0
+            : (rKey === 'fit_window' ? fitW : resolveMaxWidthForKey(rKey, fitW));
           transportRef.current?.sendJson({
             type: MSG.SCREEN_CONFIG,
-            clientMaxWidth: (resolutionKeyRef.current === 'fit_window' && nextMode !== 'original')
-              ? (viewportPhysicalRef.current.width || 0)
-              : 0,
+            clientMaxWidth: fitW,
+            maxWidth: nextMaxW,
           });
         }}
         qualityPreset={qualityPreset}

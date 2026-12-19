@@ -76,6 +76,7 @@ export function RemoteCanvas({
   const [canvasDim, setCanvasDim] = useState({ w: 0, h: 0 });
   const [stageCss, setStageCss] = useState({ w: 0, h: 0 });
   const [dpr, setDpr] = useState(() => (typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1));
+  const [imeAnchor, setImeAnchor] = useState({ x: 24, y: 24 });
   const onRequestKeyFrameRef = useRef(onRequestKeyFrame);
   onRequestKeyFrameRef.current = onRequestKeyFrame;
   const rawId = useId();
@@ -88,6 +89,8 @@ export function RemoteCanvas({
   const imeRef = useRef(null);
   const composingRef = useRef(false);
   const pressedKeysRef = useRef(new Map());
+  const relFracRef = useRef({ dx: 0, dy: 0 });
+  const dragButtonsRef = useRef(new Set());
   const transportRef = useRef(transport);
   transportRef.current = transport;
   const canControlRef = useRef(canControl);
@@ -126,12 +129,18 @@ export function RemoteCanvas({
     }
   };
 
-  const canAutoFocusIme = () => {
+    const canAutoFocusIme = () => {
     if (!isActiveTabRef.current || !canControlRef.current || isTouchRef.current || showTextBridgeRef.current) {
       return false;
     }
     const ae = typeof document !== 'undefined' ? document.activeElement : null;
-    return !ae || ae === document.body || ae === document.documentElement || ae === canvasRef.current;
+    if (!ae || ae === document.body || ae === document.documentElement || ae === canvasRef.current) {
+      return true;
+    }
+    const tag = (ae.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable) return false;
+    if (ae.closest?.('.xterm, .chat-panel, .modal-card, .file-panel')) return false;
+    return true;
   };
 
   const focusIme = (announce = true) => {
@@ -246,9 +255,11 @@ export function RemoteCanvas({
     const updateStageCss = () => {
       const rect = stage.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const cssW = Math.round(rect.width);
-      const cssH = Math.round(rect.height);
-      setStageCss((cur) => (cur.w === cssW && cur.h === cssH ? cur : { w: cssW, h: cssH }));
+      setStageCss((cur) => (
+        Math.abs(cur.w - rect.width) < 0.25 && Math.abs(cur.h - rect.height) < 0.25
+          ? cur
+          : { w: rect.width, h: rect.height }
+      ));
     };
     const publish = () => {
       const nextDpr = window.devicePixelRatio || 1;
@@ -257,7 +268,11 @@ export function RemoteCanvas({
       if (rect.width <= 0 || rect.height <= 0) return;
       const cssW = Math.round(rect.width);
       const cssH = Math.round(rect.height);
-      setStageCss((cur) => (cur.w === cssW && cur.h === cssH ? cur : { w: cssW, h: cssH }));
+      setStageCss((cur) => (
+        Math.abs(cur.w - rect.width) < 0.25 && Math.abs(cur.h - rect.height) < 0.25
+          ? cur
+          : { w: rect.width, h: rect.height }
+      ));
       onViewportSize?.({
         physicalWidth: Math.round(rect.width * nextDpr),
         physicalHeight: Math.round(rect.height * nextDpr),
@@ -266,17 +281,30 @@ export function RemoteCanvas({
         dpr: nextDpr,
       });
     };
+    let dprMql = null;
+    const watchDpr = () => {
+      if (typeof window.matchMedia !== 'function') return;
+      dprMql?.removeEventListener?.('change', onDprChange);
+      dprMql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dprMql.addEventListener?.('change', onDprChange);
+    };
+    const onDprChange = () => {
+      publish();
+      watchDpr();
+    };
     const schedule = () => {
       updateStageCss();
       window.clearTimeout(timer);
-      timer = window.setTimeout(publish, 280);
+      timer = window.setTimeout(publish, 240);
     };
     publish();
+    watchDpr();
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
     ro?.observe(stage);
     window.addEventListener('resize', schedule);
     return () => {
       window.clearTimeout(timer);
+      dprMql?.removeEventListener?.('change', onDprChange);
       ro?.disconnect();
       window.removeEventListener('resize', schedule);
     };
@@ -355,7 +383,12 @@ export function RemoteCanvas({
         canvas.width === meta.width &&
         canvas.height === meta.height
       ) {
-        canvas.getContext('2d').drawImage(drawable, dirty.x, dirty.y);
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(drawable, dirty.x, dirty.y);
+        }
         return;
       }
       if (meta?.roi && meta.fullWidth > 0 && meta.fullHeight > 0) {
@@ -364,13 +397,18 @@ export function RemoteCanvas({
           canvas.height = meta.fullHeight;
           setCanvasDim({ w: canvas.width, h: canvas.height });
         }
-        canvas.getContext('2d').drawImage(
-          drawable,
-          meta.roi.x * canvas.width,
-          meta.roi.y * canvas.height,
-          meta.roi.w * canvas.width,
-          meta.roi.h * canvas.height,
-        );
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(
+            drawable,
+            meta.roi.x * canvas.width,
+            meta.roi.y * canvas.height,
+            meta.roi.w * canvas.width,
+            meta.roi.h * canvas.height,
+          );
+        }
         return;
       }
       const targetW = meta?.width || drawable.width;
@@ -380,7 +418,12 @@ export function RemoteCanvas({
         canvas.height = targetH;
         setCanvasDim({ w: canvas.width, h: canvas.height });
       }
-      canvas.getContext('2d').drawImage(drawable, 0, 0);
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(drawable, 0, 0);
+      }
     };
 
     drawingChainRef.current = drawingChainRef.current
@@ -458,14 +501,14 @@ export function RemoteCanvas({
   const clearPendingMouseMove = () => {
     pendingMoveRef.current = null;
     if (moveFlushTimerRef.current) {
-      window.clearTimeout(moveFlushTimerRef.current);
+      window.cancelAnimationFrame(moveFlushTimerRef.current);
       moveFlushTimerRef.current = 0;
     }
   };
 
   const flushPendingRelMove = () => {
     if (relFlushTimerRef.current) {
-      window.clearTimeout(relFlushTimerRef.current);
+      window.cancelAnimationFrame(relFlushTimerRef.current);
       relFlushTimerRef.current = 0;
     }
     const { dx, dy } = relAccumRef.current;
@@ -475,33 +518,29 @@ export function RemoteCanvas({
     }
   };
 
-  // Desktop mouse handlers
+  // Desktop mouse handlers (rAF coalescing + fractional relative accumulator)
   const handleMouseMove = (e) => {
     if (!canControl || isTouch) return;
     if (document.pointerLockElement === canvasRef.current) {
-      const dx = Math.round(e.movementX || 0);
-      const dy = Math.round(e.movementY || 0);
+      relFracRef.current.dx += Number(e.movementX || 0);
+      relFracRef.current.dy += Number(e.movementY || 0);
+      const dx = Math.trunc(relFracRef.current.dx);
+      const dy = Math.trunc(relFracRef.current.dy);
       if (dx !== 0 || dy !== 0) {
+        relFracRef.current.dx -= dx;
+        relFracRef.current.dy -= dy;
         relAccumRef.current.dx += dx;
         relAccumRef.current.dy += dy;
         if (!relFlushTimerRef.current) {
-          relFlushTimerRef.current = window.setTimeout(flushPendingRelMove, 8);
+          relFlushTimerRef.current = window.requestAnimationFrame(flushPendingRelMove);
         }
       }
       return;
     }
     const pos = clientToNormalized(e.clientX, e.clientY);
-    const now = performance.now();
-    const elapsed = now - lastMoveSentRef.current;
-    if (elapsed >= 12) {
-      clearPendingMouseMove();
-      lastMoveSentRef.current = now;
-      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: pos.x, y: pos.y });
-      return;
-    }
     pendingMoveRef.current = pos;
     if (!moveFlushTimerRef.current) {
-      moveFlushTimerRef.current = window.setTimeout(() => {
+      moveFlushTimerRef.current = window.requestAnimationFrame(() => {
         moveFlushTimerRef.current = 0;
         const latest = pendingMoveRef.current;
         pendingMoveRef.current = null;
@@ -509,8 +548,16 @@ export function RemoteCanvas({
           lastMoveSentRef.current = performance.now();
           transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: latest.x, y: latest.y });
         }
-      }, Math.max(1, Math.ceil(12 - elapsed)));
+      });
     }
+  };
+
+  const updateImeAnchor = (clientX, clientY) => {
+    const maxW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const maxH = typeof window !== 'undefined' ? window.innerHeight : 720;
+    const x = Math.max(8, Math.min(maxW - 12, Math.round(clientX)));
+    const y = Math.max(8, Math.min(maxH - 28, Math.round(clientY)));
+    setImeAnchor({ x, y });
   };
 
   const handleMouseDown = (e) => {
@@ -518,6 +565,8 @@ export function RemoteCanvas({
     // Keep the hidden IME sink focused (do not let the canvas steal focus away).
     e.preventDefault();
     clearPendingMouseMove();
+    const btn = buttonName(e.button);
+    dragButtonsRef.current.add(btn);
     if (document.pointerLockElement === canvasRef.current) {
       if (document.activeElement !== canvasRef.current) {
         try {
@@ -525,28 +574,69 @@ export function RemoteCanvas({
         } catch {}
       }
       flushPendingRelMove();
-      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: buttonName(e.button) });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', button: btn });
       return;
     }
+    updateImeAnchor(e.clientX, e.clientY);
     focusIme(false);
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
-    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', x, y, button: buttonName(e.button) });
+    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'down', x, y, button: btn });
   };
 
   const handleMouseUp = (e) => {
     if (!canControl || isTouch) return;
     clearPendingMouseMove();
+    const btn = buttonName(e.button);
+    dragButtonsRef.current.delete(btn);
     if (document.pointerLockElement === canvasRef.current) {
       flushPendingRelMove();
-      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: buttonName(e.button) });
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: btn });
       return;
     }
     if (document.activeElement !== imeRef.current) {
       focusIme(false);
     }
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
-    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: buttonName(e.button) });
+    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: btn });
   };
+
+  // Track drags even when cursor moves/releases outside the <canvas>.
+  useEffect(() => {
+    const onWinMove = (e) => {
+      if (dragButtonsRef.current.size === 0 || !canControlRef.current || isTouchRef.current) return;
+      if (e.target === canvasRef.current) return;
+      if (document.pointerLockElement === canvasRef.current) return;
+      const pos = clientToNormalized(e.clientX, e.clientY);
+      pendingMoveRef.current = pos;
+      if (!moveFlushTimerRef.current) {
+        moveFlushTimerRef.current = window.requestAnimationFrame(() => {
+          moveFlushTimerRef.current = 0;
+          const latest = pendingMoveRef.current;
+          pendingMoveRef.current = null;
+          if (latest) {
+            transportRef.current?.sendJson({ type: MSG.INPUT_MOUSE, action: 'move', x: latest.x, y: latest.y });
+          }
+        });
+      }
+    };
+    const onWinUp = (e) => {
+      if (dragButtonsRef.current.size === 0) return;
+      const btn = buttonName(e.button);
+      if (!dragButtonsRef.current.has(btn)) return;
+      dragButtonsRef.current.delete(btn);
+      if (e.target === canvasRef.current) return;
+      clearPendingMouseMove();
+      const { x, y } = clientToNormalized(e.clientX, e.clientY);
+      transportRef.current?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: btn });
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleWheel = (e) => {
     if (e.ctrlKey) {
@@ -561,9 +651,16 @@ export function RemoteCanvas({
       return;
     }
     if (!canControl) return;
+    e.preventDefault();
     const { x, y } = clientToNormalized(e.clientX, e.clientY);
-    const deltaY = Math.max(-240, Math.min(240, Math.round(-e.deltaY)));
-    transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', x, y, deltaY });
+    const scale = e.deltaMode === 1 ? 40 : (e.deltaMode === 2 ? 360 : 1);
+    const rawY = -e.deltaY * scale;
+    const rawX = e.deltaX * scale;
+    const deltaY = Math.max(-1200, Math.min(1200, Math.round(rawY)));
+    const deltaX = Math.max(-1200, Math.min(1200, Math.round(rawX)));
+    if (deltaY !== 0 || deltaX !== 0) {
+      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'wheel', x, y, deltaY, deltaX });
+    }
   };
 
   const handleWheelRef = useRef(handleWheel);
@@ -650,11 +747,11 @@ export function RemoteCanvas({
       momentumTimerRef.current = 0;
     }
     if (moveFlushTimerRef.current) {
-      window.clearTimeout(moveFlushTimerRef.current);
+      window.cancelAnimationFrame(moveFlushTimerRef.current);
       moveFlushTimerRef.current = 0;
     }
     if (relFlushTimerRef.current) {
-      window.clearTimeout(relFlushTimerRef.current);
+      window.cancelAnimationFrame(relFlushTimerRef.current);
       relFlushTimerRef.current = 0;
     }
     if (rippleTimerRef.current) {
@@ -901,6 +998,8 @@ export function RemoteCanvas({
       if (g.buttonDown) {
         if (touchMode === 'direct') {
           const { x, y } = clientToNormalized(t.clientX, t.clientY);
+          g.lastClientX = t.clientX;
+          g.lastClientY = t.clientY;
           virtualCursorRef.current = { x, y };
           setCursorUi({ x, y });
           const now = performance.now();
@@ -980,7 +1079,12 @@ export function RemoteCanvas({
 
     clearLongTimer();
     if (g.buttonDown) {
-      transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
+      if (touchMode === 'direct' && Number.isFinite(g.lastClientX) && Number.isFinite(g.lastClientY)) {
+        const { x, y } = clientToNormalized(g.lastClientX, g.lastClientY);
+        transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', x, y, button: 'left' });
+      } else {
+        transport?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: 'left' });
+      }
       if (dragLock) setDragLock(false);
       gestureRef.current = null;
       return;
@@ -1054,7 +1158,21 @@ export function RemoteCanvas({
   const STANDALONE_MODIFIERS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
 
   useEffect(() => {
-    const onWinBlur = () => releaseAllPressedKeys();
+    const resetImeAndKeys = () => {
+      composingRef.current = false;
+      if (imeRef.current) imeRef.current.value = '';
+      releaseAllPressedKeys();
+      if (dragButtonsRef.current.size > 0) {
+        for (const btn of dragButtonsRef.current) {
+          try { transportRef.current?.sendJson({ type: MSG.INPUT_MOUSE, action: 'up', button: btn }); } catch {}
+        }
+        dragButtonsRef.current.clear();
+      }
+    };
+    const onWinBlur = () => resetImeAndKeys();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') resetImeAndKeys();
+    };
     const onWinFocus = () => {
       if (canAutoFocusIme() && !document.pointerLockElement) {
         focusIme(false);
@@ -1062,10 +1180,12 @@ export function RemoteCanvas({
     };
     window.addEventListener('blur', onWinBlur);
     window.addEventListener('focus', onWinFocus);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('blur', onWinBlur);
       window.removeEventListener('focus', onWinFocus);
-      releaseAllPressedKeys();
+      document.removeEventListener('visibilitychange', onVisibility);
+      resetImeAndKeys();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport]);
@@ -1083,6 +1203,7 @@ export function RemoteCanvas({
 
   const blurIme = () => {
     composingRef.current = false;
+    if (imeRef.current) imeRef.current.value = '';
     setDirectKeyboard(false);
     releaseAllPressedKeys();
     try {
@@ -1090,10 +1211,10 @@ export function RemoteCanvas({
     } catch {}
   };
 
-  const flushImeText = () => {
+  const flushImeText = (fallbackText = '') => {
     const el = imeRef.current;
     if (!el || !canControl || composingRef.current) return;
-    const text = el.value;
+    const text = el.value || fallbackText || '';
     if (!text) return;
     el.value = '';
     transport?.sendJson({ type: MSG.INPUT_TEXT, text });
@@ -1107,15 +1228,7 @@ export function RemoteCanvas({
   );
 
   const handleImeKeyDown = (e) => {
-    if (!canControl || isImeEvent(e)) return;
-    if (composingRef.current) {
-      if (!imeRef.current?.value) {
-        composingRef.current = false;
-      } else {
-        return;
-      }
-    }
-    if (isUnicodePacketEvent(e)) return;
+    if (!canControl || isImeEvent(e) || composingRef.current || isUnicodePacketEvent(e)) return;
 
     const vk = eventToVk(e);
     const code = resolveEventCode(e, vk);
@@ -1131,7 +1244,8 @@ export function RemoteCanvas({
       return;
     }
 
-    const hasMod = e.ctrlKey || e.altKey || e.metaKey;
+    const isAltGr = Boolean(e.getModifierState?.('AltGraph') && !e.metaKey);
+    const hasMod = !isAltGr && (e.ctrlKey || e.altKey || e.metaKey);
     if (hasMod) {
       if (!vk) return;
       e.preventDefault();
@@ -1191,7 +1305,7 @@ export function RemoteCanvas({
   };
 
   const handleImeKeyUp = (e) => {
-    if (!canControl) return;
+    if (!canControl || isImeEvent(e) || isUnicodePacketEvent(e)) return;
     const vk = eventToVk(e);
     const code = resolveEventCode(e, vk);
     const keyId = code || String(vk);
@@ -1241,19 +1355,28 @@ export function RemoteCanvas({
   };
 
   const hasFrame = Boolean(frameRef.current);
-  let originalCssStyle = { imageRendering: zoom >= 2 ? 'pixelated' : 'auto' };
+  const safeDpr = dpr > 0 ? dpr : 1;
+  const isIntegerDpr = Math.abs(safeDpr - Math.round(safeDpr)) < 0.001;
+  let originalCssStyle = { imageRendering: 'auto' };
   if (viewMode === 'original' && canvasDim.w > 0 && canvasDim.h > 0) {
+    const exactIntScale = isIntegerDpr && Math.abs(zoom - Math.round(zoom)) < 0.001 && zoom >= 1;
     originalCssStyle = {
-      width: `${canvasDim.w / dpr}px`,
-      height: `${canvasDim.h / dpr}px`,
-      imageRendering: 'pixelated',
+      width: `${Math.round(canvasDim.w) / safeDpr}px`,
+      height: `${Math.round(canvasDim.h) / safeDpr}px`,
+      imageRendering: exactIntScale ? 'pixelated' : 'auto',
     };
   } else if (viewMode === 'fit' && canvasDim.w > 0 && canvasDim.h > 0 && stageCss.w > 0 && stageCss.h > 0) {
-    const scale = Math.min(stageCss.w / canvasDim.w, stageCss.h / canvasDim.h);
+    const stagePhysW = Math.floor(stageCss.w * safeDpr);
+    const stagePhysH = Math.floor(stageCss.h * safeDpr);
+    const scale = Math.min(stagePhysW / canvasDim.w, stagePhysH / canvasDim.h);
+    const drawPhysW = Math.max(1, Math.round(canvasDim.w * scale));
+    const drawPhysH = Math.max(1, Math.round(drawPhysW * (canvasDim.h / canvasDim.w)));
+    const totalPhysScale = (drawPhysW / canvasDim.w) * zoom;
+    const exactIntScale = totalPhysScale >= 1 && Math.abs(totalPhysScale - Math.round(totalPhysScale)) < 0.002;
     originalCssStyle = {
-      width: `${Math.max(1, Math.floor(canvasDim.w * scale))}px`,
-      height: `${Math.max(1, Math.floor(canvasDim.h * scale))}px`,
-      imageRendering: zoom >= 2 ? 'pixelated' : 'auto',
+      width: `${drawPhysW / safeDpr}px`,
+      height: `${drawPhysH / safeDpr}px`,
+      imageRendering: exactIntScale ? 'pixelated' : 'auto',
     };
   }
   const resolvedSharpen = sharpenLevel && sharpenLevel !== 'off'
@@ -1274,7 +1397,7 @@ export function RemoteCanvas({
     <div className={`canvas-workspace tier-${tier}`} ref={containerRef}>
       <svg width="0" height="0" style={{ position: 'absolute', pointerEvents: 'none' }} aria-hidden="true">
         <defs>
-          <filter id={sharpFilterId}>
+          <filter id={sharpFilterId} colorInterpolationFilters="sRGB">
             <feConvolveMatrix order="3" kernelMatrix={sharpenMatrix} preserveAlpha="true" />
           </filter>
         </defs>
@@ -1282,6 +1405,7 @@ export function RemoteCanvas({
       <textarea
         ref={imeRef}
         className="remote-ime-input"
+        style={{ left: `${imeAnchor.x}px`, top: `${imeAnchor.y}px` }}
         aria-hidden="true"
         tabIndex={-1}
         autoComplete="off"
@@ -1291,9 +1415,17 @@ export function RemoteCanvas({
         onCompositionStart={() => {
           composingRef.current = true;
         }}
-        onCompositionEnd={() => {
+        onCompositionEnd={(e) => {
           composingRef.current = false;
-          flushImeText();
+          flushImeText(e.data || '');
+        }}
+        onBeforeInput={(e) => {
+          const ne = e.nativeEvent;
+          if (!canControl || composingRef.current || ne?.isComposing) return;
+          if (ne?.inputType === 'deleteContentBackward' && !imeRef.current?.value) {
+            e.preventDefault();
+            transport?.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x08, code: 'Backspace' });
+          }
         }}
         onInput={(e) => {
           if (!composingRef.current && !e.nativeEvent?.isComposing) flushImeText();
@@ -1302,6 +1434,7 @@ export function RemoteCanvas({
         onKeyUp={handleImeKeyUp}
         onBlur={() => {
           composingRef.current = false;
+          if (imeRef.current) imeRef.current.value = '';
           setDirectKeyboard(false);
           releaseAllPressedKeys();
         }}
@@ -1377,7 +1510,9 @@ export function RemoteCanvas({
         )}
         <div
           className="canvas-transform"
-          style={zoom > 1.001 || pan.x !== 0 || pan.y !== 0 ? { transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` } : undefined}
+          style={zoom > 1.001 || pan.x !== 0 || pan.y !== 0
+            ? { transform: `translate(${Math.round(pan.x * safeDpr) / safeDpr}px, ${Math.round(pan.y * safeDpr) / safeDpr}px) scale(${zoom})` }
+            : undefined}
         >
           <canvas
             ref={(node) => {

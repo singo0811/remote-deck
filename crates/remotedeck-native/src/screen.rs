@@ -15,10 +15,17 @@ use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC,
     DeleteObject, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits, GetMonitorInfoW,
     ReleaseDC, SelectObject, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CDS_FULLSCREEN,
-    COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+    DEVMODEW, DIB_RGB_COLORS, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
     DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW, SetStretchBltMode,
     SRCCOPY,
 };
+#[cfg(windows)]
+const HALFTONE: i32 = 4;
+#[cfg(windows)]
+#[link(name = "gdi32")]
+extern "system" {
+    fn SetBrushOrgEx(hdc: HDC, x: i32, y: i32, lppt: *mut std::ffi::c_void) -> BOOL;
+}
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -460,7 +467,8 @@ pub fn capture_bgra(
         let ok = if out_w == cap_w && out_h == cap_h {
             BitBlt(mem_dc, 0, 0, out_w, out_h, src_dc_use, sx, sy, SRCCOPY | CAPTUREBLT)
         } else {
-            SetStretchBltMode(mem_dc, COLORONCOLOR);
+            SetStretchBltMode(mem_dc, HALFTONE);
+            SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
             StretchBlt(
                 mem_dc,
                 0,
@@ -531,8 +539,111 @@ fn encode_jpeg(bgra: &[u8], w: u16, h: u16, quality: u8) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
+fn encode_png_lossless(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let px_count = (w as usize) * (h as usize);
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    for chunk in bgra.chunks_exact(4).take(px_count) {
+        rgb.push(chunk[2]);
+        rgb.push(chunk[1]);
+        rgb.push(chunk[0]);
+    }
+    let mut out = Vec::with_capacity(px_count / 2);
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("png header failed: {e}"))?;
+        writer
+            .write_image_data(&rgb)
+            .map_err(|e| format!("png encode failed: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn crop_bgra_roi(
+    bgra: &[u8],
+    out_w: i32,
+    out_h: i32,
+    roi_x: f64,
+    roi_y: f64,
+    roi_w: f64,
+    roi_h: f64,
+) -> Option<(Vec<u8>, i32, i32, serde_json::Value)> {
+    if roi_w <= 0.01 || roi_h <= 0.01 || out_w < 64 || out_h < 64 {
+        return None;
+    }
+    let mut cx = (roi_x * out_w as f64).floor() as i32;
+    let mut cy = (roi_y * out_h as f64).floor() as i32;
+    let mut cw = ((roi_w * out_w as f64).round() as i32) & !1;
+    let mut ch = ((roi_h * out_h as f64).round() as i32) & !1;
+    if cx < 0 { cx = 0; }
+    if cy < 0 { cy = 0; }
+    if cw < 64 { cw = 64.min(out_w & !1); }
+    if ch < 64 { ch = 64.min(out_h & !1); }
+    if cx + cw > out_w { cx = (out_w - cw).max(0); }
+    if cy + ch > out_h { cy = (out_h - ch).max(0); }
+    if cw >= out_w && ch >= out_h {
+        return None;
+    }
+    let row_bytes = (cw as usize) * 4;
+    let src_stride = (out_w as usize) * 4;
+    let mut cropped = vec![0u8; row_bytes * (ch as usize)];
+    for y in 0..ch as usize {
+        let s_off = (cy as usize + y) * src_stride + (cx as usize) * 4;
+        let d_off = y * row_bytes;
+        cropped[d_off..d_off + row_bytes].copy_from_slice(&bgra[s_off..s_off + row_bytes]);
+    }
+    let roi_json = serde_json::json!({
+        "x": cx as f64 / out_w as f64,
+        "y": cy as f64 / out_h as f64,
+        "w": cw as f64 / out_w as f64,
+        "h": ch as f64 / out_h as f64,
+    });
+    Some((cropped, cw, ch, roi_json))
+}
+
+fn pace_slot(pace_ms: i32) {
+    static LAST_SLOT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let slot_ms = pace_ms.clamp(0, 100) as u64;
+    if slot_ms == 0 {
+        return;
+    }
+    let lock = LAST_SLOT.get_or_init(|| Mutex::new(None));
+    let sleep_dur = if let Ok(mut g) = lock.lock() {
+        let now = std::time::Instant::now();
+        let target = std::time::Duration::from_millis(slot_ms);
+        match *g {
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed < target {
+                    *g = Some(prev + target);
+                    Some(target - elapsed)
+                } else {
+                    *g = Some(now);
+                    None
+                }
+            }
+            None => {
+                *g = Some(now);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(d) = sleep_dur {
+        std::thread::sleep(d);
+    }
+}
+
 #[cfg(windows)]
 pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
+    if !req.single_frame && !req.force_key && !req.refine_lossless && req.pace_ms > 0 {
+        pace_slot(req.pace_ms);
+    }
     let (src_left, src_top, src_w, src_h, disp_id) = if req.window_id != 0 {
         let (l, t, w, h) = get_window_rect(req.window_id).ok_or("target window closed")?;
         if w < 16 || h < 16 {
@@ -564,58 +675,108 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
     out_w = (out_w.max(64)) & !1;
     out_h = (out_h.max(64)) & !1;
 
-    let process_bgra = |bgra: &[u8], capture_backend: &str| -> Result<CaptureOutput, String> {
+    let process_bgra = |bgra: &[u8], capture_backend: &str, dxgi_changed: bool| -> Result<CaptureOutput, String> {
         let hash = fast_frame_hash_hex(bgra, out_w as usize, out_h as usize);
         let (cursor_x, cursor_y, cursor_visible) = read_cursor(src_left, src_top, src_w, src_h);
+
+        // Idle static sharpness refinement: emit one lossless PNG (full 4:4:4 RGB)
+        // when the desktop rests without disturbing the active video encoder.
+        if req.refine_lossless {
+            let cropped = crop_bgra_roi(bgra, out_w, out_h, req.roi_x, req.roi_y, req.roi_w, req.roi_h);
+            let (enc_buf, enc_w, enc_h, roi_meta) = match cropped.as_ref() {
+                Some((buf, cw, ch, roi_json)) => (buf.as_slice(), *cw, *ch, Some(roi_json.clone())),
+                None => (bgra, out_w, out_h, None),
+            };
+            let (bytes, fmt) = match encode_png_lossless(enc_buf, enc_w as u32, enc_h as u32) {
+                Ok(png_bytes) if png_bytes.len() <= 900_000 => (png_bytes, "png"),
+                _ => (encode_jpeg(enc_buf, enc_w as u16, enc_h as u16, 92)?, "jpeg"),
+            };
+            let mut meta = serde_json::json!({
+                "reqId": req.req_id,
+                "sessionId": req.session_id,
+                "displayId": disp_id,
+                "windowId": req.window_id,
+                "width": enc_w,
+                "height": enc_h,
+                "nativeWidth": src_w,
+                "nativeHeight": src_h,
+                "hash": hash,
+                "unchanged": false,
+                "dirty": false,
+                "refine": true,
+                "format": fmt,
+                "seq": req.seq,
+                "cursorX": cursor_x,
+                "cursorY": cursor_y,
+                "cursorVisible": cursor_visible,
+                "backend": capture_backend,
+                "engine": "rust",
+            });
+            if let Some(roi) = roi_meta {
+                meta["roi"] = roi;
+                meta["fullWidth"] = serde_json::json!(out_w);
+                meta["fullHeight"] = serde_json::json!(out_h);
+            }
+            return Ok(CaptureOutput { meta, jpeg: bytes });
+        }
 
         // If video streaming is active on this request, push raw BGRA into hardware encoder.
         if req.video {
             let codec = if req.video_codec.is_empty() { "h264" } else { req.video_codec.as_str() };
             let fps = if req.fps > 0 { req.fps } else { 30 };
             let q = if req.quality > 0 { req.quality } else { 80 };
+            let cropped = crop_bgra_roi(bgra, out_w, out_h, req.roi_x, req.roi_y, req.roi_w, req.roi_h);
+            let (vid_buf, vid_w, vid_h, roi_meta) = match cropped.as_ref() {
+                Some((buf, cw, ch, roi_json)) => (buf.as_slice(), *cw, *ch, Some(roi_json.clone())),
+                None => (bgra, out_w, out_h, None),
+            };
             if crate::video::start_video_encoder_if_needed(
-                out_w as usize,
-                out_h as usize,
+                vid_w as usize,
+                vid_h as usize,
                 fps,
                 q,
                 codec,
                 req.target_kbps,
                 req.chroma444,
+                req.force_key,
             )
             .is_ok()
             {
-                let unchanged = !req.force_key && !req.last_hash.is_empty() && hash == req.last_hash;
+                let unchanged = !req.force_key && !dxgi_changed && !req.last_hash.is_empty() && hash == req.last_hash;
                 if !unchanged {
-                    let _ = crate::video::push_video_bgra(bgra);
+                    let _ = crate::video::push_video_bgra(vid_buf);
                 }
-                return Ok(CaptureOutput {
-                    meta: serde_json::json!({
-                        "reqId": req.req_id,
-                        "sessionId": req.session_id,
-                        "displayId": disp_id,
-                        "windowId": req.window_id,
-                        "width": out_w,
-                        "height": out_h,
-                        "nativeWidth": src_w,
-                        "nativeHeight": src_h,
-                        "codec": codec,
-                        "hash": hash,
-                        "unchanged": unchanged,
-                        "seq": req.seq,
-                        "cursorX": cursor_x,
-                        "cursorY": cursor_y,
-                        "cursorVisible": cursor_visible,
-                        "backend": capture_backend,
-                        "video": true,
-                        "engine": "rust",
-                    }),
-                    jpeg: Vec::new(),
+                let mut meta = serde_json::json!({
+                    "reqId": req.req_id,
+                    "sessionId": req.session_id,
+                    "displayId": disp_id,
+                    "windowId": req.window_id,
+                    "width": vid_w,
+                    "height": vid_h,
+                    "nativeWidth": src_w,
+                    "nativeHeight": src_h,
+                    "codec": codec,
+                    "hash": hash,
+                    "unchanged": unchanged,
+                    "seq": req.seq,
+                    "cursorX": cursor_x,
+                    "cursorY": cursor_y,
+                    "cursorVisible": cursor_visible,
+                    "backend": capture_backend,
+                    "video": true,
+                    "engine": "rust",
                 });
+                if let Some(roi) = roi_meta {
+                    meta["roi"] = roi;
+                    meta["fullWidth"] = serde_json::json!(out_w);
+                    meta["fullHeight"] = serde_json::json!(out_h);
+                }
+                return Ok(CaptureOutput { meta, jpeg: Vec::new() });
             }
         }
 
         // Static-frame zero-encode skip for JPEG mode.
-        if !req.force_key && !req.last_hash.is_empty() && hash == req.last_hash {
+        if !req.force_key && !dxgi_changed && !req.last_hash.is_empty() && hash == req.last_hash {
             return Ok(CaptureOutput {
                 meta: serde_json::json!({
                     "reqId": req.req_id,
@@ -654,6 +815,7 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
                 "hash": hash,
                 "unchanged": false,
                 "dirty": false,
+                "format": "jpeg",
                 "seq": req.seq,
                 "cursorX": cursor_x,
                 "cursorY": cursor_y,
@@ -668,18 +830,18 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
     if req.window_id == 0 {
         let displays = list_displays_cached();
         if let Some(disp) = displays.iter().find(|d| d.id == disp_id).or_else(|| displays.first()) {
-            if let Ok(res) = crate::dxgi::with_dxgi_frame(disp, out_w, out_h, |bgra, _changed| {
-                process_bgra(bgra, "dxgi")
+            if let Ok(res) = crate::dxgi::with_dxgi_frame(disp, out_w, out_h, |bgra, changed| {
+                process_bgra(bgra, "dxgi", changed)
             }) {
                 return res;
             }
         }
         let bgra = capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, 0)?;
-        return process_bgra(&bgra, "gdi");
+        return process_bgra(&bgra, "gdi", false);
     }
 
     let bgra = capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, req.window_id)?;
-    process_bgra(&bgra, "window")
+    process_bgra(&bgra, "window", false)
 }
 
 #[cfg(not(windows))]

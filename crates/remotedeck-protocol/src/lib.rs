@@ -133,6 +133,7 @@ pub struct MouseReq {
     pub dx: f64,
     pub dy: f64,
     pub button: String,
+    pub delta_x: i32,
     pub delta_y: i32,
     pub display_id: i32,
     pub window_id: u64,
@@ -477,7 +478,7 @@ pub struct QualityPreset {
 }
 
 pub const QUALITY_PRESETS: &[QualityPreset] = &[
-    QualityPreset { key: "auto", fps: 30, quality: 84, target_kbps: 0, default_max_width: 0, idle_refine: true },
+    QualityPreset { key: "auto", fps: 30, quality: 90, target_kbps: 0, default_max_width: 0, idle_refine: true },
     QualityPreset { key: "eco", fps: 24, quality: 56, target_kbps: 2000, default_max_width: 1280, idle_refine: false },
     QualityPreset { key: "hd", fps: 30, quality: 74, target_kbps: 5000, default_max_width: 1920, idle_refine: true },
     QualityPreset { key: "uhd", fps: 30, quality: 85, target_kbps: 12000, default_max_width: 2560, idle_refine: true },
@@ -504,18 +505,23 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Sampled frame hash for large BGRA buffers (skips 63 of 64 pixels for <0.5ms check).
+/// Sampled frame hash for BGRA buffers (16 bytes per 64-byte chunk, matching Go native)
+/// so single typed characters and blinking carets trigger updates reliably.
 pub fn fast_frame_hash_hex(bgra: &[u8], width: usize, height: usize) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     hash ^= (width as u64).wrapping_mul(0x9e3779b97f4a7c15);
     hash ^= (height as u64).wrapping_mul(0xbf58476d1ce4e5b9);
-    let stride = 64 * 4;
     let mut i = 0;
-    while i + 4 <= bgra.len() {
-        let px = u32::from_le_bytes([bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]]);
-        hash ^= px as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-        i += stride;
+    while i < bgra.len() {
+        let end = (i + 16).min(bgra.len());
+        let mut j = i;
+        while j + 4 <= end {
+            let px = u32::from_le_bytes([bgra[j], bgra[j + 1], bgra[j + 2], bgra[j + 3]]);
+            hash ^= px as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+            j += 4;
+        }
+        i += 64;
     }
     format!("{hash:016x}")
 }

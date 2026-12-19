@@ -380,37 +380,77 @@ impl DxgiCapturer {
                         row_bytes,
                     );
                 }
+            } else if src_w * 2 >= out_w * 3 || src_h * 2 >= out_h * 3 {
+                // Area-average (box) downscaling for >= 1.5x reduction so 3440->1920/1280
+                // and 3840->1280 never drop 1px text strokes or shimmer.
+                let mut x_bounds = Vec::with_capacity(out_w);
+                for x in 0..out_w {
+                    let x0 = (((x as u64) * (src_w as u64)) / (out_w as u64)) as usize;
+                    let mut x1 = ((((x + 1) as u64) * (src_w as u64)) / (out_w as u64)) as usize;
+                    if x1 <= x0 {
+                        x1 = x0 + 1;
+                    }
+                    let x0 = x0.min(src_w - 1);
+                    let x1 = x1.min(src_w);
+                    x_bounds.push((x0, x1));
+                }
+                let dst_ptr = dst.as_mut_ptr();
+                for y in 0..out_h {
+                    let sy0 = (((y as u64) * (src_h as u64)) / (out_h as u64)) as usize;
+                    let mut sy1 = ((((y + 1) as u64) * (src_h as u64)) / (out_h as u64)) as usize;
+                    if sy1 <= sy0 {
+                        sy1 = sy0 + 1;
+                    }
+                    let sy0 = sy0.min(src_h - 1);
+                    let sy1 = sy1.min(src_h);
+                    let ny = sy1 - sy0;
+                    let mut d = dst_ptr.add(y * out_w * 4);
+                    for &(sx0, sx1) in &x_bounds {
+                        let count = (ny * (sx1 - sx0)) as u32;
+                        let mut sum_b: u32 = 0;
+                        let mut sum_g: u32 = 0;
+                        let mut sum_r: u32 = 0;
+                        for sy in sy0..sy1 {
+                            let srow = src.add(sy * row_pitch);
+                            for sx in sx0..sx1 {
+                                let p = srow.add(sx * 4);
+                                sum_b += *p as u32;
+                                sum_g += *p.add(1) as u32;
+                                sum_r += *p.add(2) as u32;
+                            }
+                        }
+                        let half = count >> 1;
+                        *d = ((sum_b + half) / count) as u8;
+                        *d.add(1) = ((sum_g + half) / count) as u8;
+                        *d.add(2) = ((sum_r + half) / count) as u8;
+                        *d.add(3) = 255;
+                        d = d.add(4);
+                    }
+                }
             } else {
-                // Fast fixed-point bilinear scaling (cached x table) so text
-                // stays crisp instead of losing thin strokes via nearest-neighbor.
+                // Center-aligned 8-bit fixed-point bilinear interpolation for < 1.5x downscale or upscale.
                 if *x_map_key != (src_w, out_w) {
                     x_map.clear();
                     x_map.reserve(out_w);
-                    let max_sx = (src_w - 1) as u64;
+                    let max_sx = (src_w - 1) as f64;
+                    let ratio_x = src_w as f64 / out_w as f64;
                     for x in 0..out_w {
-                        let fx = if out_w > 1 {
-                            ((x as u64) * max_sx << 8) / ((out_w - 1) as u64)
-                        } else {
-                            0
-                        };
-                        let sx0 = (fx >> 8) as usize;
+                        let f = (((x as f64) + 0.5) * ratio_x - 0.5).clamp(0.0, max_sx);
+                        let sx0 = f.floor() as usize;
                         let sx1 = (sx0 + 1).min(src_w - 1);
-                        let wx = (fx & 0xFF) as u32;
-                        x_map.push((sx0 * 4, sx1 * 4, wx));
+                        let wx = ((f - sx0 as f64) * 256.0).round() as u32;
+                        x_map.push((sx0 * 4, sx1 * 4, wx.min(256)));
                     }
                     *x_map_key = (src_w, out_w);
                 }
-                let max_sy = (src_h - 1) as u64;
+                let max_sy = (src_h - 1) as f64;
+                let ratio_y = src_h as f64 / out_h as f64;
                 let dst_ptr = dst.as_mut_ptr();
                 for y in 0..out_h {
-                    let fy = if out_h > 1 {
-                        ((y as u64) * max_sy << 8) / ((out_h - 1) as u64)
-                    } else {
-                        0
-                    };
-                    let sy0 = (fy >> 8) as usize;
+                    let f = (((y as f64) + 0.5) * ratio_y - 0.5).clamp(0.0, max_sy);
+                    let sy0 = f.floor() as usize;
                     let sy1 = (sy0 + 1).min(src_h - 1);
-                    let wy = (fy & 0xFF) as u32;
+                    let wy = (((f - sy0 as f64) * 256.0).round() as u32).min(256);
                     let iwy = 256 - wy;
                     let row0 = src.add(sy0 * row_pitch);
                     let row1 = src.add(sy1 * row_pitch);
