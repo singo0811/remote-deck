@@ -91,10 +91,12 @@ export function SessionToolbar({
   const [hovering, setHovering] = useState(false);
   const [hotkeyOpen, setHotkeyOpen] = useState(false);
   const [qualityOpen, setQualityOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [sliderKbps, setSliderKbps] = useState(customBitrateKbps || 0);
   const bitrateDebounceRef = useRef(0);
   const qualityAnchorRef = useRef(null);
   const hotkeyAnchorRef = useRef(null);
+  const moreAnchorRef = useRef(null);
 
   useEffect(() => {
     setSliderKbps(customBitrateKbps || 0);
@@ -103,7 +105,7 @@ export function SessionToolbar({
   useEffect(() => () => window.clearTimeout(bitrateDebounceRef.current), []);
 
   useEffect(() => {
-    if (!qualityOpen && !hotkeyOpen) return undefined;
+    if (!qualityOpen && !hotkeyOpen && !moreOpen) return undefined;
     const onDown = (e) => {
       if (qualityOpen && qualityAnchorRef.current && !qualityAnchorRef.current.contains(e.target)) {
         setQualityOpen(false);
@@ -111,11 +113,15 @@ export function SessionToolbar({
       if (hotkeyOpen && hotkeyAnchorRef.current && !hotkeyAnchorRef.current.contains(e.target)) {
         setHotkeyOpen(false);
       }
+      if (moreOpen && moreAnchorRef.current && !moreAnchorRef.current.contains(e.target)) {
+        setMoreOpen(false);
+      }
     };
     const onKey = (e) => {
       if (e.key === 'Escape') {
         setQualityOpen(false);
         setHotkeyOpen(false);
+        setMoreOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
@@ -124,7 +130,7 @@ export function SessionToolbar({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [qualityOpen, hotkeyOpen]);
+  }, [qualityOpen, hotkeyOpen, moreOpen]);
 
   const chText = CHANNEL_TEXT[telemetry?.channel || sessionInfo?.channel] || '已连接';
   const rttText = telemetry?.rttMs != null ? `${telemetry.rttMs} ms` : '';
@@ -153,61 +159,55 @@ export function SessionToolbar({
     }, 180);
   };
 
+  const hasActiveMoreTool = Boolean(audioEnabled || clipSync || pointerLocked || privacyEnabled || recording || chatOpen);
+  const engineKind = streamState?.engine || sessionInfo?.engine;
+
   const controls = (
     <>
-      {tier === 'desktop' && (
-        <button
-          type="button"
-          className={`btn-ghost ${pinned ? 'active' : ''}`}
-          onClick={onTogglePin}
-          title={pinned ? '取消固定悬浮栏 (移开鼠标自动收起)' : '固定顶部悬浮栏'}
-        >
-          {pinned ? '已钉' : '钉住'}
-        </button>
-      )}
-
-      <button type="button" className="btn-ghost" onClick={onGoHome} title="返回主页 (保持会话在后台运行)">
-        主页
+      <button type="button" className="hud-icon-btn" onClick={onGoHome} title="返回主页（会话保持在线）" aria-label="返回主页">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M15 18l-6-6 6-6" />
+        </svg>
       </button>
 
-      <div className="hud-sep" />
-
-      {permissions?.view !== false && (
-        <button
-          type="button"
-          className={`btn-ghost ${activeTab === 'screen' ? 'active' : ''}`}
-          onClick={() => onChangeTab('screen')}
-        >
-          桌面
-        </button>
-      )}
-      {permissions?.files !== false && (
-        <button
-          type="button"
-          className={`btn-ghost ${activeTab === 'files' ? 'active' : ''}`}
-          onClick={() => onChangeTab('files')}
-        >
-          文件
-        </button>
-      )}
-      {permissions?.terminal !== false && (
-        <button
-          type="button"
-          className={`btn-ghost ${activeTab === 'terminal' ? 'active' : ''}`}
-          onClick={() => onChangeTab('terminal')}
-        >
-          终端
-        </button>
-      )}
-      {tier === 'desktop' && permissions?.view !== false && permissions?.terminal !== false && (
-        <button
-          type="button"
-          className={`btn-ghost ${activeTab === 'split' ? 'active' : ''}`}
-          onClick={() => onChangeTab('split')}
-        >
-          分屏
-        </button>
-      )}
+      <div className="hud-seg-group" role="tablist" aria-label="会话视图">
+        {permissions?.view !== false && (
+          <button
+            type="button"
+            className={`hud-seg-btn ${activeTab === 'screen' ? 'active' : ''}`}
+            onClick={() => onChangeTab('screen')}
+          >
+            桌面
+          </button>
+        )}
+        {permissions?.files !== false && (
+          <button
+            type="button"
+            className={`hud-seg-btn ${activeTab === 'files' ? 'active' : ''}`}
+            onClick={() => onChangeTab('files')}
+          >
+            文件
+          </button>
+        )}
+        {permissions?.terminal !== false && (
+          <button
+            type="button"
+            className={`hud-seg-btn ${activeTab === 'terminal' ? 'active' : ''}`}
+            onClick={() => onChangeTab('terminal')}
+          >
+            终端
+          </button>
+        )}
+        {tier === 'desktop' && permissions?.view !== false && permissions?.terminal !== false && (
+          <button
+            type="button"
+            className={`hud-seg-btn ${activeTab === 'split' ? 'active' : ''}`}
+            onClick={() => onChangeTab('split')}
+          >
+            分屏
+          </button>
+        )}
+      </div>
 
       {(activeTab === 'screen' || activeTab === 'split') && (
         <>
@@ -221,7 +221,7 @@ export function SessionToolbar({
             >
               {displays.map((d, i) => (
                 <option key={d.id ?? i} value={d.id ?? i}>
-                  屏幕 {i + 1}
+                  屏 {i + 1}
                 </option>
               ))}
             </select>
@@ -230,45 +230,38 @@ export function SessionToolbar({
           {sessionInfo?.engine === 'rust' && onChangeWindow && (
             <select
               className="hud-select"
-              style={{ maxWidth: '150px' }}
+              style={{ maxWidth: '132px' }}
               value={activeWindowId}
               onFocus={() => onRefreshWindows?.()}
               onChange={(e) => onChangeWindow(Number(e.target.value))}
               aria-label="单窗口远控"
-              title="切换为单应用窗口独立远控（OpenUU 模式）"
+              title="切换单应用窗口远控"
             >
               <option value={0}>全部桌面</option>
               {windows.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {(w.title || w.processName || `窗口 ${w.id}`).slice(0, 18)}
+                  {(w.title || w.processName || `窗口 ${w.id}`).slice(0, 16)}
                 </option>
               ))}
             </select>
           )}
 
-          <select
-            className="hud-select"
-            value={viewMode}
-            onChange={(e) => onChangeViewMode(e.target.value)}
-            aria-label="画面缩放模式"
-          >
-            <option value="fit">适应窗口</option>
-            <option value="original">原始 1:1</option>
-            <option value="stretch">铺满拉伸</option>
-          </select>
-
           <div className="hud-popover-anchor" ref={qualityAnchorRef}>
             <button
               type="button"
-              className={`btn-ghost ${qualityOpen || hasSharpEnhancement ? 'active' : ''}`}
+              className={`hud-pill-btn ${qualityOpen || hasSharpEnhancement ? 'active' : ''}`}
               aria-expanded={qualityOpen}
               onClick={() => {
                 setHotkeyOpen(false);
+                setMoreOpen(false);
                 setQualityOpen((v) => !v);
               }}
-              title="画质、分辨率、帧率、码率与清晰度增强设置"
+              title="画质、分辨率、帧率与编码设置"
             >
-              画质 {chroma444 ? '4:4:4' : curQualityLabel}{targetFps >= 45 ? ` ${targetFps}` : ''}
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z" />
+              </svg>
+              <span>{chroma444 ? '4:4:4' : curQualityLabel} {targetFps}</span>
             </button>
             {qualityOpen && (
               <div className="quality-popover" role="dialog" aria-label="画质与清晰度设置">
@@ -550,33 +543,22 @@ export function SessionToolbar({
         <div className="hud-popover-anchor" ref={hotkeyAnchorRef}>
           <button
             type="button"
-            className={`btn-ghost ${hotkeyOpen ? 'active' : ''}`}
+            className={`hud-pill-btn ${hotkeyOpen ? 'active' : ''}`}
             onClick={() => {
               setQualityOpen(false);
+              setMoreOpen(false);
               setHotkeyOpen((v) => !v);
             }}
           >
             快捷键
           </button>
           {hotkeyOpen && (
-            <div
-              className="modal-card"
-              style={{
-                position: 'absolute',
-                top: 'calc(100% + 6px)',
-                left: 0,
-                width: '210px',
-                padding: '6px',
-                gap: '2px',
-                zIndex: 60,
-              }}
-            >
+            <div className="hud-menu-popover">
               {HOTKEYS.map((hk) => (
                 <button
                   key={hk.label}
                   type="button"
-                  className="btn-ghost"
-                  style={{ justifyContent: 'flex-start', width: '100%' }}
+                  className="hud-menu-item"
                   onClick={() => {
                     setHotkeyOpen(false);
                     onSendHotkey(hk.vk, hk.mods);
@@ -590,94 +572,113 @@ export function SessionToolbar({
         </div>
       )}
 
-      <button type="button" className="btn-ghost" onClick={onSyncClipboard} title="推拉剪贴板">
-        剪贴板
-      </button>
-
-      {permissions?.control !== false && (
+      <div className="hud-popover-anchor" ref={moreAnchorRef}>
         <button
           type="button"
-          className={`btn-ghost ${clipSync ? 'active' : ''}`}
-          onClick={onToggleClipSync}
-          title="开启后远端复制内容自动同步到本机"
+          className={`hud-pill-btn ${moreOpen || hasActiveMoreTool ? 'active' : ''}`}
+          aria-expanded={moreOpen}
+          onClick={() => {
+            setQualityOpen(false);
+            setHotkeyOpen(false);
+            setMoreOpen((v) => !v);
+          }}
         >
-          {clipSync ? '剪贴同步中' : '同步'}
+          <span>工具</span>
+          {unreadChat > 0 && <span className="hud-unread-dot" />}
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+            <path d="M6 9l6 6 6-6" />
+          </svg>
         </button>
-      )}
+        {moreOpen && (
+          <div className="hud-tools-popover" role="dialog" aria-label="会话工具">
+            {(activeTab === 'screen' || activeTab === 'split') && (
+              <div className="hud-tools-row">
+                <span className="hud-tools-label">画面缩放</span>
+                <div className="seg-switch">
+                  {[['fit', '适应'], ['original', '1:1'], ['stretch', '铺满']].map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`seg-btn ${viewMode === k ? 'active' : ''}`}
+                      onClick={() => onChangeViewMode(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
-      {permissions?.audio !== false && (
-        <button
-          type="button"
-          className={`btn-ghost ${audioEnabled ? 'active' : ''}`}
-          onClick={onToggleAudio}
-        >
-          {audioEnabled ? '声音开' : '声音'}
-        </button>
-      )}
+            <div className="hud-tools-grid">
+              {permissions?.audio !== false && (
+                <button type="button" className={`hud-tool-tile ${audioEnabled ? 'active' : ''}`} onClick={onToggleAudio}>
+                  <span>{audioEnabled ? '声音已开' : '开启声音'}</span>
+                </button>
+              )}
+              <button type="button" className="hud-tool-tile" onClick={() => { setMoreOpen(false); onSyncClipboard(); }}>
+                <span>推拉剪贴板</span>
+              </button>
+              {permissions?.control !== false && (
+                <button type="button" className={`hud-tool-tile ${clipSync ? 'active' : ''}`} onClick={onToggleClipSync}>
+                  <span>{clipSync ? '剪贴同步中' : '自动剪贴同步'}</span>
+                </button>
+              )}
+              {permissions?.control !== false && tier === 'desktop' && (activeTab === 'screen' || activeTab === 'split') && (
+                <button type="button" className={`hud-tool-tile ${pointerLocked ? 'active' : ''}`} onClick={onTogglePointerLock}>
+                  <span>{pointerLocked ? '退出锁鼠标' : '锁定鼠标'}</span>
+                </button>
+              )}
+              {(activeTab === 'screen' || activeTab === 'split') && (
+                <>
+                  <button type="button" className={`hud-tool-tile ${privacyEnabled ? 'active' : ''}`} onClick={onTogglePrivacy}>
+                    <span>{privacyEnabled ? '退出防窥黑屏' : '防窥黑屏'}</span>
+                  </button>
+                  <button type="button" className="hud-tool-tile" onClick={() => { setMoreOpen(false); onScreenshot(); }}>
+                    <span>截图 PNG</span>
+                  </button>
+                  <button type="button" className={`hud-tool-tile ${recording ? 'danger' : ''}`} onClick={onToggleRecord}>
+                    <span>{recording ? '停止录屏' : '录制视频'}</span>
+                  </button>
+                </>
+              )}
+              <button type="button" className={`hud-tool-tile ${chatOpen ? 'active' : ''}`} onClick={() => { setMoreOpen(false); onToggleChat(); }}>
+                <span>{unreadChat > 0 ? `聊天 (${unreadChat})` : '实时聊天'}</span>
+              </button>
+              {tier === 'desktop' && (
+                <button type="button" className={`hud-tool-tile ${pinned ? 'active' : ''}`} onClick={onTogglePin}>
+                  <span>{pinned ? '取消固定顶栏' : '固定顶栏'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
-      {permissions?.control !== false && tier === 'desktop' && (activeTab === 'screen' || activeTab === 'split') && (
-        <button
-          type="button"
-          className={`btn-ghost ${pointerLocked ? 'active' : ''}`}
-          onClick={onTogglePointerLock}
-          title="锁定鼠标相对位移"
-        >
-          {pointerLocked ? '已锁鼠标' : '锁鼠标'}
-        </button>
-      )}
+      <div className="hud-sep" />
 
-      {(activeTab === 'screen' || activeTab === 'split') && (
-        <>
-          <button
-            type="button"
-            className={`btn-ghost ${privacyEnabled ? 'active' : ''}`}
-            onClick={onTogglePrivacy}
-          >
-            {privacyEnabled ? '黑屏中' : '防窥黑屏'}
-          </button>
-          <button type="button" className="btn-ghost" onClick={onScreenshot} title="保存当前画面为 PNG 截图">
-            截图
-          </button>
-          <button
-            type="button"
-            className={recording ? 'btn-danger-ghost active' : 'btn-ghost'}
-            onClick={onToggleRecord}
-            title="将远程画面录制为本地 WebM 视频"
-          >
-            {recording ? '停止录屏' : '录屏'}
-          </button>
-        </>
-      )}
-
-      <button
-        type="button"
-        className={`btn-ghost ${chatOpen ? 'active' : ''}`}
-        onClick={onToggleChat}
-      >
-        <span>聊天</span>
-        {unreadChat > 0 && <span className="badge-pill accent">{unreadChat}</span>}
-      </button>
-
-      <button type="button" className="btn-ghost" onClick={onToggleFullscreen}>
-        {tier === 'phone' ? '横屏' : '全屏'}
-      </button>
-
-      <span className="badge-pill ok">
+      <span className="hud-telemetry-pill">
+        <span className="status-dot ok" />
         <span>{chText}</span>
-        {fpsText && <span>{fpsText}</span>}
-        {rttText && <span>{rttText}</span>}
+        {fpsText && <span className="tabular-nums">{fpsText}</span>}
+        {rttText && <span className="tabular-nums">{rttText}</span>}
       </span>
 
-      {(streamState?.engine || sessionInfo?.engine) && (
+      {engineKind && (
         <span
-          className={`rd-engine-pill ${(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'rust' : ''}`}
+          className={`rd-engine-pill ${engineKind === 'rust' ? 'rust' : ''}`}
           title="远端原生采集引擎"
         >
-          {(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'Rust DXGI' : 'Go'}
+          {engineKind === 'rust' ? 'Rust' : 'Go'}
         </span>
       )}
 
-      <button type="button" className="btn-danger-ghost" onClick={onDisconnect}>
+      <button type="button" className="hud-icon-btn" onClick={onToggleFullscreen} title={tier === 'phone' ? '横屏' : '全屏'} aria-label="切换全屏">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+        </svg>
+      </button>
+
+      <button type="button" className="hud-disconnect-btn" onClick={onDisconnect}>
         断开
       </button>
     </>

@@ -36,6 +36,14 @@ export function saveRecentDevice(entry) {
   });
 }
 
+function platformArtClass(platform) {
+  const p = String(platform || '').toLowerCase();
+  if (p.includes('darwin') || p.includes('mac')) return 'os-art-mac';
+  if (p.includes('harmony')) return 'os-art-harmony';
+  if (p.includes('linux')) return 'os-art-linux';
+  return 'os-art-win';
+}
+
 function platformLabel(platform) {
   const p = String(platform || '').toLowerCase();
   if (p.includes('darwin') || p.includes('mac')) return 'macOS';
@@ -834,12 +842,18 @@ export function ConnectView({
                           {thumb ? (
                             <img src={thumb} alt={title} />
                           ) : (
-                            <div className="device-thumb-placeholder">
-                              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6">
-                                <rect x="2" y="4" width="20" height="14" rx="2.5" />
-                                <path d="M8 21h8M12 18v3" />
-                              </svg>
-                              <span>{platformLabel(item.platform)}</span>
+                            <div className={`device-thumb-placeholder device-thumb-art ${platformArtClass(item.platform)}`}>
+                              <div className="os-art-window">
+                                <div className="os-art-bar">
+                                  <span className="os-art-dot" />
+                                  <span className="os-art-dot" />
+                                  <span className="os-art-dot" />
+                                </div>
+                                <div className="os-art-lines">
+                                  <span />
+                                  <span />
+                                </div>
+                              </div>
                             </div>
                           )}
                           <div className="device-thumb-top">

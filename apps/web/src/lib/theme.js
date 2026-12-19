@@ -5,7 +5,7 @@ export function getThemeMode() {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
     if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
   } catch {}
-  return 'light';
+  return 'dark';
 }
 
 export function resolveEffectiveTheme(mode) {
@@ -14,12 +14,12 @@ export function resolveEffectiveTheme(mode) {
   try {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   } catch {
-    return 'light';
+    return 'dark';
   }
 }
 
 export function applyTheme(mode) {
-  const normalized = mode === 'dark' || mode === 'system' ? mode : 'light';
+  const normalized = mode === 'light' || mode === 'system' ? mode : 'dark';
   try {
     localStorage.setItem(THEME_STORAGE_KEY, normalized);
   } catch {}
@@ -28,7 +28,7 @@ export function applyTheme(mode) {
     document.documentElement.dataset.theme = effective;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', effective === 'dark' ? '#121316' : '#f4f5f7');
+      meta.setAttribute('content', effective === 'dark' ? '#080c14' : '#f4f6fa');
     }
   } catch {}
   return effective;

@@ -564,41 +564,58 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
     out_w = (out_w.max(64)) & !1;
     out_h = (out_h.max(64)) & !1;
 
-    let (bgra, capture_backend) = if req.window_id == 0 {
-        let displays = list_displays_cached();
-        if let Some(disp) = displays.iter().find(|d| d.id == disp_id).or_else(|| displays.first()) {
-            match crate::dxgi::capture_dxgi(disp, out_w, out_h) {
-                Ok((buf, _changed)) => (buf, "dxgi"),
-                Err(_) => (capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, 0)?, "gdi"),
-            }
-        } else {
-            (capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, 0)?, "gdi")
-        }
-    } else {
-        (capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, req.window_id)?, "window")
-    };
-    let hash = fast_frame_hash_hex(&bgra, out_w as usize, out_h as usize);
-    let (cursor_x, cursor_y, cursor_visible) = read_cursor(src_left, src_top, src_w, src_h);
+    let process_bgra = |bgra: &[u8], capture_backend: &str| -> Result<CaptureOutput, String> {
+        let hash = fast_frame_hash_hex(bgra, out_w as usize, out_h as usize);
+        let (cursor_x, cursor_y, cursor_visible) = read_cursor(src_left, src_top, src_w, src_h);
 
-    // If video streaming is active on this request, push raw BGRA into hardware encoder.
-    if req.video {
-        let codec = if req.video_codec.is_empty() { "h264" } else { req.video_codec.as_str() };
-        let fps = if req.fps > 0 { req.fps } else { 30 };
-        let q = if req.quality > 0 { req.quality } else { 80 };
-        if crate::video::start_video_encoder_if_needed(
-            out_w as usize,
-            out_h as usize,
-            fps,
-            q,
-            codec,
-            req.target_kbps,
-            req.chroma444,
-        )
-        .is_ok()
-        {
-            if hash != req.last_hash || req.force_key {
-                let _ = crate::video::push_video_bgra(&bgra);
+        // If video streaming is active on this request, push raw BGRA into hardware encoder.
+        if req.video {
+            let codec = if req.video_codec.is_empty() { "h264" } else { req.video_codec.as_str() };
+            let fps = if req.fps > 0 { req.fps } else { 30 };
+            let q = if req.quality > 0 { req.quality } else { 80 };
+            if crate::video::start_video_encoder_if_needed(
+                out_w as usize,
+                out_h as usize,
+                fps,
+                q,
+                codec,
+                req.target_kbps,
+                req.chroma444,
+            )
+            .is_ok()
+            {
+                let unchanged = !req.force_key && !req.last_hash.is_empty() && hash == req.last_hash;
+                if !unchanged {
+                    let _ = crate::video::push_video_bgra(bgra);
+                }
+                return Ok(CaptureOutput {
+                    meta: serde_json::json!({
+                        "reqId": req.req_id,
+                        "sessionId": req.session_id,
+                        "displayId": disp_id,
+                        "windowId": req.window_id,
+                        "width": out_w,
+                        "height": out_h,
+                        "nativeWidth": src_w,
+                        "nativeHeight": src_h,
+                        "codec": codec,
+                        "hash": hash,
+                        "unchanged": unchanged,
+                        "seq": req.seq,
+                        "cursorX": cursor_x,
+                        "cursorY": cursor_y,
+                        "cursorVisible": cursor_visible,
+                        "backend": capture_backend,
+                        "video": true,
+                        "engine": "rust",
+                    }),
+                    jpeg: Vec::new(),
+                });
             }
+        }
+
+        // Static-frame zero-encode skip for JPEG mode.
+        if !req.force_key && !req.last_hash.is_empty() && hash == req.last_hash {
             return Ok(CaptureOutput {
                 meta: serde_json::json!({
                     "reqId": req.req_id,
@@ -607,23 +624,24 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
                     "windowId": req.window_id,
                     "width": out_w,
                     "height": out_h,
+                    "nativeWidth": src_w,
+                    "nativeHeight": src_h,
                     "hash": hash,
-                    "unchanged": hash == req.last_hash && !req.force_key,
+                    "unchanged": true,
                     "seq": req.seq,
                     "cursorX": cursor_x,
                     "cursorY": cursor_y,
                     "cursorVisible": cursor_visible,
-                    "video": true,
+                    "backend": capture_backend,
                     "engine": "rust",
                 }),
                 jpeg: Vec::new(),
             });
         }
-    }
 
-    // Static-frame zero-encode skip for JPEG mode.
-    if !req.force_key && !req.last_hash.is_empty() && hash == req.last_hash {
-        return Ok(CaptureOutput {
+        let q = req.quality.clamp(30, 98) as u8;
+        let jpeg = encode_jpeg(bgra, out_w as u16, out_h as u16, q)?;
+        Ok(CaptureOutput {
             meta: serde_json::json!({
                 "reqId": req.req_id,
                 "sessionId": req.session_id,
@@ -631,8 +649,11 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
                 "windowId": req.window_id,
                 "width": out_w,
                 "height": out_h,
+                "nativeWidth": src_w,
+                "nativeHeight": src_h,
                 "hash": hash,
-                "unchanged": true,
+                "unchanged": false,
+                "dirty": false,
                 "seq": req.seq,
                 "cursorX": cursor_x,
                 "cursorY": cursor_y,
@@ -640,32 +661,25 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
                 "backend": capture_backend,
                 "engine": "rust",
             }),
-            jpeg: Vec::new(),
-        });
+            jpeg,
+        })
+    };
+
+    if req.window_id == 0 {
+        let displays = list_displays_cached();
+        if let Some(disp) = displays.iter().find(|d| d.id == disp_id).or_else(|| displays.first()) {
+            if let Ok(res) = crate::dxgi::with_dxgi_frame(disp, out_w, out_h, |bgra, _changed| {
+                process_bgra(bgra, "dxgi")
+            }) {
+                return res;
+            }
+        }
+        let bgra = capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, 0)?;
+        return process_bgra(&bgra, "gdi");
     }
 
-    let q = req.quality.clamp(30, 98) as u8;
-    let jpeg = encode_jpeg(&bgra, out_w as u16, out_h as u16, q)?;
-    Ok(CaptureOutput {
-        meta: serde_json::json!({
-            "reqId": req.req_id,
-            "sessionId": req.session_id,
-            "displayId": disp_id,
-            "windowId": req.window_id,
-            "width": out_w,
-            "height": out_h,
-            "hash": hash,
-            "unchanged": false,
-            "dirty": false,
-            "seq": req.seq,
-            "cursorX": cursor_x,
-            "cursorY": cursor_y,
-            "cursorVisible": cursor_visible,
-            "backend": capture_backend,
-            "engine": "rust",
-        }),
-        jpeg,
-    })
+    let bgra = capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, req.window_id)?;
+    process_bgra(&bgra, "window")
 }
 
 #[cfg(not(windows))]

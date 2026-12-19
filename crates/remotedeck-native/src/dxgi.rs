@@ -141,6 +141,8 @@ struct DxgiCapturer {
     cached_w: i32,
     cached_h: i32,
     cached_bgra: Vec<u8>,
+    x_map: Vec<usize>,
+    x_map_key: (usize, usize),
     disabled_until: Option<Instant>,
 }
 
@@ -159,6 +161,8 @@ impl DxgiCapturer {
             cached_w: 0,
             cached_h: 0,
             cached_bgra: Vec::new(),
+            x_map: Vec::new(),
+            x_map_key: (0, 0),
             disabled_until: None,
         }
     }
@@ -359,6 +363,8 @@ impl DxgiCapturer {
         out_w: usize,
         out_h: usize,
         dst: &mut Vec<u8>,
+        x_map: &mut Vec<usize>,
+        x_map_key: &mut (usize, usize),
     ) {
         let need = out_w * out_h * 4;
         if dst.len() != need {
@@ -375,15 +381,18 @@ impl DxgiCapturer {
                     );
                 }
             } else {
-                // Fast fixed-point nearest-neighbor scaling straight from staging VRAM readback.
-                let x_step = ((src_w as u64) << 16) / (out_w as u64);
-                let y_step = ((src_h as u64) << 16) / (out_h as u64);
-                let mut x_map = Vec::with_capacity(out_w);
-                let mut xf: u64 = 0;
-                for _ in 0..out_w {
-                    x_map.push(((xf >> 16) as usize).min(src_w - 1) * 4);
-                    xf += x_step;
+                if *x_map_key != (src_w, out_w) {
+                    x_map.clear();
+                    x_map.reserve(out_w);
+                    let x_step = ((src_w as u64) << 16) / (out_w as u64);
+                    let mut xf: u64 = 0;
+                    for _ in 0..out_w {
+                        x_map.push(((xf >> 16) as usize).min(src_w - 1) * 4);
+                        xf += x_step;
+                    }
+                    *x_map_key = (src_w, out_w);
                 }
+                let y_step = ((src_h as u64) << 16) / (out_h as u64);
                 let mut yf: u64 = 0;
                 let dst_ptr = dst.as_mut_ptr() as *mut u32;
                 for y in 0..out_h {
@@ -400,7 +409,7 @@ impl DxgiCapturer {
         }
     }
 
-    fn capture(&mut self, disp: &DisplayInfo, out_w: i32, out_h: i32) -> Result<(Vec<u8>, bool), String> {
+    fn capture_ref<'a>(&'a mut self, disp: &DisplayInfo, out_w: i32, out_h: i32) -> Result<(&'a [u8], bool), String> {
         self.ensure_init(disp)?;
         unsafe {
             let acquire: extern "system" fn(*mut c_void, u32, *mut u8, *mut *mut c_void) -> i32 =
@@ -410,12 +419,12 @@ impl DxgiCapturer {
 
             let mut frame_info = [0u8; 128];
             let mut res: *mut c_void = ptr::null_mut();
-            let hr = acquire(self.dupl, 10, frame_info.as_mut_ptr(), &mut res);
+            let hr = acquire(self.dupl, 8, frame_info.as_mut_ptr(), &mut res);
             let hr_u = hr as u32;
 
             if hr_u == DXGI_ERROR_WAIT_TIMEOUT {
                 if self.cached_w == out_w && self.cached_h == out_h && !self.cached_bgra.is_empty() {
-                    return Ok((self.cached_bgra.clone(), false));
+                    return Ok((&self.cached_bgra, false));
                 }
                 return Err("dxgi wait timeout before first frame".into());
             }
@@ -440,7 +449,7 @@ impl DxgiCapturer {
             {
                 com_release(res);
                 let _ = release_frame(self.dupl);
-                return Ok((self.cached_bgra.clone(), false));
+                return Ok((&self.cached_bgra, false));
             }
 
             let qi: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
@@ -490,11 +499,13 @@ impl DxgiCapturer {
                 out_w as usize,
                 out_h as usize,
                 &mut self.cached_bgra,
+                &mut self.x_map,
+                &mut self.x_map_key,
             );
             unmap_fn(self.context, self.staging, 0);
             self.cached_w = out_w;
             self.cached_h = out_h;
-            Ok((self.cached_bgra.clone(), true))
+            Ok((&self.cached_bgra, true))
         }
     }
 }
@@ -504,9 +515,15 @@ fn state() -> &'static Mutex<DxgiCapturer> {
     STATE.get_or_init(|| Mutex::new(DxgiCapturer::new()))
 }
 
-pub fn capture_dxgi(disp: &DisplayInfo, out_w: i32, out_h: i32) -> Result<(Vec<u8>, bool), String> {
+pub fn with_dxgi_frame<R>(
+    disp: &DisplayInfo,
+    out_w: i32,
+    out_h: i32,
+    f: impl FnOnce(&[u8], bool) -> R,
+) -> Result<R, String> {
     let mut g = state().lock().map_err(|_| "dxgi lock poisoned".to_string())?;
-    g.capture(disp, out_w, out_h)
+    let (buf, changed) = g.capture_ref(disp, out_w, out_h)?;
+    Ok(f(buf, changed))
 }
 
 pub fn release_dxgi() {
