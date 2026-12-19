@@ -49,6 +49,7 @@ echo.
 
 taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
 taskkill /IM remote-native.exe /T /F >nul 2>&1
+taskkill /IM remote-native-rs.exe /T /F >nul 2>&1
 
 rem A previous install can leave file handles/ACLs behind (the SYSTEM watchdog
 rem may still hold the old copy). Move it aside instead of deleting in place so
@@ -146,6 +147,7 @@ schtasks /Delete /TN "RemoteDeckHost" /F >nul 2>&1
 taskkill /IM remote-deck-svc.exe /T /F >nul 2>&1
 taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
 taskkill /IM remote-native.exe /T /F >nul 2>&1
+taskkill /IM remote-native-rs.exe /T /F >nul 2>&1
 taskkill /IM remote-tsnet.exe /T /F >nul 2>&1
 taskkill /IM cloudflared.exe /T /F >nul 2>&1
 
