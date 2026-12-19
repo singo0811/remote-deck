@@ -6,6 +6,8 @@ node_modules/
 dist/
 build/
 out/
+target/
+Cargo.lock
 
 # host agent native binaries (built by `npm run build:native` / `build:tsnet`)
 packages/host-agent/bin/

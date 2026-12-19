@@ -651,26 +651,33 @@ button {
   text-decoration: underline;
 }
 
-/* Two-Column RustDesk-Inspired Home Workbench */
+/* Two-Column Home Workbench (optimized for Ultrawide, Desktop, Landscape Tablet & Phone) */
 .home-split {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 20px;
   align-items: start;
-  max-width: 1360px;
+  width: 100%;
+  max-width: 1480px;
   margin: 0 auto;
 }
 
 .host-desk-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px;
+  border-radius: 12px;
+  padding: 18px;
   box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
   gap: 14px;
-  position: relative;
+  position: sticky;
+  top: 0;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.host-desk-card:hover {
+  border-color: var(--border-strong);
 }
 
 .host-head-row {
@@ -834,18 +841,44 @@ button {
 .connect-panel {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 14px 16px;
+  border-radius: 12px;
+  padding: 16px 18px;
   box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
+  gap: 12px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.connect-panel:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent), var(--shadow-sm);
+}
+
+.connect-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.connect-panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.connect-panel-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .connect-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(150px, 0.85fr) auto;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1.6fr) minmax(160px, 0.85fr) auto;
+  gap: 10px;
   align-items: center;
 }
 
@@ -976,23 +1009,25 @@ button {
 
 .device-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
+  gap: 14px;
 }
 
 .device-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-sm);
-  transition: border-color 0.14s, transform 0.14s;
+  transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
 }
 
 .device-card:hover {
-  border-color: var(--border-strong);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-strong));
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
 }
 
 .device-thumb {
@@ -1011,6 +1046,11 @@ button {
   height: 100%;
   object-fit: cover;
   display: block;
+  transition: transform 0.24s ease;
+}
+
+.device-card:hover .device-thumb img {
+  transform: scale(1.025);
 }
 
 .device-thumb-placeholder {
@@ -1383,9 +1423,11 @@ button {
 .session-float-hud {
   margin-top: 6px;
   max-width: calc(100% - 24px);
-  padding: 5px 8px;
-  border-radius: 9px;
-  background: var(--hud-bg);
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hud-bg) 88%, transparent);
+  backdrop-filter: blur(14px) saturate(145%);
+  -webkit-backdrop-filter: blur(14px) saturate(145%);
   border: 1px solid var(--hud-border);
   box-shadow: var(--shadow-md);
   color: var(--text);
@@ -1394,7 +1436,29 @@ button {
   align-items: center;
   gap: 4px;
   pointer-events: auto;
-  transition: transform 0.16s ease, opacity 0.16s ease;
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+}
+
+.rd-engine-pill {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  white-space: nowrap;
+}
+
+.rd-engine-pill.rust {
+  background: rgba(234, 88, 12, 0.13);
+  color: #ea580c;
+  border-color: rgba(234, 88, 12, 0.35);
 }
 
 .session-float-hud.hidden-auto {
@@ -1811,7 +1875,22 @@ button {
 
 /* Responsive Tiers (.tier-tablet & .tier-phone required by tests) */
 .tier-tablet .home-split {
-  grid-template-columns: 1fr;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 16px;
+}
+
+@media (max-width: 960px) {
+  .tier-tablet .home-split {
+    grid-template-columns: 1fr;
+  }
+  .tier-tablet .host-desk-card {
+    position: static;
+  }
+}
+
+.tier-tablet .device-grid {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
 }
 
 .tier-tablet .dual-fs-grid {
@@ -1824,12 +1903,20 @@ button {
 
 .tier-phone .rd-rail {
   width: 100%;
-  height: calc(52px + env(safe-area-inset-bottom));
-  padding: 4px 8px env(safe-area-inset-bottom);
+  height: calc(56px + env(safe-area-inset-bottom));
+  padding: 4px 10px env(safe-area-inset-bottom);
   flex-direction: row;
   justify-content: space-around;
   border-right: none;
   border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--rail-bg) 90%, transparent);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+}
+
+.tier-phone .rail-btn {
+  min-width: 52px;
+  height: 44px;
 }
 
 .tier-phone .rail-spacer {
@@ -1837,7 +1924,11 @@ button {
 }
 
 .tier-phone .home-scroll {
-  padding: 12px;
+  padding: 12px 12px 16px;
+}
+
+.tier-phone .host-desk-card {
+  position: static;
 }
 
 .tier-phone .home-split {

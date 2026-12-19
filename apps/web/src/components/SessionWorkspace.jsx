@@ -46,6 +46,8 @@ export function SessionWorkspace({
   const [filesOpened, setFilesOpened] = useState(() => (config.initialTab || 'screen') === 'files');
   const [displays, setDisplays] = useState([]);
   const [activeDisplayId, setActiveDisplayId] = useState(0);
+  const [remoteWindows, setRemoteWindows] = useState([]);
+  const [activeWindowId, setActiveWindowId] = useState(0);
   const [qualityPreset, setQualityPreset] = useState(initialPrefs.qualityKey);
   const [resolutionKey, setResolutionKey] = useState(initialPrefs.resolutionKey);
   const [targetFps, setTargetFps] = useState(initialPrefs.fps);
@@ -483,6 +485,8 @@ export function SessionWorkspace({
       onMessage: (msg) => {
         if (msg.type === MSG.DISPLAYS_INFO) {
           setDisplays(msg.displays || []);
+        } else if (msg.type === MSG.WINDOWS_INFO) {
+          setRemoteWindows(Array.isArray(msg.windows) ? msg.windows : []);
         } else if (msg.type === MSG.DISPLAY_MODE) {
           if (msg.ok) {
             const restored = Boolean(msg.restored);
@@ -1078,7 +1082,18 @@ export function SessionWorkspace({
         activeDisplayId={activeDisplayId}
         onChangeDisplay={(id) => {
           setActiveDisplayId(id);
-          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, displayId: id });
+          setActiveWindowId(0);
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, displayId: id, windowId: 0 });
+        }}
+        windows={remoteWindows}
+        activeWindowId={activeWindowId}
+        onRefreshWindows={() => {
+          transportRef.current?.sendJson({ type: MSG.SCREEN_WINDOWS });
+        }}
+        onChangeWindow={(winId) => {
+          const next = Number(winId) || 0;
+          setActiveWindowId(next);
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, windowId: next });
         }}
         viewMode={viewMode}
         onChangeViewMode={(nextMode) => {

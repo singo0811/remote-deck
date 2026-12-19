@@ -20,6 +20,7 @@ const CMD = {
   VIDEO_START: 0x0c,
   VIDEO_STOP: 0x0d,
   DISPLAY_MODE: 0x0e,
+  LIST_WINDOWS: 0x0f,
   PTY_OPEN: 0x10,
   PTY_INPUT: 0x11,
   PTY_RESIZE: 0x12,
@@ -37,13 +38,30 @@ const EVT = {
   PTY_EXIT: 0x92,
 };
 
-export function resolveNativeBinaryPath() {
-  const exeName = process.platform === 'win32' ? 'remote-native.exe' : 'remote-native';
+export function resolveNativeBinaryPath(env = process.env) {
+  const isWin = process.platform === 'win32';
+  const goName = isWin ? 'remote-native.exe' : 'remote-native';
+  const rustName = isWin ? 'remote-native-rs.exe' : 'remote-native-rs';
+  const binDir = path.resolve(__dirname, '../bin');
+  const goPath = path.join(binDir, goName);
+  const rustPath = path.join(binDir, rustName);
+  const enginePref = String(env?.REMOTEDECK_NATIVE_ENGINE || 'auto').trim().toLowerCase();
+
+  if (enginePref === 'rust') return rustPath;
+  if (enginePref === 'go') return goPath;
+  // Auto mode prefers the Rust native core (DXGI + WASAPI + ConPTY + single-window + AV1)
+  // when built, falling back to Go if the Rust binary is absent.
+  if (fs.existsSync(rustPath)) return rustPath;
+  return goPath;
+}
+
+export function resolveStunBinaryPath() {
+  const exeName = process.platform === 'win32' ? 'remotedeck-stun.exe' : 'remotedeck-stun';
   return path.resolve(__dirname, '../bin', exeName);
 }
 
 /**
- * Framed binary IPC bridge to the compiled Go native helper.
+ * Framed binary IPC bridge to the compiled Go/Rust native helper.
  */
 export class NativeBridge extends EventEmitter {
   constructor(options = {}) {
@@ -295,7 +313,12 @@ export class NativeBridge extends EventEmitter {
     return res.displays || [];
   }
 
-  captureFrame({ sessionId = '', displayId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
+  async listWindows() {
+    const res = await this.#requestJson(CMD.LIST_WINDOWS, {});
+    return res.windows || [];
+  }
+
+  captureFrame({ sessionId = '', displayId = 0, windowId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
     this.start();
     const reqId = this.#nextReqId();
     return new Promise((resolve, reject) => {
@@ -306,7 +329,7 @@ export class NativeBridge extends EventEmitter {
       this.capturePending.set(reqId, { reqId, frames: [], resolve, reject, timer });
       try {
         this.#sendJson(CMD.CAPTURE, {
-          reqId, sessionId, displayId, scale, maxWidth, quality, lastHash, seq, allowDirty,
+          reqId, sessionId, displayId, windowId, scale, maxWidth, quality, lastHash, seq, allowDirty,
           singleFrame, separateCursor, cursorShapeId, forceKey, video, videoCodec, chroma444, refineLossless, fps, paceMs, roiX, roiY, roiW, roiH,
         });
       } catch (err) {

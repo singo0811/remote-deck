@@ -37,6 +37,10 @@ export function SessionToolbar({
   displays,
   activeDisplayId,
   onChangeDisplay,
+  windows = [],
+  activeWindowId = 0,
+  onRefreshWindows,
+  onChangeWindow,
   viewMode,
   onChangeViewMode,
   qualityPreset,
@@ -218,6 +222,25 @@ export function SessionToolbar({
               {displays.map((d, i) => (
                 <option key={d.id ?? i} value={d.id ?? i}>
                   屏幕 {i + 1}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {sessionInfo?.engine === 'rust' && onChangeWindow && (
+            <select
+              className="hud-select"
+              style={{ maxWidth: '150px' }}
+              value={activeWindowId}
+              onFocus={() => onRefreshWindows?.()}
+              onChange={(e) => onChangeWindow(Number(e.target.value))}
+              aria-label="单窗口远控"
+              title="切换为单应用窗口独立远控（OpenUU 模式）"
+            >
+              <option value={0}>全部桌面</option>
+              {windows.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {(w.title || w.processName || `窗口 ${w.id}`).slice(0, 18)}
                 </option>
               ))}
             </select>
@@ -644,6 +667,15 @@ export function SessionToolbar({
         {fpsText && <span>{fpsText}</span>}
         {rttText && <span>{rttText}</span>}
       </span>
+
+      {(streamState?.engine || sessionInfo?.engine) && (
+        <span
+          className={`rd-engine-pill ${(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'rust' : ''}`}
+          title="远端原生采集引擎"
+        >
+          {(streamState?.engine || sessionInfo?.engine) === 'rust' ? 'Rust' : 'Go'}
+        </span>
+      )}
 
       <button type="button" className="btn-danger-ghost" onClick={onDisconnect}>
         断开

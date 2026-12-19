@@ -581,6 +581,10 @@ export function ConnectView({
 
             <div className="home-main">
               <form className="connect-panel" onSubmit={(e) => handleSubmitConnect(e, defaultLaunchTab)}>
+                <div className="connect-panel-head">
+                  <span className="connect-panel-title">快速连接远程设备</span>
+                  <span className="connect-panel-sub">支持识别码、局域网/组网地址或直接粘贴连接链接</span>
+                </div>
                 <div className="connect-row">
                   <input
                     ref={connectInputRef}

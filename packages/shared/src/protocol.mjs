@@ -45,6 +45,8 @@ export const MSG = Object.freeze({
   SCREEN_CONFIG: 'screen_config',
   SCREEN_DISPLAYS: 'screen_displays',
   DISPLAYS_INFO: 'displays_info',
+  SCREEN_WINDOWS: 'screen_windows',
+  WINDOWS_INFO: 'windows_info',
   DISPLAY_MODE: 'display_mode',
 
   // Audio & Privacy

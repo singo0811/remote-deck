@@ -43,7 +43,8 @@ import {
   sendPhoneInput,
   validatePhoneTarget,
 } from './phone-bridge.mjs';
-import { NativeBridge } from './native-bridge.mjs';
+import { NativeBridge, resolveStunBinaryPath } from './native-bridge.mjs';
+import { execFile } from 'node:child_process';
 import { FileService } from './file-service.mjs';
 import { QuickTunnel } from './tunnel.mjs';
 import { TsnetBridge } from './tsnet-bridge.mjs';
@@ -575,6 +576,7 @@ export class HostAgent {
     this.onApproveSession = options.onApproveSession || null;
     this.privacyEnabled = false;
     this.elevated = false;
+    this.nativeEngine = 'go';
     this.clipboardWatchActive = false;
     this.videoEncoderAvailable = false;
     this.videoCapabilities = { h264: false, hevc: false, chroma444: false };
@@ -1187,6 +1189,7 @@ export class HostAgent {
     try {
       const info = await this.native.getSysInfo?.();
       this.elevated = Boolean(info?.elevated);
+      this.nativeEngine = info?.engine || 'go';
       this.videoEncoderAvailable = Boolean(info?.videoEncoder);
       this.videoCapabilities = info?.videoCapabilities || {
         h264: this.videoEncoderAvailable,
@@ -1195,6 +1198,7 @@ export class HostAgent {
       };
     } catch {
       this.elevated = false;
+      this.nativeEngine = 'go';
       this.videoEncoderAvailable = false;
       this.videoCapabilities = { h264: false, hevc: false, chroma444: false };
     }
@@ -1682,6 +1686,30 @@ export class HostAgent {
               res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({ ok: false, error: err?.message || '隐私黑屏开关失败', status: this.getHostStatus() }));
             }
+            return;
+          }
+          if (url.pathname === '/api/host/nat-probe') {
+            const stunBin = resolveStunBinaryPath();
+            if (!fsSync.existsSync(stunBin)) {
+              res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'remotedeck-stun binary not built' }));
+              return;
+            }
+            execFile(stunBin, ['--timeout-ms', '1500'], { timeout: 6000 }, (err, stdout) => {
+              if (err) {
+                res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: err.message }));
+                return;
+              }
+              try {
+                const report = JSON.parse(String(stdout || '{}').trim());
+                res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: true, report }));
+              } catch {
+                res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: 'invalid STUN probe output' }));
+              }
+            });
             return;
           }
           res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
@@ -2214,7 +2242,16 @@ export class HostAgent {
   #prepareRtcPeer(sessionId, iceServers, approvalGate = null) {
     this.#closeRtcPeer(sessionId);
     try {
-      const pc = new RTCPeerConnection({ iceServers, maxMessageSize: 262144 });
+      const effectiveIce = Array.isArray(iceServers) && iceServers.length > 0
+        ? iceServers
+        : [{
+            urls: [
+              'stun:stun.chat.bilibili.com:3478',
+              'stun:stun.miwifi.com:3478',
+              'stun:stun.cloudflare.com:3478',
+            ],
+          }];
+      const pc = new RTCPeerConnection({ iceServers: effectiveIce, maxMessageSize: 262144 });
       const entry = {
         pc,
         pendingCandidates: [],
@@ -2420,6 +2457,7 @@ export class HostAgent {
     let refinePending = false;
     const streamConfig = {
       displayId: 0,
+      windowId: 0,
       fps: 18,
       scale: 0.75,
       quality: 70,
@@ -2723,6 +2761,7 @@ export class HostAgent {
                 displays,
                 channel: transport.channelName,
                 elevated: this.elevated,
+                engine: this.nativeEngine || 'go',
                 privacyEnabled: this.privacyEnabled,
                 videoEncoder: this.videoEncoderAvailable,
                 videoCapabilities: this.videoCapabilities,
@@ -3067,6 +3106,7 @@ export class HostAgent {
         const request = this.captureBridge.captureFrame({
           sessionId: sessionKey,
           displayId: streamConfig.displayId,
+          windowId: streamConfig.windowId || 0,
           scale: captureScale,
           maxWidth: eff.maxWidth || 0,
           singleFrame: Boolean(streamConfig.singleFrame),
@@ -3295,6 +3335,15 @@ export class HostAgent {
           session.sendJson({ type: MSG.DISPLAYS_INFO, displays });
           return;
         }
+        case MSG.SCREEN_WINDOWS: {
+          try {
+            const windows = await (this.native.listWindows?.() || []);
+            session.sendJson({ type: MSG.WINDOWS_INFO, windows: Array.isArray(windows) ? windows : [] });
+          } catch {
+            session.sendJson({ type: MSG.WINDOWS_INFO, windows: [] });
+          }
+          return;
+        }
         case MSG.DISPLAY_MODE: {
           if (!this.permissions.control) {
             session.sendJson({ type: MSG.DISPLAY_MODE, ok: false, error: '未开启控制权限' });
@@ -3329,6 +3378,7 @@ export class HostAgent {
             session.clearSuperseded();
           }
           if (typeof msg.displayId === 'number') streamConfig.displayId = msg.displayId;
+          if (Number.isFinite(msg.windowId)) streamConfig.windowId = Math.max(0, Math.round(msg.windowId));
           if (typeof msg.fps === 'number') streamConfig.fps = msg.fps;
           if (typeof msg.scale === 'number') streamConfig.scale = msg.scale;
           if (typeof msg.quality === 'number') streamConfig.quality = msg.quality;
@@ -3373,6 +3423,16 @@ export class HostAgent {
           if (typeof msg.displayId === 'number') {
             streamConfig.displayId = msg.displayId;
             needsFreshFrame = true;
+          }
+          if (Number.isFinite(msg.windowId)) {
+            const nextWin = Math.max(0, Math.round(msg.windowId));
+            if (nextWin !== (streamConfig.windowId || 0)) {
+              streamConfig.windowId = nextWin;
+              lastHash = '';
+              refinedHash = '';
+              forceKeyPending = true;
+              needsFreshFrame = true;
+            }
           }
           if (typeof msg.fps === 'number' && msg.fps !== streamConfig.fps) {
             streamConfig.fps = msg.fps;
@@ -3522,6 +3582,7 @@ export class HostAgent {
             button: msg.button || 'left',
             deltaY: msg.deltaY ?? msg.delta ?? 0,
             displayId: msg.displayId ?? streamConfig.displayId,
+            windowId: Number.isFinite(msg.windowId) ? Math.max(0, Math.round(msg.windowId)) : (streamConfig.windowId || 0),
           };
           try {
             await this.native.injectMouse(request, acknowledge);

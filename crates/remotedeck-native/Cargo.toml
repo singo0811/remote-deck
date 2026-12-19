@@ -1,0 +1,20 @@
+[package]
+name = "remotedeck-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "remote-native-rs"
+path = "src/main.rs"
+
+[dependencies]
+remotedeck-protocol = { path = "../remotedeck-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+jpeg-encoder.workspace = true
+png.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
