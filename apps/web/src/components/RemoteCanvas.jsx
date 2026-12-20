@@ -158,7 +158,9 @@ export function RemoteCanvas({
   const gestureRef = useRef(null);
   const longTimerRef = useRef(null);
   const rippleTimerRef = useRef(null);
-  const drawingChainRef = useRef(Promise.resolve());
+  const isDrawingRef = useRef(false);
+  const pendingDrawRef = useRef([]);
+  const unmountedRef = useRef(false);
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const pendingMoveRef = useRef(null);
@@ -236,13 +238,24 @@ export function RemoteCanvas({
 
   // Hand the canvas to the H.264/HEVC decoder and track size transitions.
   useEffect(() => {
+    unmountedRef.current = false;
     const player = videoRef?.current;
-    if (!player) return;
+    if (!player) {
+      return () => {
+        unmountedRef.current = true;
+      };
+    }
     player.attach(canvasRef.current);
     player.onCanvasResize = (w, h) => {
       setCanvasDim((cur) => (cur.w === w && cur.h === h ? cur : { w, h }));
     };
+    // If re-attaching onto a newly mounted canvas (e.g. after switching back from Terminal/Files),
+    // request an immediate keyframe so the screen repaints right away instead of staying blank.
+    if (player.decoded > 0) {
+      onRequestKeyFrameRef.current?.();
+    }
     return () => {
+      unmountedRef.current = true;
       if (player.onCanvasResize) player.onCanvasResize = null;
     };
   }, [videoRef]);
@@ -348,7 +361,8 @@ export function RemoteCanvas({
     }
   }, [pointerLockTrigger, onNotify]);
 
-  // Draw incoming full or dirty-rect JPEG frames sequentially onto canvas
+  // Draw incoming full or dirty-rect JPEG frames via a bounded single-in-flight pump
+  // so slow createImageBitmap() calls never accumulate an unbounded promise chain.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -370,9 +384,11 @@ export function RemoteCanvas({
     };
 
     const drawAt = (meta, drawable) => {
+      const targetCanvas = canvasRef.current;
+      if (!targetCanvas) return;
       const dirty = meta?.dirty;
       // Drop stale partial patches from an earlier resolution/scale and ask host for a full frame/IDR.
-      if (dirty && meta?.width > 0 && meta?.height > 0 && (canvas.width !== meta.width || canvas.height !== meta.height)) {
+      if (dirty && meta?.width > 0 && meta?.height > 0 && (targetCanvas.width !== meta.width || targetCanvas.height !== meta.height)) {
         onRequestKeyFrameRef.current?.();
         return;
       }
@@ -380,10 +396,10 @@ export function RemoteCanvas({
         dirty &&
         meta?.width > 0 &&
         meta?.height > 0 &&
-        canvas.width === meta.width &&
-        canvas.height === meta.height
+        targetCanvas.width === meta.width &&
+        targetCanvas.height === meta.height
       ) {
-        const ctx = canvas.getContext('2d', { alpha: false });
+        const ctx = targetCanvas.getContext('2d', { alpha: false });
         if (ctx) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
@@ -392,33 +408,33 @@ export function RemoteCanvas({
         return;
       }
       if (meta?.roi && meta.fullWidth > 0 && meta.fullHeight > 0) {
-        if (canvas.width !== meta.fullWidth || canvas.height !== meta.fullHeight) {
-          canvas.width = meta.fullWidth;
-          canvas.height = meta.fullHeight;
-          setCanvasDim({ w: canvas.width, h: canvas.height });
+        if (targetCanvas.width !== meta.fullWidth || targetCanvas.height !== meta.fullHeight) {
+          targetCanvas.width = meta.fullWidth;
+          targetCanvas.height = meta.fullHeight;
+          setCanvasDim({ w: targetCanvas.width, h: targetCanvas.height });
         }
-        const ctx = canvas.getContext('2d', { alpha: false });
+        const ctx = targetCanvas.getContext('2d', { alpha: false });
         if (ctx) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(
             drawable,
-            meta.roi.x * canvas.width,
-            meta.roi.y * canvas.height,
-            meta.roi.w * canvas.width,
-            meta.roi.h * canvas.height,
+            meta.roi.x * targetCanvas.width,
+            meta.roi.y * targetCanvas.height,
+            meta.roi.w * targetCanvas.width,
+            meta.roi.h * targetCanvas.height,
           );
         }
         return;
       }
       const targetW = meta?.width || drawable.width;
       const targetH = meta?.height || drawable.height;
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-        setCanvasDim({ w: canvas.width, h: canvas.height });
+      if (targetCanvas.width !== targetW || targetCanvas.height !== targetH) {
+        targetCanvas.width = targetW;
+        targetCanvas.height = targetH;
+        setCanvasDim({ w: targetCanvas.width, h: targetCanvas.height });
       }
-      const ctx = canvas.getContext('2d', { alpha: false });
+      const ctx = targetCanvas.getContext('2d', { alpha: false });
       if (ctx) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
@@ -426,60 +442,107 @@ export function RemoteCanvas({
       }
     };
 
-    drawingChainRef.current = drawingChainRef.current
-      .then(async () => {
-        if (typeof createImageBitmap === 'function') {
-          const decoded = await Promise.all(
-            queued.map(async (item) => {
-              const { meta, jpegBytes } = item;
-              if (!jpegBytes || jpegBytes.byteLength === 0) return { meta, bmp: null };
-              const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
-              try {
-                const bmp = await createImageBitmap(new Blob([jpegBytes], { type: mime }));
-                return { meta, bmp };
-              } catch {
-                return { meta, bmp: null };
+    pendingDrawRef.current.push(...queued);
+    // Keep only frames from the latest full frame onward BEFORE decoding bitmaps.
+    let latestFullIdx = -1;
+    for (let i = pendingDrawRef.current.length - 1; i >= 0; i -= 1) {
+      const p = pendingDrawRef.current[i];
+      if (p?.jpegBytes && p.jpegBytes.byteLength > 0 && !p.meta?.dirty) {
+        latestFullIdx = i;
+        break;
+      }
+    }
+    if (latestFullIdx > 0) {
+      const skipped = pendingDrawRef.current.splice(0, latestFullIdx);
+      for (const s of skipped) applyCursorMeta(s?.meta);
+    } else if (pendingDrawRef.current.length > 32) {
+      const skipped = pendingDrawRef.current.splice(0, pendingDrawRef.current.length - 32);
+      for (const s of skipped) applyCursorMeta(s?.meta);
+    }
+
+    if (isDrawingRef.current) return;
+    isDrawingRef.current = true;
+
+    const pump = async () => {
+      try {
+        while (!unmountedRef.current && pendingDrawRef.current.length > 0) {
+          // Drop superseded full frames right before decoding the batch.
+          let lastFull = -1;
+          for (let i = pendingDrawRef.current.length - 1; i >= 0; i -= 1) {
+            const p = pendingDrawRef.current[i];
+            if (p?.jpegBytes && p.jpegBytes.byteLength > 0 && !p.meta?.dirty) {
+              lastFull = i;
+              break;
+            }
+          }
+          if (lastFull > 0) {
+            const skipped = pendingDrawRef.current.splice(0, lastFull);
+            for (const s of skipped) applyCursorMeta(s?.meta);
+          }
+          const batch = pendingDrawRef.current.splice(0);
+          if (typeof createImageBitmap === 'function') {
+            const decoded = await Promise.all(
+              batch.map(async (item) => {
+                const { meta, jpegBytes } = item;
+                if (!jpegBytes || jpegBytes.byteLength === 0) return { meta, bmp: null };
+                const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
+                try {
+                  const bmp = await createImageBitmap(new Blob([jpegBytes], { type: mime }));
+                  return { meta, bmp };
+                } catch {
+                  return { meta, bmp: null };
+                }
+              }),
+            );
+            try {
+              if (unmountedRef.current) continue;
+              const hasNewerFull = Boolean(
+                pendingDrawRef.current.some((p) => p?.jpegBytes && !p?.meta?.dirty) ||
+                frameQueueRef?.current?.some((p) => p?.jpegBytes && !p?.meta?.dirty),
+              );
+              const lastFullIdx = decoded.reduce((acc, e, idx) => (e.bmp && !e.meta?.dirty ? idx : acc), -1);
+              for (let i = 0; i < decoded.length; i += 1) {
+                const entry = decoded[i];
+                applyCursorMeta(entry.meta);
+                if (hasNewerFull || i < lastFullIdx) continue;
+                if (entry.bmp) drawAt(entry.meta, entry.bmp);
               }
-            }),
-          );
-          try {
-            const hasNewerFull = Boolean(frameQueueRef?.current?.some((p) => p?.jpegBytes && !p?.meta?.dirty));
-            const lastFullIdx = decoded.reduce((acc, e, idx) => (e.bmp && !e.meta?.dirty ? idx : acc), -1);
-            for (let i = 0; i < decoded.length; i += 1) {
-              const entry = decoded[i];
-              applyCursorMeta(entry.meta);
-              if (hasNewerFull || i < lastFullIdx) continue;
-              if (entry.bmp) drawAt(entry.meta, entry.bmp);
+            } finally {
+              for (const entry of decoded) {
+                entry.bmp?.close();
+              }
             }
-          } finally {
-            for (const entry of decoded) {
-              entry.bmp?.close();
+          } else {
+            for (const item of batch) {
+              if (unmountedRef.current) break;
+              const { meta, jpegBytes } = item;
+              applyCursorMeta(meta);
+              if (!jpegBytes || jpegBytes.byteLength === 0) continue;
+              const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
+              const url = URL.createObjectURL(new Blob([jpegBytes], { type: mime }));
+              try {
+                await new Promise((resolve) => {
+                  const img = new Image();
+                  img.onload = () => {
+                    drawAt(meta, img);
+                    resolve();
+                  };
+                  img.onerror = resolve;
+                  img.src = url;
+                });
+              } finally {
+                URL.revokeObjectURL(url);
+              }
             }
           }
-          return;
         }
-        for (const item of queued) {
-          const { meta, jpegBytes } = item;
-          applyCursorMeta(meta);
-          if (!jpegBytes || jpegBytes.byteLength === 0) continue;
-          const mime = meta?.format === 'png' ? 'image/png' : 'image/jpeg';
-          const url = URL.createObjectURL(new Blob([jpegBytes], { type: mime }));
-          try {
-            await new Promise((resolve) => {
-              const img = new Image();
-              img.onload = () => {
-                drawAt(meta, img);
-                resolve();
-              };
-              img.onerror = resolve;
-              img.src = url;
-            });
-          } finally {
-            URL.revokeObjectURL(url);
-          }
-        }
-      })
-      .catch(() => {});
+      } catch {
+        // Keep draw loop resilient
+      } finally {
+        isDrawingRef.current = false;
+      }
+    };
+    void pump();
   }, [frameTick, frameRef, frameQueueRef]);
 
   const clientToNormalized = (clientX, clientY) => {

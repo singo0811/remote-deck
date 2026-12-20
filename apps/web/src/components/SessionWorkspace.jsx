@@ -134,6 +134,7 @@ export function SessionWorkspace({
   const h264WatchdogRef = useRef(0);
   const thumbTimerRef = useRef(0);
   const lastKeyReqAtRef = useRef(0);
+  const lastVideoRxAtRef = useRef(0);
   const hiResRef = useRef(false);
   const pointerLockedRef = useRef(false);
   const canControlRef = useRef(true);
@@ -196,6 +197,10 @@ export function SessionWorkspace({
     if (now - lastKeyReqAtRef.current < 900) return;
     lastKeyReqAtRef.current = now;
     transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, forceKey: true });
+  }, []);
+
+  const handleZoomChange = useCallback((z) => {
+    hiResRef.current = z > 1.8;
   }, []);
 
   const fallbackVideoCodec = (reason = 'timeout') => {
@@ -274,6 +279,36 @@ export function SessionWorkspace({
     return () => { alive = false; };
   }, []);
 
+  // Runtime video stall watchdog: recovers if H.264/HEVC decoder gets stuck waiting
+  // for an IDR or wedged mid-session (not just at initial startup).
+  useEffect(() => {
+    if (connState !== 'connected') return undefined;
+    const timer = window.setInterval(() => {
+      if (codecModeRef.current !== 'h264' && codecModeRef.current !== 'hevc') return;
+      const player = videoRef.current;
+      if (!player) return;
+      const now = Date.now();
+      const lastRx = lastVideoRxAtRef.current;
+      if (!lastRx) return;
+      const lastDec = player.lastDecodedAt || 0;
+      const receivingButNotDecoding = lastRx > lastDec && (now - lastRx < 4000);
+      if (receivingButNotDecoding) {
+        const stallMs = now - (lastDec || lastRx);
+        if (stallMs >= 6500) {
+          player.reset();
+          fallbackVideoCodec('timeout');
+          return;
+        }
+        if (stallMs >= 2500) {
+          requestKeyFrame();
+        }
+      } else if (player.waitingForKey && now - lastRx < 4000) {
+        requestKeyFrame();
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [connState, requestKeyFrame]);
+
   const writeImageToLocalClipboard = async (base64, silent) => {
     try {
       const bin = atob(base64);
@@ -312,7 +347,10 @@ export function SessionWorkspace({
         onStateChange?.(tabId, { rttMs: stats.rttMs, channel: stats.channel });
       },
       onChannelUpgrade: () => {},
-      onVideoDiscontinuity: () => videoRef.current?.reset(),
+      onVideoDiscontinuity: () => {
+        videoRef.current?.reset();
+        requestKeyFrame();
+      },
       onAuthenticated: (authInfo, channel) => {
         setReconnectMsg('');
         setConnState('connected');
@@ -452,7 +490,10 @@ export function SessionWorkspace({
         scheduleFramePaint();
       },
       onAudioFrame: (meta, pcmBytes) => audioRef.current?.pushPcm16(meta, pcmBytes),
-      onVideoFrame: (meta, data) => videoRef.current?.push(meta, data),
+      onVideoFrame: (meta, data) => {
+        lastVideoRxAtRef.current = Date.now();
+        videoRef.current?.push(meta, data);
+      },
       onPtyOutput: (id, payload) => {
         const text = utf8Decoder.current.decode(payload, { stream: true });
         ptyEventsRef.current.push({ kind: 'output', id, text });
@@ -1321,7 +1362,7 @@ export function SessionWorkspace({
               immersive={immersive}
               onToggleImmersive={() => setImmersive((v) => !v)}
               onDisconnect={onCloseSelf}
-              onZoomChange={(z) => { hiResRef.current = z > 1.8; }}
+              onZoomChange={handleZoomChange}
               onDropFiles={handleDropFiles}
               dropUploadProgress={dropUploadProgress}
               onCancelDropUpload={() => { dropUploadCancelRef.current = true; }}

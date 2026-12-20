@@ -489,6 +489,9 @@ function wrapVideoDataChannel(dc, onNeedKey) {
   let needsKey = true;
   return {
     isOpen: () => dc.readyState === 'open',
+    markKeyDelivered: () => {
+      needsKey = false;
+    },
     sendFrame: (frame, key) => {
       seq += 1;
       if (frame.byteLength > RTC_VIDEO_MAX_FRAME) {
@@ -703,6 +706,11 @@ export class HostAgent {
         if (this.videoOwner?.transport?.isOpen?.()) {
           this.videoOwner.sendJson({ type: MSG.SCREEN_CONFIG, streamState: this.lastVideoState });
         }
+      } else if (
+        (msg?.op === 'video_error' || (msg?.op === 'video_exit' && msg.code && msg.code !== 0)) &&
+        this.videoOwner?.transport?.isOpen?.()
+      ) {
+        this.videoOwner.fallbackToJpeg?.(msg.error || `video encoder exited (${msg.code || 'error'})`);
       }
       if (msg?.op) console.warn(`[remote-deck] native event ${msg.op}: ${JSON.stringify(msg).slice(0, 200)}`);
     };
@@ -737,6 +745,16 @@ export class HostAgent {
       const envelope = encodeBinaryEnvelope(FRAME_KIND.VIDEO, meta || {}, data);
       const key = Boolean(meta?.key);
       if (sess.videoTransport?.isOpen()) {
+        // Large IDRs (e.g. 250-700 KB ultrawide/4K keyframes) tear across unreliable
+        // 150ms SCTP lifetime packets; deliver them reliably over chunked control DC
+        // while keeping small IDRs and all P-frames on the low-latency unreliable video DC.
+        if (key && envelope.byteLength > 96 * 1024) {
+          const ok = sess.transport.sendBinary(envelope);
+          if (ok !== false) {
+            sess.videoTransport.markKeyDelivered?.();
+            return;
+          }
+        }
         sess.videoTransport.sendFrame(envelope, key);
       } else if (sess.transport.channelName === 'tunnel' || sess.transport.channelName === 'relay') {
         const queued = sess.transport.getBufferedAmount();
@@ -751,7 +769,18 @@ export class HostAgent {
         }
         sess.waitingForVideoKey = false;
         sess.transport.sendBinary(envelope);
-      } else if (sess.transport.getBufferedAmount() <= VIDEO_LATENCY_BUDGET_BYTES || key) {
+      } else {
+        const queued = sess.transport.getBufferedAmount();
+        if (!key && queued > VIDEO_LATENCY_BUDGET_BYTES) {
+          sess.waitingForVideoKey = true;
+          sess.requestVideoKey?.();
+          return;
+        }
+        if (sess.waitingForVideoKey && !key) {
+          sess.requestVideoKey?.();
+          return;
+        }
+        sess.waitingForVideoKey = false;
         sess.transport.sendBinary(envelope);
       }
     };
@@ -2507,6 +2536,26 @@ export class HostAgent {
     const heldKeys = new Map();
     const heldButtons = new Set();
     let authTimer = null;
+    let idleTimer = null;
+    let lastClientRxAt = Date.now();
+
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearInterval(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const startIdleTimer = () => {
+      clearIdleTimer();
+      lastClientRxAt = Date.now();
+      idleTimer = setInterval(() => {
+        if (!authenticated || superseded || !transport.isOpen()) return;
+        if (Date.now() - lastClientRxAt > 45_000) {
+          try { session.close(); } catch {}
+        }
+      }, 10_000);
+      idleTimer.unref?.();
+    };
 
     const clearStreamTimer = () => {
       if (!streamTimer) return;
@@ -2524,6 +2573,9 @@ export class HostAgent {
       markSuperseded: () => {
         if (superseded) return;
         superseded = true;
+        clearTimeout(authTimer);
+        authTimer = null;
+        clearIdleTimer();
         session.stopScreen();
         this.audioSessions.delete(session);
         this.clipboardWatchers.delete(session);
@@ -2534,6 +2586,7 @@ export class HostAgent {
       clearSuperseded: () => {
         if (!superseded) return;
         superseded = false;
+        if (authenticated) startIdleTimer();
         opts.onResumeFromSuperseded?.();
         this.#notifyStatus();
       },
@@ -2542,8 +2595,20 @@ export class HostAgent {
         if (nowMs - lastRecoveryKeyAt > 900) {
           lastRecoveryKeyAt = nowMs;
           forceKeyPending = true;
-          videoKickFrames = Math.max(videoKickFrames, 3);
+          videoKickFrames = Math.max(videoKickFrames, 4);
         }
+      },
+      fallbackToJpeg: (reason = 'video encoder unavailable') => {
+        if (streamConfig.codec !== 'h264' && streamConfig.codec !== 'hevc') return;
+        streamConfig.codec = 'jpeg';
+        releaseVideo();
+        lastHash = '';
+        refinedHash = '';
+        session.sendJson({
+          type: MSG.SCREEN_CONFIG,
+          codec: 'jpeg',
+          videoError: reason,
+        });
       },
       sendJson: (obj) => {
         transport.sendText(JSON.stringify(obj));
@@ -2584,6 +2649,7 @@ export class HostAgent {
       dispose: () => {
         clearTimeout(authTimer);
         authTimer = null;
+        clearIdleTimer();
         session.stopScreen();
         session.closeVideoTransport?.();
         session.phoneStream?.close();
@@ -2675,6 +2741,7 @@ export class HostAgent {
         this.#notifyStatus();
       },
       handleIncoming: async (data, isBinary) => {
+        lastClientRxAt = Date.now();
         if (isBinary) {
           if (!authenticated) return;
           if (!this.permissions.files) return;
@@ -2800,6 +2867,7 @@ export class HostAgent {
               authenticated = true;
               clearTimeout(authTimer);
               authTimer = null;
+              startIdleTimer();
               this.#clearDisconnectGraceTimers();
               const displays = await this.refreshDisplays();
               if (!transport.isOpen() || !this.sessions.has(session)) return;
@@ -2895,7 +2963,7 @@ export class HostAgent {
       if (isVideo) {
         this.videoOwner = session;
         forceKeyPending = true;
-        videoKickFrames = Math.max(videoKickFrames, 3);
+        videoKickFrames = Math.max(videoKickFrames, 4);
       } else {
         releaseVideo();
       }
@@ -3034,7 +3102,7 @@ export class HostAgent {
           if (nowMs - lastRecoveryKeyAt > 900) {
             lastRecoveryKeyAt = nowMs;
             forceKeyPending = true;
-            videoKickFrames = Math.max(videoKickFrames, 3);
+            videoKickFrames = Math.max(videoKickFrames, 4);
           }
         }
       }
@@ -3147,6 +3215,7 @@ export class HostAgent {
       }
 
       capturing = true;
+      let captureFailed = false;
       const startedAt = Date.now();
       try {
         frameSeq += 1;
@@ -3213,7 +3282,7 @@ export class HostAgent {
         if (meta.video) {
           lastHash = meta.hash || '';
           if (meta.hash && meta.hash !== prevContentHash) {
-            idleVideoTrailingFrames = Math.max(idleVideoTrailingFrames, 2);
+            idleVideoTrailingFrames = Math.max(idleVideoTrailingFrames, 4);
           }
           updateStableState();
           // Geometry / cursor heartbeat only; pixels arrive as VIDEO packets.
@@ -3355,17 +3424,22 @@ export class HostAgent {
           }
         }
       } catch (err) {
-        // Video encoder unavailable (e.g. ffmpeg missing) -> fall back to JPEG silently.
-        if (h264 && streaming && !this.videoCapture?.stop && (streamConfig.codec === 'h264' || streamConfig.codec === 'hevc')) {
-          streamConfig.codec = 'jpeg';
-          releaseVideo();
-          lastHash = '';
-          refinedHash = '';
-          session.sendJson({
-            type: MSG.SCREEN_CONFIG,
-            codec: 'jpeg',
-            videoError: err?.message || 'video encoder unavailable',
-          });
+        const msg = String(err?.message || '');
+        const supersededErr = msg.toLowerCase().includes('superseded');
+        if (!supersededErr) {
+          captureFailed = true;
+          // Video encoder unavailable (e.g. ffmpeg missing) -> fall back to JPEG silently.
+          if (h264 && streaming && !this.videoCapture?.stop && (streamConfig.codec === 'h264' || streamConfig.codec === 'hevc')) {
+            streamConfig.codec = 'jpeg';
+            releaseVideo();
+            lastHash = '';
+            refinedHash = '';
+            session.sendJson({
+              type: MSG.SCREEN_CONFIG,
+              codec: 'jpeg',
+              videoError: msg || 'video encoder unavailable',
+            });
+          }
         }
         // Keep streaming loop alive on transient frame grab error
       } finally {
@@ -3374,7 +3448,7 @@ export class HostAgent {
           this.videoCapture = null;
         }
         capturing = false;
-        scheduleNextFrame();
+        scheduleNextFrame(captureFailed ? 250 : 0);
       }
     };
 
@@ -3464,7 +3538,7 @@ export class HostAgent {
           refinedHash = '';
           refinePending = false;
           forceKeyPending = true;
-          videoKickFrames = Math.max(videoKickFrames, 3);
+          videoKickFrames = Math.max(videoKickFrames, 4);
           if (!streaming) {
             streaming = true;
             startPacer();
@@ -3568,13 +3642,13 @@ export class HostAgent {
             lastHash = '';
             refinedHash = '';
             forceKeyPending = true;
-            videoKickFrames = Math.max(videoKickFrames, 3);
+            videoKickFrames = Math.max(videoKickFrames, 4);
           } else if (msg.forceKey === true) {
             const nowMs = Date.now();
             if (nowMs - lastForcedKeyAt > 300) {
               lastForcedKeyAt = nowMs;
               forceKeyPending = true;
-              videoKickFrames = Math.max(videoKickFrames, 3);
+              videoKickFrames = Math.max(videoKickFrames, 4);
               lastHash = '';
               refinedHash = '';
             }
@@ -3607,7 +3681,7 @@ export class HostAgent {
             lastHash = '';
             refinedHash = '';
             forceKeyPending = true;
-            videoKickFrames = Math.max(videoKickFrames, 3);
+            videoKickFrames = Math.max(videoKickFrames, 4);
             session.sendJson({ type: MSG.PRIVACY_SET, ok: true, enabled: actual });
           } catch (err) {
             session.sendJson({

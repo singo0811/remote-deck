@@ -53,9 +53,9 @@ const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 #[cfg(windows)]
 const MONITORINFOF_PRIMARY: u32 = 1;
 
-fn displays_cache() -> &'static Mutex<Vec<DisplayInfo>> {
-    static CACHE: OnceLock<Mutex<Vec<DisplayInfo>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+fn displays_cache() -> &'static Mutex<(Vec<DisplayInfo>, Option<std::time::Instant>)> {
+    static CACHE: OnceLock<Mutex<(Vec<DisplayInfo>, Option<std::time::Instant>)>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((Vec::new(), None)))
 }
 
 fn saved_modes() -> &'static Mutex<Vec<(String, i32, i32, i32)>> {
@@ -168,7 +168,7 @@ pub fn list_displays_fresh() -> Result<Vec<DisplayInfo>, String> {
         return Err("no active displays found".into());
     }
     if let Ok(mut guard) = displays_cache().lock() {
-        *guard = list.clone();
+        *guard = (list.clone(), Some(std::time::Instant::now()));
     }
     Ok(list)
 }
@@ -180,8 +180,10 @@ pub fn list_displays_fresh() -> Result<Vec<DisplayInfo>, String> {
 
 pub fn list_displays_cached() -> Vec<DisplayInfo> {
     if let Ok(guard) = displays_cache().lock() {
-        if !guard.is_empty() {
-            return guard.clone();
+        if !guard.0.is_empty()
+            && guard.1.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false)
+        {
+            return guard.0.clone();
         }
     }
     list_displays_fresh().unwrap_or_default()
@@ -429,29 +431,38 @@ pub fn capture_bgra(
         }
 
         let mut captured_window = false;
-        let (cap_dc, cap_bmp, cap_w, cap_h) = if window_id != 0 {
+        let (cap_dc, cap_bmp, cap_old, cap_w, cap_h) = if window_id != 0 {
             let hwnd = window_id as usize as HWND;
             let wdc = CreateCompatibleDC(screen_dc);
-            let wbmp = CreateCompatibleBitmap(screen_dc, src_w, src_h);
-            let old = SelectObject(wdc, wbmp);
-            let ok = PrintWindow(hwnd, wdc, PW_RENDERFULLCONTENT);
-            if ok != 0 {
-                captured_window = true;
-                let _ = old;
-                (wdc, wbmp, src_w, src_h)
+            if wdc.is_null() {
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), src_w, src_h)
             } else {
-                SelectObject(wdc, old);
-                DeleteObject(wbmp);
-                DeleteDC(wdc);
-                (std::ptr::null_mut(), std::ptr::null_mut(), src_w, src_h)
+                let wbmp = CreateCompatibleBitmap(screen_dc, src_w, src_h);
+                if wbmp.is_null() {
+                    DeleteDC(wdc);
+                    (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), src_w, src_h)
+                } else {
+                    let old = SelectObject(wdc, wbmp);
+                    let ok = PrintWindow(hwnd, wdc, PW_RENDERFULLCONTENT);
+                    if ok != 0 {
+                        captured_window = true;
+                        (wdc, wbmp, old, src_w, src_h)
+                    } else {
+                        SelectObject(wdc, old);
+                        DeleteObject(wbmp);
+                        DeleteDC(wdc);
+                        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), src_w, src_h)
+                    }
+                }
             }
         } else {
-            (std::ptr::null_mut(), std::ptr::null_mut(), src_w, src_h)
+            (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), src_w, src_h)
         };
 
         let dst_bmp = CreateCompatibleBitmap(screen_dc, out_w, out_h);
         if dst_bmp.is_null() {
             if !cap_bmp.is_null() {
+                SelectObject(cap_dc, cap_old);
                 DeleteObject(cap_bmp);
                 DeleteDC(cap_dc);
             }
@@ -517,6 +528,7 @@ pub fn capture_bgra(
         SelectObject(mem_dc, old_dst);
         DeleteObject(dst_bmp);
         if !cap_bmp.is_null() {
+            SelectObject(cap_dc, cap_old);
             DeleteObject(cap_bmp);
             DeleteDC(cap_dc);
         }
@@ -743,35 +755,40 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
             .is_ok()
             {
                 let unchanged = !req.force_key && !dxgi_changed && !req.last_hash.is_empty() && hash == req.last_hash;
-                if !unchanged {
-                    let _ = crate::video::push_video_bgra(vid_buf);
+                let push_ok = if !unchanged {
+                    crate::video::push_video_bgra(vid_buf).is_ok()
+                } else {
+                    true
+                };
+                if push_ok {
+                    let mut meta = serde_json::json!({
+                        "reqId": req.req_id,
+                        "sessionId": req.session_id,
+                        "displayId": disp_id,
+                        "windowId": req.window_id,
+                        "width": vid_w,
+                        "height": vid_h,
+                        "nativeWidth": src_w,
+                        "nativeHeight": src_h,
+                        "codec": codec,
+                        "hash": hash,
+                        "unchanged": unchanged,
+                        "seq": req.seq,
+                        "cursorX": cursor_x,
+                        "cursorY": cursor_y,
+                        "cursorVisible": cursor_visible,
+                        "backend": capture_backend,
+                        "video": true,
+                        "engine": "rust",
+                    });
+                    if let Some(roi) = roi_meta {
+                        meta["roi"] = roi;
+                        meta["fullWidth"] = serde_json::json!(out_w);
+                        meta["fullHeight"] = serde_json::json!(out_h);
+                    }
+                    return Ok(CaptureOutput { meta, jpeg: Vec::new() });
                 }
-                let mut meta = serde_json::json!({
-                    "reqId": req.req_id,
-                    "sessionId": req.session_id,
-                    "displayId": disp_id,
-                    "windowId": req.window_id,
-                    "width": vid_w,
-                    "height": vid_h,
-                    "nativeWidth": src_w,
-                    "nativeHeight": src_h,
-                    "codec": codec,
-                    "hash": hash,
-                    "unchanged": unchanged,
-                    "seq": req.seq,
-                    "cursorX": cursor_x,
-                    "cursorY": cursor_y,
-                    "cursorVisible": cursor_visible,
-                    "backend": capture_backend,
-                    "video": true,
-                    "engine": "rust",
-                });
-                if let Some(roi) = roi_meta {
-                    meta["roi"] = roi;
-                    meta["fullWidth"] = serde_json::json!(out_w);
-                    meta["fullHeight"] = serde_json::json!(out_h);
-                }
-                return Ok(CaptureOutput { meta, jpeg: Vec::new() });
+                // Dead encoder / BrokenPipe: fall through cleanly to JPEG frame so screen never stalls.
             }
         }
 
@@ -830,10 +847,12 @@ pub fn capture_display(req: &CaptureReq) -> Result<CaptureOutput, String> {
     if req.window_id == 0 {
         let displays = list_displays_cached();
         if let Some(disp) = displays.iter().find(|d| d.id == disp_id).or_else(|| displays.first()) {
-            if let Ok(res) = crate::dxgi::with_dxgi_frame(disp, out_w, out_h, |bgra, changed| {
-                process_bgra(bgra, "dxgi", changed)
-            }) {
-                return res;
+            static DXGI_SCRATCH: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+            let scratch_lock = DXGI_SCRATCH.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut scratch) = scratch_lock.lock() {
+                if let Ok(changed) = crate::dxgi::capture_dxgi_into(disp, out_w, out_h, &mut scratch) {
+                    return process_bgra(&scratch, "dxgi", changed);
+                }
             }
         }
         let bgra = capture_bgra(src_left, src_top, src_w, src_h, out_w, out_h, 0)?;

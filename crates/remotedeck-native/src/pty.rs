@@ -2,9 +2,9 @@
 //! rolling ring buffer for PiuLink-style reconnectable output replay.
 
 use crate::ipc::{emit_json, emit_pty_opened, emit_pty_output};
-use remotedeck_protocol::{write_ipc_frame, PtyOpenReq, EVT_PTY_EXIT};
+use remotedeck_protocol::{PtyOpenReq, EVT_PTY_EXIT};
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -79,7 +79,7 @@ fn spawn_reader(mut r: Box<dyn Read + Send>, id: String, ring: Arc<Mutex<VecDequ
         }
         if emit_exit {
             let payload = serde_json::to_vec(&serde_json::json!({ "id": id, "code": 0 })).unwrap_or_default();
-            let _ = write_ipc_frame(&mut io::stdout(), EVT_PTY_EXIT, &payload);
+            crate::ipc::write_frame(EVT_PTY_EXIT, &payload);
         }
     });
 }
@@ -317,7 +317,7 @@ pub fn close_pty(id: &str) {
             let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             let payload = serde_json::to_vec(&serde_json::json!({ "id": id, "code": code }))
                 .unwrap_or_default();
-            let _ = write_ipc_frame(&mut io::stdout(), EVT_PTY_EXIT, &payload);
+            crate::ipc::write_frame(EVT_PTY_EXIT, &payload);
         }
     }
 }

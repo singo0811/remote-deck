@@ -532,6 +532,8 @@ impl DxgiCapturer {
             if let Err(e) = self.ensure_staging(tex) {
                 com_release(tex);
                 let _ = release_frame(self.dupl);
+                self.release();
+                self.disabled_until = Some(Instant::now() + Duration::from_secs(2));
                 return Err(e);
             }
 
@@ -555,6 +557,8 @@ impl DxgiCapturer {
             let mut mapped: D3d11MappedSubresource = std::mem::zeroed();
             let hr_m = map_fn(self.context, self.staging, 0, D3D11_MAP_READ, 0, &mut mapped);
             if hr_m < 0 || mapped.p_data.is_null() {
+                self.release();
+                self.disabled_until = Some(Instant::now() + Duration::from_secs(2));
                 return Err(format!("staging Map failed: 0x{:08x}", hr_m as u32));
             }
 
@@ -582,15 +586,21 @@ fn state() -> &'static Mutex<DxgiCapturer> {
     STATE.get_or_init(|| Mutex::new(DxgiCapturer::new()))
 }
 
-pub fn with_dxgi_frame<R>(
+/// Captures a DXGI frame into a reusable caller buffer and releases the DXGI
+/// mutex immediately before any ffmpeg / PNG / JPEG I/O runs.
+pub fn capture_dxgi_into(
     disp: &DisplayInfo,
     out_w: i32,
     out_h: i32,
-    f: impl FnOnce(&[u8], bool) -> R,
-) -> Result<R, String> {
+    dst: &mut Vec<u8>,
+) -> Result<bool, String> {
     let mut g = state().lock().map_err(|_| "dxgi lock poisoned".to_string())?;
     let (buf, changed) = g.capture_ref(disp, out_w, out_h)?;
-    Ok(f(buf, changed))
+    if dst.len() != buf.len() {
+        dst.resize(buf.len(), 0);
+    }
+    dst.copy_from_slice(buf);
+    Ok(changed)
 }
 
 pub fn release_dxgi() {

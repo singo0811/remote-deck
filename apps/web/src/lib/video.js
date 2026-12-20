@@ -37,6 +37,7 @@ export class H264Player {
     this.metaByTs = new Map();
     this.lastTsUs = 0;
     this.lastKeyReqAt = 0;
+    this.lastDecodedAt = 0;
     this.waitingForKey = true;
     this.hevcCodec = 'hev1.1.6.L150.90';
     this.hevc444Codec = 'hev1.4.10.L150.90';
@@ -192,6 +193,7 @@ export class H264Player {
         }
       }
       this.decoded += 1;
+      this.lastDecodedAt = Date.now();
     } finally {
       frame.close();
     }
@@ -218,6 +220,10 @@ export class H264Player {
     if (meta?.codecData && !isKey) return false;
     const streamCodec = meta?.codec === 'hevc' ? 'hevc' : 'h264';
     if (isKey && width > 0 && height > 0) {
+      if (this.decoder && this.decoder.decodeQueueSize > 3) {
+        // Recreate a wedged hardware decoder instead of keeping queued frames stuck.
+        this.reset();
+      }
       let codecStr;
       if (streamCodec === 'hevc') {
         const lvl = hevcLevelForResolution(width, height, Number(meta?.fps) || 30);
@@ -228,7 +234,10 @@ export class H264Player {
       }
       if (!this.configure(width, height, codecStr, streamCodec)) return false;
     }
-    if (!this.decoder) return false;
+    if (!this.decoder) {
+      this.#requestKeyFrame();
+      return false;
+    }
     // Resolution changed without a keyframe: pause deltas and ask host for an IDR.
     if (!isKey && width > 0 && height > 0 && this.codedWidth > 0 && (width !== this.codedWidth || height !== this.codedHeight)) {
       this.waitingForKey = true;
@@ -236,12 +245,15 @@ export class H264Player {
       return false;
     }
     if (this.waitingForKey) {
-      if (!isKey) return false;
+      if (!isKey) {
+        this.#requestKeyFrame();
+        return false;
+      }
       this.waitingForKey = false;
     }
-    // Bound decode queue depth without triggering restart loops on short network bursts.
+    // Bound decode queue depth: reset a wedged decoder so the next IDR starts clean.
     if (!isKey && this.decoder.decodeQueueSize > 5) {
-      this.waitingForKey = true;
+      this.reset();
       this.#requestKeyFrame();
       return false;
     }

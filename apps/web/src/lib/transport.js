@@ -660,12 +660,43 @@ export class RemoteTransport {
         }
       };
 
+      let disconnectGraceTimer = null;
+      const clearDisconnectGrace = () => {
+        if (disconnectGraceTimer) {
+          clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = null;
+        }
+      };
       pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') {
+          clearDisconnectGrace();
+          return;
+        }
+        if (
+          pc.connectionState === 'disconnected' &&
+          this.activeChannel?.dc === dc &&
+          !this.closed
+        ) {
+          if (!disconnectGraceTimer) {
+            disconnectGraceTimer = setTimeout(() => {
+              disconnectGraceTimer = null;
+              if (
+                this.activeChannel?.dc === dc &&
+                !this.closed &&
+                (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed')
+              ) {
+                this.#handleChannelDrop(this.activeChannel, 'P2P 连接已中断');
+              }
+            }, 4500);
+          }
+          return;
+        }
         if (
           (pc.connectionState === 'failed' || pc.connectionState === 'closed') &&
           this.activeChannel?.dc === dc &&
           !this.closed
         ) {
+          clearDisconnectGrace();
           this.#handleChannelDrop(this.activeChannel, 'P2P 连接已中断');
         } else if (
           pc.connectionState === 'failed' &&
@@ -673,6 +704,7 @@ export class RemoteTransport {
           !this.closed &&
           this.rtcPc === pc
         ) {
+          clearDisconnectGrace();
           if (this.rtcDc === dc) this.rtcDc = null;
           this.rtcPc = null;
           try { dc.onclose = null; dc.close(); } catch {}
@@ -687,6 +719,7 @@ export class RemoteTransport {
 
       let authed = false;
       let videoReceiving = false;
+      let reliableVideoKeySeen = false;
       let lastGapKeyReqAt = 0;
       pc.ondatachannel = ({ channel: video }) => {
         if (video.label !== RTC_VIDEO_CHANNEL || !authed || this.activeChannel?.dc !== dc) {
@@ -699,7 +732,12 @@ export class RemoteTransport {
           if (this.activeChannel?.dc !== dc || !(data instanceof ArrayBuffer || data instanceof Uint8Array)) return;
           const frame = assembler.push(data);
           if (!frame) return;
-          if (!videoReceiving || frame.gap) {
+          let isKey = false;
+          try {
+            const peek = decodeBinaryEnvelope(frame.data);
+            isKey = peek?.kind === FRAME_KIND.VIDEO && Boolean(peek?.meta?.key);
+          } catch {}
+          if ((!videoReceiving && (!reliableVideoKeySeen || isKey)) || frame.gap) {
             this.handlers.onVideoDiscontinuity?.();
             if (frame.gap) {
               const now = performance.now();
@@ -742,7 +780,10 @@ export class RemoteTransport {
             if (!assembled) return;
             raw = assembled;
           }
-          this.#handleBinary(raw, undefined, videoReceiving ? FRAME_KIND.VIDEO : undefined);
+          const delivered = this.#handleBinary(raw, undefined, videoReceiving ? FRAME_KIND.VIDEO : undefined, true);
+          if (delivered?.kind === FRAME_KIND.VIDEO && delivered?.key) {
+            reliableVideoKeySeen = true;
+          }
           return;
         }
         let msg;
@@ -979,11 +1020,12 @@ export class RemoteTransport {
     this.handlers.onMessage?.(msg);
   }
 
-  #handleBinary(raw, onlyKind, ignoredKind) {
+  #handleBinary(raw, onlyKind, ignoredKind, allowVideoKey = false) {
     this.lastRxAt = performance.now();
     try {
       const env = decodeBinaryEnvelope(raw);
-      if ((onlyKind !== undefined && env.kind !== onlyKind) || env.kind === ignoredKind) return;
+      const bypassIgnored = allowVideoKey && env.kind === FRAME_KIND.VIDEO && Boolean(env.meta?.key);
+      if ((onlyKind !== undefined && env.kind !== onlyKind) || (!bypassIgnored && env.kind === ignoredKind)) return null;
       this.bytesThisWindow += raw?.byteLength || 0;
       if (env.kind === FRAME_KIND.SCREEN) {
         const seq = env.meta?.seq;
@@ -1008,7 +1050,10 @@ export class RemoteTransport {
       } else if (env.kind === FRAME_KIND.PHONE_AUDIO) {
         this.handlers.onPhoneAudioFrame?.(env.meta, env.payload);
       }
-    } catch {}
+      return { kind: env.kind, key: Boolean(env.meta?.key) };
+    } catch {
+      return null;
+    }
   }
 
   disconnect(userInitiated = true) {

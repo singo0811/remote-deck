@@ -1,21 +1,27 @@
 use remotedeck_protocol::{
-    encode_pty_output_payload, encode_screen_frame_payload, write_ipc_frame, EVT_CLIPBOARD,
+    encode_pty_output_payload, encode_screen_frame_payload, EVT_CLIPBOARD,
     EVT_JSON, EVT_PTY_OPENED, EVT_PTY_OUTPUT, EVT_SCREEN_FRAME, EVT_VIDEO_PACKET,
 };
 use serde::Serialize;
-use std::io;
+use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
 
-fn stdout_lock() -> &'static Mutex<io::Stdout> {
-    static LOCK: OnceLock<Mutex<io::Stdout>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(io::stdout()))
+fn stdout_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub fn write_frame(frame_type: u8, payload: &[u8]) {
-    let Ok(mut out) = stdout_lock().lock() else {
+    let Ok(_guard) = stdout_lock().lock() else {
         return;
     };
-    let _ = write_ipc_frame(&mut *out, frame_type, payload);
+    let mut framed = Vec::with_capacity(5 + payload.len());
+    framed.push(frame_type);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(payload);
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(&framed);
+    let _ = out.flush();
 }
 
 pub fn write_json_frame<T: Serialize>(frame_type: u8, value: &T) {

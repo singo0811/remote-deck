@@ -2,8 +2,7 @@
 //! with automatic default-endpoint rebinding.
 
 use crate::ipc::emit_json;
-use remotedeck_protocol::{write_ipc_frame, EVT_AUDIO_FRAME};
-use std::io;
+use remotedeck_protocol::EVT_AUDIO_FRAME;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -135,7 +134,7 @@ fn emit_audio(codec: &str, sample_rate: u32, channels: usize, frames: usize, pay
     out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
     out.extend_from_slice(&meta);
     out.extend_from_slice(payload);
-    let _ = write_ipc_frame(&mut io::stdout(), EVT_AUDIO_FRAME, &out);
+    crate::ipc::write_frame(EVT_AUDIO_FRAME, &out);
 }
 
 #[cfg(windows)]

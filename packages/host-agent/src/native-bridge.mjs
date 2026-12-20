@@ -38,6 +38,10 @@ const EVT = {
   PTY_EXIT: 0x92,
 };
 
+const VALID_EVT_TYPES = new Set(Object.values(EVT));
+const MAX_IPC_FRAME_BYTES = 32 * 1024 * 1024;
+const MAX_CONSECUTIVE_CAPTURE_TIMEOUTS = 3;
+
 export function resolveNativeBinaryPath(env = process.env) {
   const isWin = process.platform === 'win32';
   const goName = isWin ? 'remote-native.exe' : 'remote-native';
@@ -72,6 +76,7 @@ export class NativeBridge extends EventEmitter {
     this.pending = new Map();
     this.capturePending = new Map();
     this.reqCounter = 0;
+    this.consecutiveCaptureTimeouts = 0;
     this.closing = false;
   }
 
@@ -81,6 +86,7 @@ export class NativeBridge extends EventEmitter {
       throw new Error(`Native helper binary not found at ${this.binaryPath}. Run "npm run build:native" first.`);
     }
     this.closing = false;
+    this.consecutiveCaptureTimeouts = 0;
     this.rxBuffer = Buffer.alloc(0);
     const proc = spawn(this.binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -161,10 +167,28 @@ export class NativeBridge extends EventEmitter {
     while (this.rxBuffer.length >= 5) {
       const frameType = this.rxBuffer[0];
       const len = this.rxBuffer.readUInt32BE(1);
+      if (!VALID_EVT_TYPES.has(frameType) || len > MAX_IPC_FRAME_BYTES) {
+        const err = new Error(`Native IPC framing corruption (type=0x${frameType.toString(16)}, len=${len})`);
+        this.emit('log', err.message);
+        this.rxBuffer = Buffer.alloc(0);
+        this.#restartCorruptedProcess(err);
+        return;
+      }
       if (this.rxBuffer.length < 5 + len) break;
       const payload = this.rxBuffer.subarray(5, 5 + len);
       this.rxBuffer = this.rxBuffer.subarray(5 + len);
       this.#handleFrame(frameType, payload);
+    }
+  }
+
+  #restartCorruptedProcess(err) {
+    const proc = this.proc;
+    this.proc = null;
+    this.rxBuffer = Buffer.alloc(0);
+    this.consecutiveCaptureTimeouts = 0;
+    this.#rejectAll(err);
+    if (proc) {
+      try { proc.kill(); } catch {}
     }
   }
 
@@ -238,6 +262,7 @@ export class NativeBridge extends EventEmitter {
       if (meta.more === true) return;
       this.capturePending.delete(entry.reqId);
       clearTimeout(entry.timer);
+      this.consecutiveCaptureTimeouts = 0;
       entry.resolve({ meta, jpeg, frames: entry.frames });
       return;
     }
@@ -318,18 +343,24 @@ export class NativeBridge extends EventEmitter {
     return res.windows || [];
   }
 
-  captureFrame({ sessionId = '', displayId = 0, windowId = 0, scale = 0.75, maxWidth = 0, quality = 70, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
+  captureFrame({ sessionId = '', displayId = 0, windowId = 0, scale = 0.75, maxWidth = 0, quality = 70, targetKbps = 0, lastHash = '', seq = 0, allowDirty = false, singleFrame = false, separateCursor = false, cursorShapeId = 0, forceKey = false, video = false, videoCodec = 'h264', chroma444 = false, refineLossless = false, fps = 20, paceMs = 0, roiX = 0, roiY = 0, roiW = 0, roiH = 0 } = {}) {
     this.start();
     const reqId = this.#nextReqId();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.capturePending.delete(reqId);
-        reject(new Error('Screen capture timed out'));
+        this.consecutiveCaptureTimeouts += 1;
+        const timeoutErr = new Error('Screen capture timed out');
+        if (this.consecutiveCaptureTimeouts >= MAX_CONSECUTIVE_CAPTURE_TIMEOUTS && this.proc) {
+          this.emit('log', `Native helper unresponsive after ${this.consecutiveCaptureTimeouts} capture timeouts; restarting`);
+          this.#restartCorruptedProcess(timeoutErr);
+        }
+        reject(timeoutErr);
       }, 5000);
       this.capturePending.set(reqId, { reqId, frames: [], resolve, reject, timer });
       try {
         this.#sendJson(CMD.CAPTURE, {
-          reqId, sessionId, displayId, windowId, scale, maxWidth, quality, lastHash, seq, allowDirty,
+          reqId, sessionId, displayId, windowId, scale, maxWidth, quality, targetKbps, lastHash, seq, allowDirty,
           singleFrame, separateCursor, cursorShapeId, forceKey, video, videoCodec, chroma444, refineLossless, fps, paceMs, roiX, roiY, roiW, roiH,
         });
       } catch (err) {

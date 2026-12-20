@@ -212,7 +212,6 @@ pub fn video_encoder_available() -> bool {
 
 struct ActiveEncoder {
     child: Child,
-    stdin: ChildStdin,
     running: Arc<AtomicBool>,
     started_at: Instant,
     width: usize,
@@ -227,6 +226,13 @@ struct ActiveEncoder {
 fn encoder_slot() -> &'static Mutex<Option<ActiveEncoder>> {
     static SLOT: OnceLock<Mutex<Option<ActiveEncoder>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Separate write lock so `stop_video_encoder()` can kill `ffmpeg` immediately
+/// without ever deadlocking against a blocked `stdin.write_all(bgra)` call.
+fn stdin_slot() -> &'static Mutex<Option<(Arc<AtomicBool>, ChildStdin)>> {
+    static STDIN: OnceLock<Mutex<Option<(Arc<AtomicBool>, ChildStdin)>>> = OnceLock::new();
+    STDIN.get_or_init(|| Mutex::new(None))
 }
 
 fn encoder_target_kbps(w: usize, h: usize, fps: i32, quality: i32) -> i32 {
@@ -757,13 +763,16 @@ fn pump_video_packets(
 }
 
 pub fn stop_video_encoder() {
-    if let Ok(mut guard) = encoder_slot().lock() {
-        if let Some(mut enc) = guard.take() {
-            enc.running.store(false, Ordering::SeqCst);
-            drop(enc.stdin);
-            let _ = enc.child.kill();
-            let _ = enc.child.wait();
-        }
+    let old = encoder_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(mut enc) = old {
+        enc.running.store(false, Ordering::SeqCst);
+        // Kill ffmpeg first: breaks the Windows anonymous pipe immediately so any
+        // blocked `stdin.write_all` on the capture worker wakes up with BrokenPipe.
+        let _ = enc.child.kill();
+        let _ = enc.child.wait();
+    }
+    if let Ok(mut wg) = stdin_slot().try_lock() {
+        *wg = None;
     }
 }
 
@@ -861,7 +870,10 @@ pub fn start_video_encoder_if_needed(
                 if let Ok(mut g) = tail_ref.lock() {
                     g.push_str(&String::from_utf8_lossy(&tmp[..n]));
                     if g.len() > 2048 {
-                        let drop_len = g.len() - 2048;
+                        let mut drop_len = g.len() - 2048;
+                        while drop_len < g.len() && !g.is_char_boundary(drop_len) {
+                            drop_len += 1;
+                        }
                         g.drain(0..drop_len);
                     }
                 }
@@ -885,10 +897,13 @@ pub fn start_video_encoder_if_needed(
         }
     });
 
+    let run_flag_stdin = Arc::clone(&run_flag);
+    if let Ok(mut wg) = stdin_slot().lock() {
+        *wg = Some((run_flag_stdin, stdin));
+    }
     if let Ok(mut guard) = encoder_slot().lock() {
         *guard = Some(ActiveEncoder {
             child,
-            stdin,
             running: run_flag,
             started_at: Instant::now(),
             width: w,
@@ -925,13 +940,28 @@ pub fn start_video_encoder_if_needed(
 }
 
 pub fn push_video_bgra(bgra: &[u8]) -> Result<(), String> {
-    let mut guard = encoder_slot().lock().map_err(|_| "encoder lock poisoned".to_string())?;
-    let Some(enc) = guard.as_mut() else {
-        return Err("video encoder not started".into());
+    let write_res = {
+        let mut wg = stdin_slot().lock().map_err(|_| "video stdin lock poisoned".to_string())?;
+        let Some((ref running, ref mut stdin)) = *wg else {
+            return Err("video encoder not started".into());
+        };
+        if !running.load(Ordering::Relaxed) {
+            return Err("video encoder stopped".into());
+        }
+        match stdin.write_all(bgra) {
+            Ok(()) => {
+                let _ = stdin.flush();
+                Ok(())
+            }
+            Err(e) => {
+                running.store(false, Ordering::SeqCst);
+                *wg = None;
+                Err(format!("video write failed: {e}"))
+            }
+        }
     };
-    enc.stdin
-        .write_all(bgra)
-        .map_err(|e| format!("video write failed: {e}"))?;
-    let _ = enc.stdin.flush();
-    Ok(())
+    if write_res.is_err() {
+        stop_video_encoder();
+    }
+    write_res
 }

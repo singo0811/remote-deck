@@ -65,11 +65,21 @@ fn main() {
     let stdin = io::stdin();
     let mut reader = BufReader::with_capacity(256 * 1024, stdin.lock());
 
-    // Dedicated single capture worker thread (no per-frame OS thread spawning,
-    // keeps input commands completely unblocked on the stdin reader thread).
+    // Dedicated single capture worker thread with stale-request coalescing so
+    // transient slow frames never build an infinite 5s-timeout backlog.
     let (cap_tx, cap_rx) = mpsc::channel::<CaptureReq>();
     thread::spawn(move || {
-        while let Ok(req) = cap_rx.recv() {
+        while let Ok(mut req) = cap_rx.recv() {
+            while let Ok(newer) = cap_rx.try_recv() {
+                if !req.req_id.is_empty() {
+                    emit_json(&serde_json::json!({
+                        "reqId": req.req_id,
+                        "op": "capture_error",
+                        "error": "superseded",
+                    }));
+                }
+                req = newer;
+            }
             match screen::capture_display(&req) {
                 Ok(out) => emit_screen_frame(&out.meta, &out.jpeg),
                 Err(err) => emit_json(&serde_json::json!({
