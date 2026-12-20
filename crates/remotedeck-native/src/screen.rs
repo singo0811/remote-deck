@@ -47,6 +47,22 @@ extern "system" {
 }
 
 #[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> BOOL;
+}
+
+#[cfg(windows)]
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+#[cfg(windows)]
 const CAPTUREBLT: u32 = 0x4000_0000;
 #[cfg(windows)]
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
@@ -67,6 +83,10 @@ fn saved_modes() -> &'static Mutex<Vec<(String, i32, i32, i32)>> {
 pub fn init_platform() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Request 1ms Windows multimedia timer resolution + high process priority so
+        // 60fps DXGI frame pacing and mouse/keyboard injection are never starved.
+        let _ = timeBeginPeriod(1);
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     }
     let _ = list_displays_fresh();
 }

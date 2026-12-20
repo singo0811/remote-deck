@@ -1,11 +1,11 @@
-const THEME_STORAGE_KEY = 'remotedeck.theme.v2';
+const THEME_STORAGE_KEY = 'remotedeck.theme.v3';
 
 export function getThemeMode() {
   try {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
     if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
   } catch {}
-  return 'dark';
+  return 'light';
 }
 
 export function resolveEffectiveTheme(mode) {
@@ -14,12 +14,12 @@ export function resolveEffectiveTheme(mode) {
   try {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   } catch {
-    return 'dark';
+    return 'light';
   }
 }
 
 export function applyTheme(mode) {
-  const normalized = mode === 'light' || mode === 'system' ? mode : 'dark';
+  const normalized = mode === 'dark' || mode === 'system' ? mode : 'light';
   try {
     localStorage.setItem(THEME_STORAGE_KEY, normalized);
   } catch {}
@@ -28,7 +28,7 @@ export function applyTheme(mode) {
     document.documentElement.dataset.theme = effective;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', effective === 'dark' ? '#080c14' : '#f4f6fa');
+      meta.setAttribute('content', effective === 'dark' ? '#0e151b' : '#f5f7fa');
     }
   } catch {}
   return effective;

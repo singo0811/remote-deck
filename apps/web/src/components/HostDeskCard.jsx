@@ -1,25 +1,136 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 
-export function SwitchRow({ title, desc, checked, onChange, disabled = false }) {
+export function SwitchRow({ icon = null, title, desc, checked, onChange, disabled = false, showStateLabel = true }) {
   return (
-    <div className="settings-row">
-      <div>
-        <div className="settings-row-title">{title}</div>
-        {desc ? <div className="settings-row-desc">{desc}</div> : null}
+    <div className="uu-setting-row">
+      <div className="uu-setting-left">
+        {icon ? <span className="uu-setting-icon" aria-hidden="true">{icon}</span> : null}
+        <div className="uu-setting-text">
+          <div className="settings-row-title">{title}</div>
+          {desc ? <div className="settings-row-desc">{desc}</div> : null}
+        </div>
       </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={Boolean(checked)}
-        disabled={disabled}
-        className={`rd-switch ${checked ? 'on' : ''}`}
-        onClick={() => onChange(!checked)}
-      >
-        <span className="rd-switch-thumb" />
-      </button>
+      <div className="uu-setting-right">
+        {showStateLabel ? <span className="uu-switch-state">{checked ? '开' : '关'}</span> : null}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={Boolean(checked)}
+          disabled={disabled}
+          className={`rd-switch ${checked ? 'on' : ''}`}
+          onClick={() => onChange(!checked)}
+        >
+          <span className="rd-switch-thumb" />
+        </button>
+      </div>
     </div>
   );
+}
+
+function SettingIcon({ name }) {
+  switch (name) {
+    case 'theme':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+        </svg>
+      );
+    case 'boot':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="18" height="14" rx="2.5" />
+          <path d="M9 11l2 2 4-4M8 21h8" />
+        </svg>
+      );
+    case 'shield':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z" />
+          <path d="M9.5 12l1.8 1.8 3.6-3.8" />
+        </svg>
+      );
+    case 'update':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
+          <path d="M21 3v5h-5" />
+        </svg>
+      );
+    case 'layout':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M9 4v16M3 10h18" />
+        </svg>
+      );
+    case 'lock':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="4" y="11" width="16" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+      );
+    case 'key':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="8" cy="15" r="4" />
+          <path d="M11 12l8.5-8.5M16 7l2.5 2.5M19 4l2 2" />
+        </svg>
+      );
+    case 'assist':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="11" height="9" rx="2" />
+          <rect x="10" y="11" width="11" height="9" rx="2" />
+        </svg>
+      );
+    case 'files':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+        </svg>
+      );
+    case 'keyboard':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2" y="6" width="20" height="12" rx="2" />
+          <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
+        </svg>
+      );
+    case 'network':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18" />
+        </svg>
+      );
+    case 'service':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="18" height="6" rx="1.5" />
+          <rect x="3" y="14" width="18" height="6" rx="1.5" />
+          <path d="M7 7h.01M7 17h.01" />
+        </svg>
+      );
+    case 'audio':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14" />
+        </svg>
+      );
+    case 'terminal':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M7 9l3 3-3 3M13 15h4" />
+        </svg>
+      );
+    default:
+      return null;
+  }
 }
 
 function formatGroupedId(id) {
@@ -39,15 +150,11 @@ export function publicAddressOf(hostStatus) {
 
 export function useHostDesk(desktopApi) {
   const [hostStatus, setHostStatus] = useState(null);
-  const [showPin, setShowPin] = useState(true);
+  const [showPin, setShowPin] = useState(false);
   const [qrTarget, setQrTarget] = useState('lan');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [adminAuto, setAdminAuto] = useState(false);
-  const [tunnelToken, setTunnelToken] = useState('');
-  const [tunnelHostname, setTunnelHostname] = useState('');
-  const [tsnetAuthKey, setTsnetAuthKey] = useState('');
-  const [tsAuthQrUrl, setTsAuthQrUrl] = useState('');
   const [svcStatus, setSvcStatus] = useState(null);
   const [svcMsg, setSvcMsg] = useState('');
   const [copiedMsg, setCopiedMsg] = useState('');
@@ -65,7 +172,7 @@ export function useHostDesk(desktopApi) {
         setQrTarget('wan');
       } else if (!st.tunnelUrl && prevTunnelRef.current) {
         prevTunnelRef.current = '';
-        setQrTarget(st.tsnet?.tailscaleIp ? 'mesh' : 'lan');
+        setQrTarget('lan');
       }
     };
     const loadStatus = async () => {
@@ -109,11 +216,6 @@ export function useHostDesk(desktopApi) {
 
     desktopApi.getAutoLaunch?.().then((val) => { if (mounted) setAutoLaunch(Boolean(val)); });
     desktopApi.getAdminAutostart?.().then((val) => { if (mounted) setAdminAuto(Boolean(val)); });
-    desktopApi.getTunnelConfig?.().then((cfg) => {
-      if (!mounted || !cfg) return;
-      setTunnelToken(cfg.token || '');
-      setTunnelHostname(cfg.hostname || '');
-    });
     desktopApi.getServiceStatus?.().then((st) => { if (mounted) setSvcStatus(st); });
 
     const unsub = desktopApi.onHostStatus((st) => {
@@ -135,16 +237,7 @@ export function useHostDesk(desktopApi) {
     return `${lan.httpUrl}/?mode=direct&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
   }, [hostStatus, pinSuffix]);
 
-  const meshShareUrl = useMemo(() => {
-    const tsIp = hostStatus?.tsnet?.tailscaleIp;
-    if (!tsIp) return '';
-    return `http://${tsIp}:${hostStatus?.lanPort || 9601}/?mode=direct&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
-  }, [hostStatus, pinSuffix]);
-
   const wanShareUrl = useMemo(() => {
-    if (hostStatus?.tunnelUrl) {
-      return `${hostStatus.tunnelUrl}/?mode=direct&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
-    }
     if (hostStatus?.relayUrl && hostStatus.relayConnected) {
       const httpRelay = hostStatus.relayUrl.replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:').replace(/\/ws$/i, '');
       return `${httpRelay}/?mode=relay&id=${encodeURIComponent(hostStatus.deviceId || '')}${pinSuffix}`;
@@ -152,7 +245,7 @@ export function useHostDesk(desktopApi) {
     return '';
   }, [hostStatus, pinSuffix]);
 
-  const activeQrUrl = wanShareUrl || meshShareUrl || primaryLanUrl;
+  const activeQrUrl = wanShareUrl || primaryLanUrl;
 
   useEffect(() => {
     if (!activeQrUrl) { setQrDataUrl(''); return; }
@@ -160,14 +253,6 @@ export function useHostDesk(desktopApi) {
       .then(setQrDataUrl)
       .catch(() => setQrDataUrl(''));
   }, [activeQrUrl]);
-
-  useEffect(() => {
-    const url = hostStatus?.tsnet?.authUrl;
-    if (!url) { setTsAuthQrUrl(''); return; }
-    QRCode.toDataURL(url, { width: 132, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
-      .then(setTsAuthQrUrl)
-      .catch(() => setTsAuthQrUrl(''));
-  }, [hostStatus?.tsnet?.authUrl]);
 
   const mcpSnippet = useMemo(() => {
     if (!hostStatus) return '';
@@ -267,13 +352,6 @@ export function useHostDesk(desktopApi) {
     setAutoLaunch,
     adminAuto,
     setAdminAuto,
-    tunnelToken,
-    setTunnelToken,
-    tunnelHostname,
-    setTunnelHostname,
-    tsnetAuthKey,
-    setTsnetAuthKey,
-    tsAuthQrUrl,
     svcStatus,
     svcMsg,
     copiedMsg,
@@ -284,128 +362,181 @@ export function useHostDesk(desktopApi) {
     handleTogglePerm,
     installSvc,
     uninstallSvc,
-    meshShareUrl,
     wanShareUrl,
     activeQrUrl,
     mcpSnippet,
   };
 }
 
-export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
+export function HostAssistCard({ desktopApi, state }) {
   const {
     hostStatus,
     showPin,
     setShowPin,
-    qrTarget,
-    setQrTarget,
     qrDataUrl,
     copiedMsg,
-    natState,
-    runNatProbe,
     flashMsg,
     copyText,
-    meshShareUrl,
-    wanShareUrl,
     activeQrUrl,
     handleTogglePerm,
-  } = state;
+  } = state || {};
 
   const [qrOpen, setQrOpen] = useState(false);
-  const [editingName, setEditingName] = useState(false);
-  const [nameDraft, setNameDraft] = useState('');
   const [pwModalOpen, setPwModalOpen] = useState(false);
   const [permPwDraft, setPermPwDraft] = useState('');
   const [pwModeDraft, setPwModeDraft] = useState('both');
 
   if (!desktopApi || !hostStatus) return null;
 
-  const modeLabel =
-    hostStatus.passwordMode === 'permanent'
-      ? '仅固定密码'
-      : hostStatus.passwordMode === 'temp'
-        ? '仅临时密码'
-        : '允许双密码';
-
-  const isWanReady = Boolean(hostStatus.relayConnected || hostStatus.tunnelUrl || hostStatus.tsnet?.tailscaleIp);
-  const netLabel = isWanReady ? '在线，随时可被连接' : '局域网在线';
-  const engineName = hostStatus.engine === 'rust' ? 'Rust DXGI' : hostStatus.engine === 'go' ? 'Go 兼容' : '旧版宿主';
-  const isStaleBackend = Boolean(
-    hostStatus.reusedHost &&
-    ((hostStatus.uiVersion && hostStatus.hostVersion && hostStatus.hostVersion !== hostStatus.uiVersion) || !hostStatus.engine),
-  );
   const shareBundle = hostStatus.pin
-    ? `识别码: ${hostStatus.deviceId}\n临时密码: ${hostStatus.pin}`
-    : `识别码: ${hostStatus.deviceId}`;
+    ? `设备ID: ${hostStatus.deviceId}\n验证码: ${hostStatus.pin}`
+    : `设备ID: ${hostStatus.deviceId}`;
+
+  const allowAssist = hostStatus.permissions?.view !== false;
 
   return (
-    <section className="host-desk-card">
-      <div className="host-head-row">
-        <div className="host-name-edit">
-          <span className={`status-dot ${isStaleBackend ? 'warn' : 'ok'}`} />
-          {editingName ? (
-            <form
-              style={{ display: 'flex', gap: '4px', flex: 1 }}
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (nameDraft.trim()) await desktopApi.setDeviceName?.(nameDraft.trim());
-                setEditingName(false);
-              }}
-            >
-              <input
-                type="text"
-                className="input-control"
-                style={{ height: '28px', fontSize: '13px' }}
-                value={nameDraft}
-                onChange={(e) => setNameDraft(e.target.value)}
-                autoFocus
-                onBlur={() => setEditingName(false)}
-              />
-            </form>
-          ) : (
-            <button
-              type="button"
-              className="host-name-btn"
-              title="点击修改本机名称"
-              onClick={() => {
-                setNameDraft(hostStatus.deviceName || '');
-                setEditingName(true);
-              }}
-            >
-              <span>{hostStatus.deviceName || '此设备'}</span>
-            </button>
+    <section className="uu-card uu-assist-self-card">
+      <div className="uu-card-head-row">
+        <div className="uu-card-title-inline">
+          <h3>本设备</h3>
+          {copiedMsg ? <span className="badge-pill ok">{copiedMsg}</span> : null}
+          {hostStatus.activeSessions > 0 && (
+            <span className="badge-pill ok">{hostStatus.activeSessions} 路连接中</span>
           )}
         </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <span
-            className={`rd-engine-pill ${hostStatus.engine === 'rust' ? 'rust' : ''}`}
-            title={isStaleBackend ? '当前连接的是后台旧版宿主服务' : '当前本机原生采集引擎'}
+        <div className="uu-setting-right">
+          <span className="uu-assist-toggle-label">允许他人远程协助</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={allowAssist}
+            className={`rd-switch ${allowAssist ? 'on' : ''}`}
+            onClick={() => handleTogglePerm('view')}
           >
-            {engineName}
-          </span>
-          {hostStatus.elevated ? (
-            <span className="badge-pill ok">管理员</span>
-          ) : desktopApi.relaunchAdmin ? (
+            <span className="rd-switch-thumb" />
+          </button>
+        </div>
+      </div>
+
+      <div className="uu-assist-cred-grid">
+        <div className="uu-assist-col">
+          <div className="uu-assist-field-label">本设备ID</div>
+          <button
+            type="button"
+            className="uu-assist-id-btn tabular-nums"
+            title="点击复制本设备ID"
+            onClick={() => copyText(hostStatus.deviceId, '设备 ID')}
+          >
+            {formatGroupedId(hostStatus.deviceId)}
+          </button>
+        </div>
+
+        <div className="uu-assist-col uu-assist-pin-col">
+          <div className="uu-assist-field-label">
+            <span>验证方式：</span>
+            <select
+              className="uu-inline-select"
+              aria-label="验证方式"
+              value={hostStatus.passwordMode || 'both'}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (next === 'permanent' && !hostStatus.hasPermanentPin) {
+                  setPwModeDraft('permanent');
+                  setPermPwDraft('');
+                  setPwModalOpen(true);
+                  return;
+                }
+                desktopApi.setPermanentPassword?.({ mode: next });
+              }}
+            >
+              <option value="both">临时验证码或固定密码</option>
+              <option value="temp">仅使用临时验证码</option>
+              <option value="permanent">仅使用固定密码</option>
+            </select>
+          </div>
+          <div className="uu-assist-pin-row">
+            <span className="uu-assist-pin-value tabular-nums">
+              {showPin ? (hostStatus.pin || '--------') : '••••••••'}
+            </span>
             <button
               type="button"
-              className="btn-ghost"
-              style={{ padding: '0 6px', height: '24px', fontSize: '11px' }}
-              onClick={() => desktopApi.relaunchAdmin()}
-              title="以管理员身份重启以支持 UAC 操作"
+              className="uu-icon-action-btn"
+              title={showPin ? '隐藏验证码' : '显示验证码'}
+              aria-label={showPin ? '隐藏验证码' : '显示验证码'}
+              onClick={() => setShowPin((v) => !v)}
             >
-              提权
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                {showPin ? (
+                  <>
+                    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </>
+                ) : (
+                  <>
+                    <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19C5.5 19 2 12 2 12a21.77 21.77 0 0 1 5.06-6.94" />
+                    <path d="M1 1l22 22" />
+                    <path d="M9.9 4.24A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-3.17 4.64" />
+                  </>
+                )}
+              </svg>
             </button>
-          ) : null}
+            <button
+              type="button"
+              className="uu-icon-action-btn"
+              title="刷新临时验证码"
+              aria-label="刷新临时验证码"
+              onClick={() => desktopApi.regeneratePin?.()}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="uu-icon-action-btn"
+              title="配置固定密码与安全策略"
+              aria-label="配置固定密码与安全策略"
+              onClick={() => {
+                setPwModeDraft(hostStatus.passwordMode || 'both');
+                setPermPwDraft('');
+                setPwModalOpen(true);
+              }}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+            </button>
+          </div>
+          <div className="uu-assist-caption">
+            {hostStatus.autoRotatePin ? '每次远控结束刷新' : '可随时手动刷新临时验证码'}
+          </div>
+        </div>
 
+        <div className="uu-assist-actions">
+          <button
+            type="button"
+            className="uu-outline-btn"
+            onClick={() => copyText(shareBundle, '设备ID与验证码')}
+          >
+            复制并分享
+          </button>
           <div className="qr-popover-wrap">
             <button
               type="button"
-              className={`btn-secondary btn-xs ${qrOpen ? 'btn-active-pill' : ''}`}
+              className="uu-icon-action-btn"
+              title="连接二维码"
+              aria-label="连接二维码"
               onClick={() => setQrOpen((v) => !v)}
             >
-              二维码
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM19 19h2v2h-2zM14 19h3v2h-3zM19 14h2v3h-2z" />
+              </svg>
             </button>
-
             <div className={`qr-popover ${qrOpen ? '' : 'collapsed'}`}>
               <img className="qr-img" src={qrDataUrl || './icon.svg'} alt="连接二维码" />
               <button type="button" className="btn-secondary btn-xs" style={{ width: '100%' }} onClick={() => copyText(activeQrUrl, '分享链接')}>
@@ -414,126 +545,6 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
             </div>
           </div>
         </div>
-      </div>
-
-      {isStaleBackend && (
-        <div className="host-stale-alert">
-          <strong>后台服务仍是旧版{hostStatus.hostVersion ? ` ${hostStatus.hostVersion}` : ''}</strong>
-          <span>当前界面为 {hostStatus.uiVersion}，重启看护服务后才会切换至 Rust 引擎。</span>
-        </div>
-      )}
-
-      <div className="host-cred-group">
-        <div className="host-field-label">
-          <span>本机识别码</span>
-          {copiedMsg ? <span className="badge-pill ok">{copiedMsg}</span> : null}
-        </div>
-        <div className="host-id-box">
-          <span className="host-id-value tabular-nums">{formatGroupedId(hostStatus.deviceId)}</span>
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => copyText(hostStatus.deviceId, '设备 ID')}
-          >
-            复制
-          </button>
-        </div>
-      </div>
-
-      <div className="host-cred-group">
-        <div className="host-field-label">
-          <span>临时访问密码</span>
-          <span>{hostStatus.autoRotatePin ? '断开自动换码' : modeLabel}</span>
-        </div>
-        <div className="host-pin-box">
-          <span className="host-pin-value tabular-nums">{showPin ? hostStatus.pin : '••••••'}</span>
-          <div style={{ display: 'flex', gap: '2px' }}>
-            <button type="button" className="btn-ghost" onClick={() => setShowPin((v) => !v)}>
-              {showPin ? '隐藏' : '显示'}
-            </button>
-            <button type="button" className="btn-ghost" onClick={() => desktopApi.regeneratePin()}>
-              换码
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <button
-        type="button"
-        className="host-share-btn"
-        onClick={() => copyText(shareBundle, '识别码与密码')}
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="9" y="9" width="13" height="13" rx="2" />
-          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-        </svg>
-        <span>一键复制连接信息</span>
-      </button>
-
-      <div className="host-perm-card">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
-          <span className="muted">固定密码（无人值守）</span>
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => {
-              setPwModeDraft(hostStatus.passwordMode || 'both');
-              setPermPwDraft('');
-              setPwModalOpen(true);
-            }}
-          >
-            {hostStatus.hasPermanentPin ? '修改' : '设置'}
-          </button>
-        </div>
-
-        <SwitchRow
-          title="连接需本机弹窗审批"
-          checked={Boolean(hostStatus.requireApproval)}
-          onChange={(val) => desktopApi.setSecurity?.({ requireApproval: val })}
-        />
-        <SwitchRow
-          title="允许远端控制键鼠"
-          checked={hostStatus.permissions?.control !== false}
-          onChange={() => handleTogglePerm('control')}
-        />
-        {hostStatus.activeSessions > 0 && (
-          <SwitchRow
-            title="本机防窥黑屏"
-            checked={Boolean(hostStatus.privacyEnabled)}
-            onChange={(val) => desktopApi.setPrivacy?.(val)}
-          />
-        )}
-      </div>
-
-      <div
-        className="host-status-strip"
-        onClick={() => onOpenSettings?.('network')}
-        title="点击查看设置"
-      >
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
-          <span className={`status-dot ${isWanReady ? 'ok' : 'warn'}`} />
-          <span>{netLabel}</span>
-        </span>
-        {hostStatus.activeSessions > 0 ? (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <span className="badge-pill ok">{hostStatus.activeSessions} 路连接</span>
-            {desktopApi?.disconnectAllSessions && (
-              <button
-                type="button"
-                className="btn-danger-ghost"
-                style={{ height: '22px', padding: '0 6px', fontSize: '11px' }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void desktopApi.disconnectAllSessions();
-                }}
-              >
-                全部断开
-              </button>
-            )}
-          </span>
-        ) : (
-          <span style={{ fontSize: '11.5px', opacity: 0.7 }}>设置</span>
-        )}
       </div>
 
       {pwModalOpen && (
@@ -593,16 +604,6 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
                   onChange={(e) => setPermPwDraft(e.target.value)}
                   placeholder="输入不少于 6 位固定密码"
                 />
-                {permPwDraft.trim().length > 0 && permPwDraft.trim().length < 6 && (
-                  <div style={{ fontSize: '12px', color: 'var(--danger, #e11d48)', marginTop: '4px' }}>
-                    固定密码长度至少需要 6 位
-                  </div>
-                )}
-                {pwModeDraft === 'permanent' && !hostStatus.hasPermanentPin && permPwDraft.trim().length < 6 && (
-                  <div style={{ fontSize: '12px', color: 'var(--danger, #e11d48)', marginTop: '4px' }}>
-                    尚未设置固定密码，保存「仅固定密码」前请先输入 6 位以上密码
-                  </div>
-                )}
               </div>
             </div>
             <div className="modal-foot">
@@ -628,9 +629,23 @@ export function HostHeroPanel({ desktopApi, state, onOpenSettings }) {
   );
 }
 
+export function HostHeroPanel({ desktopApi, state }) {
+  return <HostAssistCard desktopApi={desktopApi} state={state} />;
+}
+
 export function HostNetworkPanel({ desktopApi, state }) {
   return <HostSettingsPanel desktopApi={desktopApi} state={state} initialSection="network" />;
 }
+
+const SHORTCUT_ITEMS = [
+  { label: '使用被控端鼠标 / 解锁鼠标', keys: ['Ctrl', 'Alt', 'Enter'] },
+  { label: '远控窗口全屏 / 窗口化', keys: ['Ctrl', 'Alt', 'F'] },
+  { label: '切换上一个屏幕', keys: ['Ctrl', 'Alt', '←'] },
+  { label: '切换下一个屏幕', keys: ['Ctrl', 'Alt', '→'] },
+  { label: '开启 / 关闭防窥黑屏', keys: ['Ctrl', 'Alt', 'P'] },
+  { label: '显示 / 隐藏顶部工具栏', keys: ['Ctrl', '\\'] },
+  { label: '发送 Ctrl+Alt+Delete 组合键', keys: ['Ctrl', 'Alt', 'Del'] },
+];
 
 export function HostSettingsPanel({
   desktopApi,
@@ -648,16 +663,11 @@ export function HostSettingsPanel({
     setAutoLaunch,
     adminAuto,
     setAdminAuto,
-    tunnelToken,
-    setTunnelToken,
-    tunnelHostname,
-    setTunnelHostname,
-    tsnetAuthKey,
-    setTsnetAuthKey,
-    tsAuthQrUrl,
     svcStatus,
     svcMsg,
     copiedMsg,
+    natState,
+    runNatProbe,
     flashMsg,
     copyText,
     handleTogglePerm,
@@ -666,252 +676,315 @@ export function HostSettingsPanel({
     mcpSnippet,
   } = state || {};
 
-  const [section, setSection] = useState(initialSection);
+  const normalizeSection = (s) => (['general', 'security', 'keyboard', 'network'].includes(s) ? s : 'general');
+  const [section, setSection] = useState(() => normalizeSection(initialSection));
   const [permPwDraft, setPermPwDraft] = useState('');
-  const [advancedNetOpen, setAdvancedNetOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
 
-  const isWanReady = Boolean(hostStatus?.relayConnected || hostStatus?.tunnelUrl || hostStatus?.tsnet?.tailscaleIp);
+  const isWanReady = Boolean(hostStatus?.relayConnected);
 
   useEffect(() => {
-    setSection(initialSection);
+    setSection(normalizeSection(initialSection));
   }, [initialSection]);
 
+  const tabs = [
+    ['general', '常规'],
+    ...(desktopApi && hostStatus ? [['security', '安全']] : []),
+    ['keyboard', '键盘'],
+    ...(desktopApi && hostStatus ? [['network', '网络']] : []),
+  ];
+
   return (
-    <div className="settings-layout">
-      <nav className="settings-nav" aria-label="设置分类">
-        <button type="button" className={`settings-nav-btn ${section === 'general' ? 'active' : ''}`} onClick={() => setSection('general')}>
-          常规与外观
-        </button>
-        {desktopApi && hostStatus && (
-          <>
-            <button type="button" className={`settings-nav-btn ${section === 'security' ? 'active' : ''}`} onClick={() => setSection('security')}>
-              安全与权限
-            </button>
-            <button type="button" className={`settings-nav-btn ${section === 'network' ? 'active' : ''}`} onClick={() => setSection('network')}>
-              网络
-            </button>
-            <button type="button" className={`settings-nav-btn ${section === 'service' ? 'active' : ''}`} onClick={() => setSection('service')}>
-              服务与 MCP
-            </button>
-          </>
-        )}
-      </nav>
+    <div className="uu-page uu-settings-page">
+      <div className="uu-page-header">
+        <h1 className="uu-page-title">设置</h1>
+      </div>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', minWidth: 0 }}>
-        {copiedMsg && <div className="alert-info">{copiedMsg}</div>}
+      <div className="uu-underline-tabs" role="tablist" aria-label="设置分类">
+        {tabs.map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={section === id}
+            className={`uu-underline-tab ${section === id ? 'active' : ''}`}
+            onClick={() => setSection(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
+      {copiedMsg && <div className="alert-info">{copiedMsg}</div>}
+
+      <div className="uu-settings-stack">
         {section === 'general' && (
           <>
-          <div className="settings-group">
-            <div className="settings-row">
-              <div>
-                <div className="settings-row-title">界面主题</div>
-                <div className="settings-row-desc">选择浅色、深色或随系统自动切换</div>
-              </div>
-              <div className="seg-switch">
-                {[
-                  ['light', '浅色'],
-                  ['dark', '深色'],
-                  ['system', '跟随系统'],
-                ].map(([m, label]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`seg-btn ${themeMode === m ? 'active' : ''}`}
-                    onClick={() => onChangeTheme?.(m)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="settings-row">
-              <div>
-                <div className="settings-row-title">屏幕尺寸布局</div>
-                <div className="settings-row-desc">根据当前窗口自动适配桌面、平板或手机交互</div>
-              </div>
-              <select
-                className="compact-select"
-                value={layoutOverride}
-                onChange={(e) => onChangeLayoutOverride?.(e.target.value)}
-              >
-                <option value="auto">自动探测</option>
-                <option value="desktop">桌面布局</option>
-                <option value="tablet">平板布局</option>
-                <option value="phone">手机触控布局</option>
-              </select>
-            </div>
-
-            {desktopApi && (
-              <SwitchRow
-                title="开机自启动"
-                desc="随系统登录自动启动 RemoteDeck 并驻留托盘"
-                checked={autoLaunch}
-                onChange={async (val) => {
-                  const next = await desktopApi.setAutoLaunch?.(val);
-                  setAutoLaunch?.(Boolean(next));
-                }}
-              />
-            )}
-          </div>
-          {desktopApi && (
-            <div className="settings-group">
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">
-                    软件更新 (程序 v{updateState?.currentVersion || '1.2.12'}
-                    {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
-                      ? ` / 界面 v${updateState.activeWebVersion}`
-                      : ''}
-                    )
+            <div className="uu-card uu-settings-card">
+              <div className="uu-setting-row">
+                <div className="uu-setting-left">
+                  <span className="uu-setting-icon"><SettingIcon name="theme" /></span>
+                  <div className="uu-setting-text">
+                    <div className="settings-row-title">界面外观</div>
+                    <div className="settings-row-desc">默认极简浅色，支持深色磨砂或跟随系统自动切换</div>
                   </div>
-                  <div className="settings-row-desc">
-                    {updateState?.status === 'checking'
-                      ? '正在检查更新...'
-                      : updateState?.status === 'downloading'
-                        ? `正在下载${updateState.updateMode === 'hot' ? '前端热更新' : ''} v${updateState.latestVersion} (${updateState.progress || 0}%${updateState.totalBytes > 0 ? `, ${(updateState.downloadedBytes / (1024 * 1024)).toFixed(1)}/${(updateState.totalBytes / (1024 * 1024)).toFixed(1)} MB` : ''})`
-                        : updateState?.status === 'hot-ready'
-                          ? `前端热更新 v${updateState.latestVersion} 已就绪，点击立即热刷新（不断开连接）`
-                          : updateState?.status === 'ready'
-                            ? `v${updateState.latestVersion} 已下载并校验完成，重启即可完成升级`
-                            : updateState?.status === 'available'
-                              ? `发现${updateState.updateMode === 'hot' ? '轻量热更新' : '新版本'} v${updateState.latestVersion}`
-                              : updateState?.status === 'up-to-date'
-                                ? `已是最新版本 (v${updateState.latestVersion || updateState.activeWebVersion || updateState.currentVersion})`
-                                : updateState?.status === 'installing'
-                                  ? '正在应用更新并准备重启...'
-                                  : updateState?.status === 'error'
-                                    ? (updateState.downloadedBytes > 0
-                                      ? `更新下载中断 (${updateState.progress || 0}%): ${updateState.error || '网络异常'}`
-                                      : `更新失败: ${updateState.error || '网络异常'}`)
-                                    : '自动检测并获取最新版本'}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    disabled={updateState?.status === 'checking' || updateState?.status === 'downloading' || updateState?.status === 'installing'}
-                    onClick={() => desktopApi.checkForUpdates?.()}
-                  >
-                    {updateState?.status === 'checking' ? '检查中...' : '检查更新'}
-                  </button>
-                  {(updateState?.status === 'available' || (updateState?.status === 'error' && updateState?.downloadUrl)) && (
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={() => desktopApi.downloadUpdate?.()}
-                    >
-                      {updateState.status === 'error'
-                        ? (updateState.downloadedBytes > 0 ? '继续下载' : '重试下载')
-                        : (updateState.updateMode === 'hot' ? '立即热更新' : '下载更新')}
-                    </button>
-                  )}
-                  {(updateState?.status === 'ready' || updateState?.status === 'hot-ready') && (
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={async () => {
-                        const res = await desktopApi.installUpdate?.();
-                        if (res?.hotReloaded) {
-                          flashMsg?.('已热更新到最新界面');
-                        } else if (res && res.ok === false && res.error) {
-                          flashMsg?.(res.error);
-                        }
-                      }}
-                    >
-                      {updateState.status === 'hot-ready' ? '立即热刷新' : '立即重启升级'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => desktopApi.openUpdateRelease?.()}
-                  >
-                    版本下载页
-                  </button>
-                </div>
-              </div>
-
-              {updateState?.status === 'downloading' && (
-                <div className="rd-update-progress" aria-label="下载进度">
-                  <span style={{ width: `${Math.max(3, Math.min(100, updateState.progress || 0))}%` }} />
-                </div>
-              )}
-
-              {updateState?.releaseNotes && (updateState.status === 'available' || updateState.status === 'downloading' || updateState.status === 'ready') && (
-                <pre className="mcp-code-preview" style={{ maxHeight: '110px', whiteSpace: 'pre-wrap' }}>
-                  {updateState.releaseNotes.slice(0, 600)}
-                </pre>
-              )}
-
-              <SwitchRow
-                title="自动检查并后台下载更新"
-                desc="启动后自动检查新版本并在后台下载校验"
-                checked={updateState?.autoUpdate !== false}
-                onChange={(val) => desktopApi.setAutoUpdate?.(val)}
-              />
-            </div>
-          )}
-        </>
-        )}
-
-        {section === 'security' && desktopApi && hostStatus && (
-          <>
-            <div className="settings-group">
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">访问验证模式</div>
-                  <div className="settings-row-desc">同时允许临时验证码与固定密码，或单独限定一种</div>
                 </div>
                 <div className="seg-switch">
                   {[
-                    ['both', '双密码'],
-                    ['temp', '仅临时'],
-                    ['permanent', '仅固定'],
-                  ].map(([k, lbl]) => (
+                    ['light', '浅色'],
+                    ['dark', '深色'],
+                    ['system', '跟随系统'],
+                  ].map(([m, label]) => (
                     <button
-                      key={k}
+                      key={m}
                       type="button"
-                      className={`seg-btn ${hostStatus.passwordMode === k ? 'active' : ''}`}
-                      onClick={() => {
-                        if (k === 'permanent' && !hostStatus.hasPermanentPin) {
-                          flashMsg?.('请先在下方设置至少 6 位固定密码，再切换为仅固定密码模式', 2800);
-                          return;
-                        }
-                        desktopApi.setPermanentPassword?.({ mode: k });
-                      }}
+                      className={`seg-btn ${themeMode === m ? 'active' : ''}`}
+                      onClick={() => onChangeTheme?.(m)}
                     >
-                      {lbl}
+                      {label}
                     </button>
                   ))}
                 </div>
               </div>
 
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">设置固定密码</div>
-                  <div className="settings-row-desc">{hostStatus.hasPermanentPin ? '当前已设置固定访问密码' : '尚未设置固定密码'}</div>
+              {desktopApi && (
+                <>
+                  <SwitchRow
+                    icon={<SettingIcon name="boot" />}
+                    title="开机自动启动"
+                    desc="随系统登录自动启动 RemoteDeck 并驻留系统托盘"
+                    checked={autoLaunch}
+                    onChange={async (val) => {
+                      const next = await desktopApi.setAutoLaunch?.(val);
+                      setAutoLaunch?.(Boolean(next));
+                    }}
+                  />
+                  <SwitchRow
+                    icon={<SettingIcon name="shield" />}
+                    title="高权限计划任务自启"
+                    desc="以管理员权限开机自启，支持远控 UAC 弹窗与任务管理器"
+                    checked={adminAuto}
+                    onChange={async (val) => {
+                      const next = await desktopApi.setAdminAutostart?.(val);
+                      setAdminAuto?.(Boolean(next));
+                      if (Boolean(next) !== val) flashMsg?.('需要以管理员身份运行后才可创建计划任务');
+                    }}
+                  />
+                </>
+              )}
+            </div>
+
+            {desktopApi && (
+              <div className="uu-card uu-settings-card">
+                <SwitchRow
+                  icon={<SettingIcon name="update" />}
+                  title="自动更新"
+                  desc="开启后自动检查并在后台下载校验新版本"
+                  checked={updateState?.autoUpdate !== false}
+                  onChange={(val) => desktopApi.setAutoUpdate?.(val)}
+                />
+                <div className="uu-setting-row">
+                  <div className="uu-setting-left">
+                    <span className="uu-setting-icon"><SettingIcon name="service" /></span>
+                    <div className="uu-setting-text">
+                      <div className="settings-row-title">
+                        当前版本 v{updateState?.currentVersion || '1.2.18'}
+                        {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
+                          ? ` (界面 v${updateState.activeWebVersion})`
+                          : ''}
+                      </div>
+                      <div className="settings-row-desc">
+                        {updateState?.status === 'checking'
+                          ? '正在检查更新...'
+                          : updateState?.status === 'downloading'
+                            ? `正在下载 v${updateState.latestVersion} (${updateState.progress || 0}%)`
+                            : updateState?.status === 'hot-ready'
+                              ? `前端热更新 v${updateState.latestVersion} 已就绪`
+                              : updateState?.status === 'ready'
+                                ? `v${updateState.latestVersion} 已下载完成，点击重启升级`
+                                : updateState?.status === 'available'
+                                  ? `发现新版本 v${updateState.latestVersion}`
+                                  : updateState?.status === 'up-to-date'
+                                    ? '已是最新版本'
+                                    : updateState?.status === 'error'
+                                      ? `更新异常: ${updateState.error || '请稍后重试'}`
+                                      : 'Rust 原生采集与低延迟直连引擎'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="uu-setting-right">
+                    <button
+                      type="button"
+                      className="uu-outline-btn btn-sm"
+                      disabled={updateState?.status === 'checking' || updateState?.status === 'downloading' || updateState?.status === 'installing'}
+                      onClick={() => desktopApi.checkForUpdates?.()}
+                    >
+                      {updateState?.status === 'checking' ? '检查中...' : '检查更新'}
+                    </button>
+                    {(updateState?.status === 'available' || (updateState?.status === 'error' && updateState?.downloadUrl)) && (
+                      <button type="button" className="btn-primary btn-sm" onClick={() => desktopApi.downloadUpdate?.()}>
+                        {updateState.updateMode === 'hot' ? '立即热更新' : '下载更新'}
+                      </button>
+                    )}
+                    {(updateState?.status === 'ready' || updateState?.status === 'hot-ready') && (
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm"
+                        onClick={async () => {
+                          const res = await desktopApi.installUpdate?.();
+                          if (res?.hotReloaded) flashMsg?.('已热更新到最新界面');
+                        }}
+                      >
+                        {updateState.status === 'hot-ready' ? '立即热刷新' : '重启升级'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div style={{ display: 'flex', gap: '6px' }}>
+                {updateState?.status === 'downloading' && (
+                  <div className="rd-update-progress" style={{ margin: '0 22px 14px' }}>
+                    <span style={{ width: `${Math.max(3, Math.min(100, updateState.progress || 0))}%` }} />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="uu-card uu-settings-card">
+              <div className="uu-setting-row">
+                <div className="uu-setting-left">
+                  <span className="uu-setting-icon"><SettingIcon name="layout" /></span>
+                  <div className="uu-setting-text">
+                    <div className="settings-row-title">屏幕尺寸布局</div>
+                    <div className="settings-row-desc">根据窗口尺寸自动适配桌面、平板或手机交互</div>
+                  </div>
+                </div>
+                <select
+                  className="uu-select"
+                  value={layoutOverride}
+                  onChange={(e) => onChangeLayoutOverride?.(e.target.value)}
+                >
+                  <option value="auto">自动探测</option>
+                  <option value="desktop">桌面布局</option>
+                  <option value="tablet">平板布局</option>
+                  <option value="phone">手机触控布局</option>
+                </select>
+              </div>
+
+              {desktopApi && hostStatus && (
+                <>
+                  <div className="uu-setting-row">
+                    <div className="uu-setting-left">
+                      <span className="uu-setting-icon"><SettingIcon name="service" /></span>
+                      <div className="uu-setting-text">
+                        <div className="settings-row-title">Windows 开机看护服务</div>
+                        <div className="settings-row-desc">
+                          状态: {svcStatus?.running ? '运行中' : svcStatus?.installed ? '已安装' : '未安装'}
+                          {svcMsg ? ` (${svcMsg})` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="uu-setting-right">
+                      <button type="button" className="uu-outline-btn btn-sm" onClick={() => installSvc('user')}>用户服务</button>
+                      <button type="button" className="btn-ghost" onClick={() => installSvc('system')}>SYSTEM</button>
+                      {svcStatus?.installed && <button type="button" className="btn-danger-ghost" onClick={uninstallSvc}>卸载</button>}
+                    </div>
+                  </div>
+
+                  <div className="uu-setting-row">
+                    <div className="uu-setting-left">
+                      <span className="uu-setting-icon"><SettingIcon name="terminal" /></span>
+                      <div className="uu-setting-text">
+                        <div className="settings-row-title">AI Agent (MCP) 接入配置</div>
+                        <div className="settings-row-desc">供 Claude / Cursor / Codex 等本地客户端连接本机</div>
+                      </div>
+                    </div>
+                    <div className="uu-setting-right">
+                      <button type="button" className="uu-outline-btn btn-sm" onClick={() => copyText(mcpSnippet, 'MCP 配置')}>
+                        复制 JSON
+                      </button>
+                      <button type="button" className="btn-ghost" onClick={() => setMcpOpen((v) => !v)}>
+                        {mcpOpen ? '收起' : '查看'}
+                      </button>
+                    </div>
+                  </div>
+                  {mcpOpen && (
+                    <div style={{ padding: '0 22px 16px' }}>
+                      <pre className="mcp-code-preview">{mcpSnippet}</pre>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        )}
+
+        {section === 'security' && desktopApi && hostStatus && (
+          <>
+            <div className="uu-card uu-settings-card">
+              <SwitchRow
+                icon={<SettingIcon name="assist" />}
+                title="允许他人远程协助"
+                desc="关闭后其他设备无法拉取本机桌面画面"
+                checked={hostStatus.permissions?.view !== false}
+                onChange={() => handleTogglePerm('view')}
+              />
+              <SwitchRow
+                icon={<SettingIcon name="lock" />}
+                title="新设备连接需本机弹窗审批"
+                desc="新会话接入前在被控端弹出确认框，确认后才允许连接"
+                checked={Boolean(hostStatus.requireApproval)}
+                onChange={(val) => desktopApi.setSecurity?.({ requireApproval: val })}
+              />
+            </div>
+
+            <div className="uu-card uu-settings-card">
+              <div className="uu-setting-row">
+                <div className="uu-setting-left">
+                  <span className="uu-setting-icon"><SettingIcon name="key" /></span>
+                  <div className="uu-setting-text">
+                    <div className="settings-row-title">验证码连接方式</div>
+                    <div className="settings-row-desc">通过本机【设备ID】和【验证码】发起远程控制</div>
+                  </div>
+                </div>
+                <select
+                  className="uu-select"
+                  value={hostStatus.passwordMode || 'both'}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next === 'permanent' && !hostStatus.hasPermanentPin) {
+                      flashMsg?.('请先在下方设置至少 6 位固定密码，再切换为仅固定密码模式', 2800);
+                      return;
+                    }
+                    desktopApi.setPermanentPassword?.({ mode: next });
+                  }}
+                >
+                  <option value="both">临时验证码或固定密码</option>
+                  <option value="temp">仅使用临时验证码</option>
+                  <option value="permanent">仅使用固定密码</option>
+                </select>
+              </div>
+
+              <div className="uu-setting-row">
+                <div className="uu-setting-left">
+                  <span className="uu-setting-icon"><SettingIcon name="shield" /></span>
+                  <div className="uu-setting-text">
+                    <div className="settings-row-title">无人值守固定密码</div>
+                    <div className="settings-row-desc">{hostStatus.hasPermanentPin ? '已设置固定访问密码，输入新密码可更新' : '尚未设置，设置后支持无人值守远程连接'}</div>
+                  </div>
+                </div>
+                <div className="uu-setting-right">
                   <input
                     type="password"
                     className="input-control"
-                    style={{ width: '170px', height: '30px' }}
+                    style={{ width: '164px', height: '32px' }}
                     value={permPwDraft}
                     onChange={(e) => setPermPwDraft(e.target.value)}
-                    placeholder="输入固定密码"
+                    placeholder="至少 6 位固定密码"
                   />
                   <button
                     type="button"
                     className="btn-primary btn-sm"
                     onClick={async () => {
                       const clean = permPwDraft.trim();
-                      if (!clean) {
-                        flashMsg?.('请输入至少 6 位固定密码', 2400);
-                        return;
-                      }
                       if (clean.length < 6) {
                         flashMsg?.('固定密码长度不能少于 6 位', 2600);
                         return;
@@ -927,104 +1000,147 @@ export function HostSettingsPanel({
               </div>
 
               <SwitchRow
-                title="新设备连接需本机审批"
-                desc="新会话接入前弹出确认窗口"
-                checked={Boolean(hostStatus.requireApproval)}
-                onChange={(val) => desktopApi.setSecurity?.({ requireApproval: val })}
-              />
-              <SwitchRow
-                title="断开后自动更换临时密码"
-                desc="所有远端退出后立即刷新 8 位临时访问密码"
+                icon={<SettingIcon name="update" />}
+                title="远控结束后自动刷新临时验证码"
+                desc="所有远端退出后立即更换 8 位随机临时密码"
                 checked={Boolean(hostStatus.autoRotatePin)}
                 onChange={(val) => desktopApi.setSecurity?.({ autoRotatePin: val })}
               />
             </div>
 
-            <div className="settings-group">
-              {[
-                ['view', '允许观看屏幕画面', '关闭后远端无法拉取桌面图像'],
-                ['control', '允许鼠标与键盘输入', '关闭后远端仅可只读观看'],
-                ['audio', '允许系统音频转发', '将扬声器声音实时传输到控制端'],
-                ['files', '允许远程文件管理', '读写本地驱动器并上传下载文件'],
-                ['terminal', '允许打开远程终端', '启用远程 PowerShell / Shell 会话'],
-              ].map(([key, title, desc]) => (
-                <SwitchRow
-                  key={key}
-                  title={title}
-                  desc={desc}
-                  checked={hostStatus.permissions?.[key] !== false}
-                  onChange={() => handleTogglePerm(key)}
-                />
+            <div className="uu-card uu-settings-card">
+              <SwitchRow
+                icon={<SettingIcon name="keyboard" />}
+                title="允许鼠标与键盘操控"
+                desc="关闭后远端仅可只读观看，无法输入键鼠"
+                checked={hostStatus.permissions?.control !== false}
+                onChange={() => handleTogglePerm('control')}
+              />
+              <SwitchRow
+                icon={<SettingIcon name="files" />}
+                title="被远程协助时允许文件互传"
+                desc="开启后可通过拖拽或文件面板与主控端双向传输文件"
+                checked={hostStatus.permissions?.files !== false}
+                onChange={() => handleTogglePerm('files')}
+              />
+              <SwitchRow
+                icon={<SettingIcon name="audio" />}
+                title="允许系统声音同步转发"
+                desc="将本机扬声器音频低延迟传输到主控端"
+                checked={hostStatus.permissions?.audio !== false}
+                onChange={() => handleTogglePerm('audio')}
+              />
+              <SwitchRow
+                icon={<SettingIcon name="terminal" />}
+                title="允许远程终端会话"
+                desc="开启原生 ConPTY / PowerShell 远程终端支持"
+                checked={hostStatus.permissions?.terminal !== false}
+                onChange={() => handleTogglePerm('terminal')}
+              />
+            </div>
+          </>
+        )}
+
+        {section === 'keyboard' && (
+          <>
+            <div className="uu-card uu-settings-card">
+              <div className="uu-setting-row">
+                <div className="uu-setting-left">
+                  <span className="uu-setting-icon"><SettingIcon name="keyboard" /></span>
+                  <div className="uu-setting-text">
+                    <div className="settings-row-title">功能快捷键</div>
+                    <div className="settings-row-desc">按下以下组合键时，在控制端本地触发对应远控功能</div>
+                  </div>
+                </div>
+              </div>
+
+              {SHORTCUT_ITEMS.map((item) => (
+                <div key={item.label} className="uu-setting-row uu-shortcut-row">
+                  <div className="uu-setting-left" style={{ paddingLeft: '32px' }}>
+                    <div className="settings-row-title">{item.label}</div>
+                  </div>
+                  <div className="uu-keycap-group">
+                    {item.keys.map((k) => (
+                      <kbd key={k} className="uu-keycap">{k}</kbd>
+                    ))}
+                  </div>
+                </div>
               ))}
+            </div>
+
+            <div className="uu-card uu-settings-card">
+              <div className="uu-setting-row">
+                <div className="uu-setting-left">
+                  <span className="uu-setting-icon"><SettingIcon name="shield" /></span>
+                  <div className="uu-setting-text">
+                    <div className="settings-row-title">直通物理扫描码与嵌套远控兼容</div>
+                    <div className="settings-row-desc">
+                      已默认启用硬件扫描码映射、中文输入法即时上屏与多层嵌套远控兼容，无需额外配置。
+                    </div>
+                  </div>
+                </div>
+                <span className="badge-pill ok">已开启</span>
+              </div>
             </div>
           </>
         )}
 
         {section === 'network' && desktopApi && hostStatus && (
-          <div className="settings-group">
-            <div className="settings-row">
-              <div>
-                <div className="settings-row-title">全自动连接</div>
-                <div className="settings-row-desc">输入对方识别码即可连接，同网自动直连，跨网自动 P2P 或中继转发，无需任何配置</div>
+          <div className="uu-card uu-settings-card">
+            <div className="uu-setting-row">
+              <div className="uu-setting-left">
+                <span className="uu-setting-icon"><SettingIcon name="network" /></span>
+                <div className="uu-setting-text">
+                  <div className="settings-row-title">纯直连优先网络引擎 (LAN / P2P)</div>
+                  <div className="settings-row-desc">
+                    同局域网毫秒级直连，跨网默认通过国内 STUN 并发打洞建立 WebRTC P2P 直连，告别中继卡顿
+                  </div>
+                </div>
               </div>
               <span className={`badge-pill ${isWanReady ? 'ok' : ''}`}>
-                {isWanReady ? '在线' : '连接中'}
+                {isWanReady ? '直连就绪' : '局域网在线'}
               </span>
             </div>
-            <div className="settings-row">
-              <div>
-                <div className="settings-row-title">中继节点</div>
-                <div className="settings-row-desc">已内置默认高速中继，启动后自动保持在线</div>
+
+            <div className="uu-setting-row">
+              <div className="uu-setting-left">
+                <span className="uu-setting-icon"><SettingIcon name="service" /></span>
+                <div className="uu-setting-text">
+                  <div className="settings-row-title">信令发现服务</div>
+                  <div className="settings-row-desc">仅用于设备在线发现与 P2P 握手交换，音视频画面直连传输</div>
+                </div>
               </div>
-              <span className={`status-pill ${hostStatus.relayConnected ? 'ok' : ''}`}>
+              <span className={`badge-pill ${hostStatus.relayConnected ? 'ok' : ''}`}>
                 {hostStatus.relayConnected ? '已连接' : '连接中'}
               </span>
             </div>
-          </div>
-        )}
 
-        {section === 'service' && desktopApi && hostStatus && (
-          <>
-            <div className="settings-group">
-              <SwitchRow
-                title="高权限计划任务自启"
-                desc="以最高可用权限登录自启，可远程点击 UAC 与任务管理器"
-                checked={adminAuto}
-                onChange={async (val) => {
-                  const next = await desktopApi.setAdminAutostart?.(val);
-                  setAdminAuto?.(Boolean(next));
-                  if (Boolean(next) !== val) flashMsg?.('需要以管理员身份运行后才可创建计划任务');
-                }}
-              />
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">Windows 开机看护服务</div>
+            <div className="uu-setting-row">
+              <div className="uu-setting-left">
+                <span className="uu-setting-icon"><SettingIcon name="update" /></span>
+                <div className="uu-setting-text">
+                  <div className="settings-row-title">P2P 穿透环境探测 (STUN)</div>
                   <div className="settings-row-desc">
-                    状态: {svcStatus?.running ? '运行中' : svcStatus?.installed ? '已安装' : '未安装'}
-                    {svcMsg ? ` (${svcMsg})` : ''}
+                    {natState.status === 'probing'
+                      ? '正在并发探测国内 STUN 节点...'
+                      : natState.status === 'ok'
+                        ? `${natState.symmetric ? '检测到对称型 NAT（部分网络可能需要手动开启中继）' : '锥型 NAT，适合 P2P 高速直连'}${natState.latencyMs != null ? ` (${natState.latencyMs} ms)` : ''}`
+                        : natState.status === 'error'
+                          ? natState.error
+                          : '点击测试当前网络是否支持跨网 P2P 打洞直连'}
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  <button type="button" className="btn-secondary btn-sm" onClick={() => installSvc('user')}>用户服务</button>
-                  <button type="button" className="btn-ghost" onClick={() => installSvc('system')}>SYSTEM</button>
-                  {svcStatus?.installed && <button type="button" className="btn-danger-ghost" onClick={uninstallSvc}>卸载</button>}
-                </div>
               </div>
+              <button
+                type="button"
+                className="uu-outline-btn btn-sm"
+                disabled={natState.status === 'probing'}
+                onClick={runNatProbe}
+              >
+                {natState.status === 'probing' ? '探测中...' : '开始探测'}
+              </button>
             </div>
-
-            <div className="settings-group">
-              <div className="settings-row">
-                <div>
-                  <div className="settings-row-title">AI Agent (MCP) 配置</div>
-                  <div className="settings-row-desc">供 Claude / Cursor / Codex 等 AI 客户端直接操控本机</div>
-                </div>
-                <button type="button" className="btn-secondary btn-sm" onClick={() => copyText(mcpSnippet, 'MCP 配置')}>
-                  复制 JSON
-                </button>
-              </div>
-              <pre className="mcp-code-preview">{mcpSnippet}</pre>
-            </div>
-          </>
+          </div>
         )}
       </div>
     </div>
@@ -1033,5 +1149,5 @@ export function HostSettingsPanel({
 
 export function HostDeskCard({ desktopApi }) {
   const state = useHostDesk(desktopApi);
-  return <HostHeroPanel desktopApi={desktopApi} state={state} />;
+  return <HostAssistCard desktopApi={desktopApi} state={state} />;
 }

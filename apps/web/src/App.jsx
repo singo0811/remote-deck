@@ -19,6 +19,8 @@ export function App() {
   const [winMaximized, setWinMaximized] = useState(false);
   const [thumbTick, setThumbTick] = useState(0);
   const [focusSignal, setFocusSignal] = useState(0);
+  const [navCommand, setNavCommand] = useState(null);
+  const [hostSummary, setHostSummary] = useState(null);
 
   // Incoming chat message when this machine is acting as remote host
   const [hostChatInbox, setHostChatInbox] = useState([]);
@@ -158,6 +160,8 @@ export function App() {
         desktopApi={desktopApi}
         winMaximized={winMaximized}
         updateState={updateState}
+        hostSummary={hostSummary}
+        onNavigateHome={(cmd) => setNavCommand({ ...cmd, nonce: Date.now() })}
       />
 
       {bannerToast && (
@@ -180,6 +184,8 @@ export function App() {
             updateState={updateState}
             thumbTick={thumbTick}
             focusSignal={focusSignal}
+            navCommand={navCommand}
+            onHostSummary={setHostSummary}
           />
         </div>
 

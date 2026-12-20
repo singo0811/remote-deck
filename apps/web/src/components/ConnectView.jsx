@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toHttpBase, toWsUrl } from '../lib/transport.js';
-import { HostHeroPanel, HostSettingsPanel, useHostDesk } from './HostDeskCard.jsx';
+import { HostAssistCard, HostSettingsPanel, useHostDesk } from './HostDeskCard.jsx';
 import { PhoneMirrorPane } from './PhoneMirrorPane.jsx';
 import AccountPane from './AccountPane.jsx';
 import {
@@ -14,7 +14,6 @@ import {
   unbindDevice as unbindAccountDevice,
 } from '../lib/account.js';
 import {
-  getAllTags,
   getDeviceThumbnail,
   loadAddressBook,
   removeDeviceRecord,
@@ -36,12 +35,20 @@ export function saveRecentDevice(entry) {
   });
 }
 
-function platformArtClass(platform) {
-  const p = String(platform || '').toLowerCase();
-  if (p.includes('darwin') || p.includes('mac')) return 'os-art-mac';
-  if (p.includes('harmony')) return 'os-art-harmony';
-  if (p.includes('linux')) return 'os-art-linux';
-  return 'os-art-win';
+function isMobileDevice(item) {
+  const p = String(item?.platform || '').toLowerCase();
+  const id = String(item?.deviceId || '').toUpperCase();
+  const name = String(item?.name || item?.alias || '').toLowerCase();
+  return (
+    p.includes('harmony') ||
+    p.includes('android') ||
+    p.includes('ios') ||
+    id.startsWith('PH-') ||
+    name.includes('pura') ||
+    name.includes('matepad') ||
+    name.includes('iphone') ||
+    name.includes('ipad')
+  );
 }
 
 function platformLabel(platform) {
@@ -49,43 +56,55 @@ function platformLabel(platform) {
   if (p.includes('darwin') || p.includes('mac')) return 'macOS';
   if (p.includes('win')) return 'Windows';
   if (p.includes('harmony')) return 'HarmonyOS';
+  if (p.includes('android')) return 'Android';
+  if (p.includes('ios')) return 'iOS';
   if (p.includes('linux')) return 'Linux';
-  return '主机';
+  return '电脑';
 }
 
-function RailIcon({ name }) {
-  switch (name) {
-    case 'home':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="2" y="4" width="20" height="14" rx="2.5" />
-          <path d="M8 21h8M12 18v3" />
+function OsTileIcon({ platform, mobile = false, online = true, size = 34 }) {
+  const p = String(platform || '').toLowerCase();
+  const bgClass = online ? 'online' : 'offline';
+  return (
+    <span
+      className={`uu-os-tile ${bgClass} ${mobile ? 'mobile' : 'desktop'}`}
+      style={{ width: `${size}px`, height: `${size}px` }}
+      aria-hidden="true"
+    >
+      {mobile ? (
+        <svg viewBox="0 0 24 24" fill="currentColor" style={{ width: '58%', height: '58%' }}>
+          <path d="M17 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm0 15H7V5h10v12zm-4 3h-2v-1.2h2V20z" />
         </svg>
-      );
-    case 'settings':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3L12 3z" />
-          <circle cx="12" cy="12" r="3" />
+      ) : p.includes('darwin') || p.includes('mac') ? (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ width: '56%', height: '56%' }}>
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M2 19h20" />
         </svg>
-      );
-    case 'phones':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="7" y="2" width="10" height="20" rx="2" />
-          <path d="M11 18h2" />
+      ) : (
+        <svg viewBox="0 0 24 24" fill="currentColor" style={{ width: '52%', height: '52%' }}>
+          <rect x="3" y="3" width="8.2" height="8.2" rx="1.2" />
+          <rect x="12.8" y="3" width="8.2" height="8.2" rx="1.2" />
+          <rect x="3" y="12.8" width="8.2" height="8.2" rx="1.2" />
+          <rect x="12.8" y="12.8" width="8.2" height="8.2" rx="1.2" />
         </svg>
-      );
-    case 'account':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="8" r="3.6" />
-          <path d="M4.5 20c1.6-3.4 4.3-5 7.5-5s5.9 1.6 7.5 5" />
-        </svg>
-      );
-    default:
-      return null;
-  }
+      )}
+    </span>
+  );
+}
+
+function EmptyBoxArt() {
+  return (
+    <svg className="uu-empty-art" viewBox="0 0 112 96" fill="none" aria-hidden="true">
+      <path d="M18 35L32 18L56 26L44 43L18 35Z" fill="#CFE6FF" />
+      <path d="M94 35L80 18L56 26L68 43L94 35Z" fill="#DCEEFF" />
+      <rect x="24" y="34" width="64" height="48" rx="6" fill="#C4E2FF" />
+      <path d="M24 34H88V44H24V34Z" fill="#AED5FF" />
+      <path
+        d="M56 46L59.4 52.9L67 54L61.5 59.3L62.8 66.8L56 63.3L49.2 66.8L50.5 59.3L45 54L52.6 52.9L56 46Z"
+        fill="#FFFFFF"
+      />
+    </svg>
+  );
 }
 
 export function ConnectView({
@@ -100,10 +119,30 @@ export function ConnectView({
   updateState = null,
   thumbTick = 0,
   focusSignal = 0,
+  navCommand = null,
+  onHostSummary = null,
 }) {
   const initialQuery = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const [railTab, setRailTab] = useState('home'); // 'home' | 'settings' | 'phones' | 'account'
+  // 'all' | 'device' | 'assist' | 'favorites' | 'settings' | 'phones' | 'account'
+  const [navView, setNavView] = useState(() => (initialQuery?.get('id') ? 'assist' : 'all'));
+  const [selectedDeviceKey, setSelectedDeviceKey] = useState('');
   const [settingsSection, setSettingsSection] = useState('general');
+
+  // Collapsible sidebar & list groups
+  const [myDevicesOpen, setMyDevicesOpen] = useState(true);
+  const [assistGroupOpen, setAssistGroupOpen] = useState(true);
+  const [pcGroupOpen, setPcGroupOpen] = useState(true);
+  const [mobileGroupOpen, setMobileGroupOpen] = useState(true);
+  const [bannerDismissed, setBannerDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('remotedeck.banner.dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  // Scheme 2 device filter tabs ('all' | 'account' | 'recent' | 'book' | 'lan')
+  const [deviceSubTab, setDeviceSubTab] = useState('all');
 
   const [deviceId, setDeviceId] = useState(initialQuery?.get('id') || '');
   const [pin, setPin] = useState(initialQuery?.get('pin') || '');
@@ -114,22 +153,22 @@ export function ConnectView({
   const nativeMobile = isCapacitorNative();
   const isLoopbackOrigin = typeof window !== 'undefined' && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname);
   const [isHostOrigin, setIsHostOrigin] = useState(Boolean(desktopApi));
-  const [deviceSubTab, setDeviceSubTab] = useState('recent'); // 'account' | 'recent' | 'book' | 'lan'
-  const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [book, setBook] = useState(() => loadAddressBook());
   const [lanDevices, setLanDevices] = useState([]);
   const [accountDevices, setAccountDevices] = useState([]);
   const [accountLoggedIn, setAccountLoggedIn] = useState(() => Boolean(getAccountToken()));
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTag, setSelectedTag] = useState('');
   const [statusNotice, setStatusNotice] = useState('');
 
   const [promptTarget, setPromptTarget] = useState(null);
   const [promptPin, setPromptPin] = useState('');
   const [promptRemember, setPromptRemember] = useState(true);
 
-  const [editModal, setEditModal] = useState(null); // null or record object
+  const [editModal, setEditModal] = useState(null);
+  const [infoModal, setInfoModal] = useState(null);
+  const [howToOpen, setHowToOpen] = useState(false);
+  const [heroMenuOpen, setHeroMenuOpen] = useState(false);
   const [formError, setFormError] = useState('');
 
   const connectInputRef = useRef(null);
@@ -137,8 +176,30 @@ export function ConnectView({
   const hostState = useHostDesk(desktopApi);
 
   useEffect(() => {
+    onHostSummary?.(hostState.hostStatus || null);
+  }, [hostState.hostStatus, onHostSummary]);
+
+  useEffect(() => {
+    if (!navCommand) return;
+    if (navCommand.refreshAccount) {
+      void fetchAccountDevices();
+    }
+    if (navCommand.section === 'howto') {
+      setHowToOpen(true);
+      return;
+    }
+    if (navCommand.view === 'settings') {
+      if (navCommand.section) setSettingsSection(navCommand.section);
+      setNavView('settings');
+    } else if (navCommand.view) {
+      setNavView(navCommand.view);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navCommand?.nonce]);
+
+  useEffect(() => {
     if (focusSignal > 0) {
-      setRailTab('home');
+      setNavView('assist');
       setTimeout(() => connectInputRef.current?.focus(), 40);
     }
   }, [focusSignal]);
@@ -230,11 +291,11 @@ export function ConnectView({
   }, []);
 
   useEffect(() => {
-    if (railTab === 'home' || deviceSubTab === 'account') {
+    if (navView === 'all' || navView === 'device' || deviceSubTab === 'account') {
       void fetchAccountDevices();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [railTab, deviceSubTab, hostState.hostStatus?.relayUrl]);
+  }, [navView, deviceSubTab, hostState.hostStatus?.relayUrl]);
 
   useEffect(() => {
     const token = getAccountToken();
@@ -343,8 +404,8 @@ export function ConnectView({
     e?.preventDefault?.();
     const normId = normalizeDeviceIdInput(deviceId);
     const rawPin = pin.trim();
-    if (!normId) { setFormError('请输入对方识别码'); return; }
-    if (!rawPin) { setFormError('请输入访问密码'); return; }
+    if (!normId) { setFormError('请输入伙伴设备ID'); return; }
+    if (!rawPin) { setFormError('请输入设备验证码或固定密码'); return; }
     if (normId !== deviceId) setDeviceId(normId);
 
     if (looksLikeAddress(normId)) {
@@ -374,6 +435,10 @@ export function ConnectView({
   };
 
   const connectWithItem = (item, launchTab = 'screen') => {
+    if (isMobileDevice(item) && !item.directUrl) {
+      setNavView('phones');
+      return;
+    }
     const targetId = item.deviceId || '';
     const matchedLan = lanDevices.find((d) => d.deviceId && d.deviceId === targetId);
     const route = targetId
@@ -437,204 +502,836 @@ export function ConnectView({
     }
   };
 
-  const allTags = useMemo(() => getAllTags(book), [book]);
+  const selfId = hostState.hostStatus?.deviceId || '';
   const otherAccountDevices = useMemo(
-    () => accountDevices.filter((d) => d.deviceId !== hostState.hostStatus?.deviceId),
-    [accountDevices, hostState.hostStatus?.deviceId],
+    () => accountDevices.filter((d) => d.deviceId !== selfId),
+    [accountDevices, selfId],
   );
   const recentCount = useMemo(() => book.filter((x) => x.lastAt > 0).length, [book]);
-  const favoriteCount = useMemo(() => book.filter((x) => x.favorite).length, [book]);
 
-  const unifiedCards = useMemo(() => {
-    const onlineSet = new Map(lanDevices.map((d) => [d.deviceId, d]));
+  // Unified merged remote device pool for sidebar & "全部设备"
+  const mergedRemoteDevices = useMemo(() => {
+    const map = new Map();
+    const onlineLan = new Map(lanDevices.map((d) => [d.deviceId, d]));
+    const acctMap = new Map(otherAccountDevices.map((d) => [d.deviceId, d]));
+
+    for (const d of otherAccountDevices) {
+      const saved = book.find((b) => b.deviceId === d.deviceId) || {};
+      const lanMatch = onlineLan.get(d.deviceId);
+      const key = saved.key || `acct::${d.deviceId}`;
+      map.set(d.deviceId || key, {
+        key,
+        mode: lanMatch ? 'lan' : 'relay',
+        deviceId: d.deviceId,
+        name: d.name || lanMatch?.deviceName || d.deviceId,
+        alias: saved.alias || '',
+        note: saved.note || '',
+        tags: saved.tags || [],
+        favorite: Boolean(saved.favorite),
+        savedPin: saved.savedPin || '',
+        mac: saved.mac || lanMatch?.mac || '',
+        platform: d.platform || lanMatch?.platform || 'win32',
+        online: Boolean(d.online || lanMatch),
+        lanEndpoints: lanMatch?.lanEndpoints || [],
+        tunnelUrl: lanMatch?.tunnelUrl || '',
+        lastAt: saved.lastAt || 0,
+        isAccountDevice: true,
+      });
+    }
+
+    for (const d of lanDevices) {
+      if (map.has(d.deviceId)) continue;
+      const saved = book.find((b) => b.deviceId === d.deviceId) || {};
+      const key = saved.key || `lan::${d.deviceId}`;
+      map.set(d.deviceId || key, {
+        key,
+        mode: 'lan',
+        deviceId: d.deviceId,
+        name: d.deviceName || d.deviceId,
+        alias: saved.alias || '',
+        note: saved.note || '',
+        tags: saved.tags || [],
+        favorite: Boolean(saved.favorite),
+        savedPin: saved.savedPin || '',
+        mac: saved.mac || d.mac || '',
+        platform: d.platform || 'win32',
+        online: d.online !== false,
+        lanEndpoints: d.lanEndpoints || [],
+        tunnelUrl: d.tunnelUrl || '',
+        lastAt: saved.lastAt || 0,
+      });
+    }
+
+    for (const b of book) {
+      if (b.deviceId && map.has(b.deviceId)) continue;
+      const lanMatch = onlineLan.get(b.deviceId);
+      const accMatch = acctMap.get(b.deviceId);
+      map.set(b.deviceId || b.key, {
+        ...b,
+        online: Boolean(lanMatch || accMatch?.online),
+        lanEndpoints: lanMatch?.lanEndpoints || [],
+        tunnelUrl: lanMatch?.tunnelUrl || '',
+        mac: b.mac || lanMatch?.mac || '',
+      });
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return (b.lastAt || 0) - (a.lastAt || 0);
+    });
+  }, [otherAccountDevices, lanDevices, book]);
+
+  // Devices pinned directly in the left sidebar under "我的设备" (computers first)
+  const sidebarDevices = useMemo(() => {
+    return mergedRemoteDevices.filter((d) => !isMobileDevice(d)).slice(0, 6);
+  }, [mergedRemoteDevices]);
+
+  // Filtered list according to active Scheme 2 pill & search
+  const filteredDevices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-
-    let source = [];
-    if (deviceSubTab === 'lan') {
-      source = lanDevices.map((d) => {
-        const saved = book.find((b) => b.deviceId === d.deviceId) || {};
-        return {
-          key: saved.key || `lan::${d.deviceId}`,
-          mode: 'lan',
-          deviceId: d.deviceId,
-          name: d.deviceName || d.deviceId,
-          alias: saved.alias || '',
-          note: saved.note || '',
-          tags: saved.tags || [],
-          favorite: Boolean(saved.favorite),
-          savedPin: saved.savedPin || '',
-          mac: saved.mac || d.mac || '',
-          platform: d.platform || 'win32',
-          online: d.online !== false,
-          lanEndpoints: d.lanEndpoints || [],
-          tunnelUrl: d.tunnelUrl || '',
-        };
-      });
-    } else if (deviceSubTab === 'account') {
-      source = otherAccountDevices.map((d) => {
-        const saved = book.find((b) => b.deviceId === d.deviceId) || {};
-        const lanMatch = onlineSet.get(d.deviceId);
-        return {
-          key: saved.key || `relay::${d.deviceId}`,
-          mode: lanMatch ? 'lan' : 'relay',
-          deviceId: d.deviceId,
-          name: d.name || lanMatch?.deviceName || d.deviceId,
-          alias: saved.alias || '',
-          note: saved.note || '',
-          tags: saved.tags || [],
-          favorite: Boolean(saved.favorite),
-          savedPin: saved.savedPin || '',
-          mac: saved.mac || lanMatch?.mac || '',
-          platform: d.platform || lanMatch?.platform || 'win32',
-          online: Boolean(d.online || lanMatch),
-          lanEndpoints: lanMatch?.lanEndpoints || [],
-          tunnelUrl: lanMatch?.tunnelUrl || '',
-          serverUrl: resolveRelayUrl(),
-          isAccountDevice: true,
-        };
-      });
-    } else {
-      source = book.map((b) => {
-        const lanMatch = onlineSet.get(b.deviceId);
-        const accOnline = accountDevices.some((a) => a.deviceId === b.deviceId && a.online);
-        return {
-          ...b,
-          online: Boolean(lanMatch || accOnline),
-          lanEndpoints: lanMatch?.lanEndpoints || [],
-          tunnelUrl: lanMatch?.tunnelUrl || '',
-          mac: b.mac || lanMatch?.mac || '',
-        };
-      });
-      if (deviceSubTab === 'recent') {
-        source = source.filter((item) => item.lastAt > 0).sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-      } else if (deviceSubTab === 'book' && favoriteOnly) {
-        source = source.filter((item) => item.favorite);
-      }
+    let list = mergedRemoteDevices;
+    if (deviceSubTab === 'account') {
+      list = mergedRemoteDevices.filter((d) => d.isAccountDevice);
+    } else if (deviceSubTab === 'recent') {
+      list = mergedRemoteDevices.filter((d) => d.lastAt > 0).sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+    } else if (deviceSubTab === 'book') {
+      list = mergedRemoteDevices.filter((d) => book.some((b) => b.key === d.key || (d.deviceId && b.deviceId === d.deviceId)));
+    } else if (deviceSubTab === 'lan') {
+      const lanIds = new Set(lanDevices.map((d) => d.deviceId));
+      list = mergedRemoteDevices.filter((d) => d.deviceId && lanIds.has(d.deviceId));
     }
-
-    if (selectedTag && deviceSubTab !== 'lan' && deviceSubTab !== 'account') {
-      source = source.filter((item) => (item.tags || []).includes(selectedTag));
-    }
-
     if (q) {
-      source = source.filter((item) =>
-        `${item.alias} ${item.name} ${item.deviceId} ${item.note} ${(item.tags || []).join(' ')}`
-          .toLowerCase()
-          .includes(q),
+      list = list.filter((item) =>
+        `${item.alias} ${item.name} ${item.deviceId} ${item.note} ${(item.tags || []).join(' ')}`.toLowerCase().includes(q),
       );
     }
+    return list;
+  }, [mergedRemoteDevices, deviceSubTab, searchQuery, book, lanDevices]);
 
-    return source;
-  }, [deviceSubTab, favoriteOnly, book, lanDevices, otherAccountDevices, accountDevices, searchQuery, selectedTag]);
+  const computerDevices = useMemo(() => filteredDevices.filter((d) => !isMobileDevice(d)), [filteredDevices]);
+  const mobileDevices = useMemo(() => filteredDevices.filter((d) => isMobileDevice(d)), [filteredDevices]);
+  const favoriteDevices = useMemo(() => mergedRemoteDevices.filter((d) => d.favorite), [mergedRemoteDevices]);
 
-  const hasHostColumn = Boolean(desktopApi && hostState.hostStatus);
+  const selectedDevice = useMemo(() => {
+    if (!selectedDeviceKey) return sidebarDevices[0] || null;
+    return mergedRemoteDevices.find((d) => d.key === selectedDeviceKey || d.deviceId === selectedDeviceKey) || sidebarDevices[0] || null;
+  }, [selectedDeviceKey, mergedRemoteDevices, sidebarDevices]);
+
   const canShowPhonesRail = Boolean(desktopApi || (isHostOrigin && isLoopbackOrigin));
   const canShowLanTab = Boolean(desktopApi || isHostOrigin);
+  const showLocalHostRow = Boolean(desktopApi && hostState.hostStatus && (deviceSubTab === 'all' || deviceSubTab === 'account'));
+  const totalComputerCount = computerDevices.length + (showLocalHostRow ? 1 : 0);
+
+  const openAddDeviceModal = (favoriteDefault = false) => {
+    setEditModal({
+      isNew: true,
+      mode: 'lan',
+      deviceId: '',
+      directUrl: '',
+      alias: '',
+      note: '',
+      tagsText: '',
+      savedPin: '',
+      mac: '',
+      broadcastIp: '255.255.255.255',
+      favorite: favoriteDefault,
+    });
+  };
+
+  const openEditDeviceModal = (item) => {
+    setEditModal({
+      isNew: false,
+      key: item.key,
+      mode: item.mode || 'lan',
+      deviceId: item.deviceId || '',
+      directUrl: item.directUrl || '',
+      alias: item.alias || '',
+      note: item.note || '',
+      tagsText: (item.tags || []).join(', '),
+      savedPin: item.savedPin || '',
+      mac: item.mac || '',
+      broadcastIp: item.broadcastIp || '255.255.255.255',
+      favorite: Boolean(item.favorite),
+    });
+  };
+
+  const toggleFav = (item) => {
+    const existing = book.find((b) => b.key === item.key || (item.deviceId && b.deviceId === item.deviceId));
+    if (existing) {
+      setBook(toggleDeviceFavorite(existing.key));
+    } else {
+      setBook(upsertDeviceRecord({
+        mode: item.mode === 'relay' ? 'relay' : 'lan',
+        deviceId: item.deviceId || '',
+        directUrl: item.directUrl || '',
+        serverUrl: item.serverUrl || '',
+        name: item.name || '',
+        mac: item.mac || '',
+        platform: item.platform || 'win32',
+        favorite: true,
+        lastAt: 0,
+      }));
+      flashNotice('已加入收藏设备');
+    }
+  };
 
   return (
-    <div className={`home-shell tier-${tier}`}>
-      <nav className="rd-rail" aria-label="侧边导航">
-        {[
-          ['home', '远程'],
-          ['settings', '设置'],
-          ...(canShowPhonesRail ? [['phones', '手机']] : []),
-          ['account', '账号'],
-        ].map(([id, label]) => (
+    <div className={`home-shell uu-shell tier-${tier}`}>
+      {/* Left Clean Studio Sidebar (220px desktop / bottom tab bar on phone) */}
+      <aside className="uu-sidebar rd-rail" aria-label="侧边导航">
+        <div className="uu-sidebar-scroll">
+          <div className="uu-nav-group">
+            <button
+              type="button"
+              className="uu-nav-group-head"
+              onClick={() => setMyDevicesOpen((v) => !v)}
+              aria-expanded={myDevicesOpen}
+            >
+              <span className="uu-nav-group-left">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="2" y="4" width="14" height="10" rx="2" />
+                  <path d="M6 18h6M9 14v4" />
+                  <rect x="16" y="10" width="6" height="10" rx="1.4" />
+                </svg>
+                <span>我的设备</span>
+              </span>
+              <svg className={`uu-chevron ${myDevicesOpen ? 'open' : ''}`} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <path d="M6 15l6-6 6 6" />
+              </svg>
+            </button>
+
+            {myDevicesOpen && (
+              <div className="uu-nav-items">
+                {sidebarDevices.map((dev) => {
+                  const title = dev.alias || dev.name || dev.deviceId || '未命名设备';
+                  const active = navView === 'device' && selectedDevice?.key === dev.key;
+                  return (
+                    <button
+                      key={dev.key}
+                      type="button"
+                      className={`uu-nav-item ${active ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedDeviceKey(dev.key);
+                        setNavView('device');
+                        setHeroMenuOpen(false);
+                      }}
+                    >
+                      <OsTileIcon platform={dev.platform} online={dev.online} size={20} />
+                      <span className="uu-nav-item-label">{title}</span>
+                    </button>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  className={`uu-nav-item ${navView === 'all' ? 'active' : ''}`}
+                  onClick={() => setNavView('all')}
+                >
+                  <span className="uu-nav-glyph blue" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                      <circle cx="7" cy="7" r="3.4" />
+                      <circle cx="17" cy="7" r="3.4" opacity="0.72" />
+                      <circle cx="7" cy="17" r="3.4" opacity="0.72" />
+                      <circle cx="17" cy="17" r="3.4" />
+                    </svg>
+                  </span>
+                  <span className="uu-nav-item-label">全部设备</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="uu-nav-group">
+            <button
+              type="button"
+              className="uu-nav-group-head"
+              onClick={() => setAssistGroupOpen((v) => !v)}
+              aria-expanded={assistGroupOpen}
+            >
+              <span className="uu-nav-group-left">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="4" width="8" height="7" rx="1.5" />
+                  <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                  <path d="M14 7h4v3M10 17H6v-3" />
+                </svg>
+                <span>远程协助</span>
+              </span>
+              <svg className={`uu-chevron ${assistGroupOpen ? 'open' : ''}`} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <path d="M6 15l6-6 6 6" />
+              </svg>
+            </button>
+
+            {assistGroupOpen && (
+              <div className="uu-nav-items">
+                <button
+                  type="button"
+                  className={`uu-nav-item ${navView === 'assist' ? 'active' : ''}`}
+                  onClick={() => setNavView('assist')}
+                >
+                  <span className="uu-nav-glyph blue" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="2.5" y="4.5" width="9.5" height="7.5" rx="1.8" fill="currentColor" opacity="0.2" />
+                      <rect x="2.5" y="4.5" width="9.5" height="7.5" rx="1.8" />
+                      <rect x="12" y="12" width="9.5" height="7.5" rx="1.8" fill="currentColor" opacity="0.2" />
+                      <rect x="12" y="12" width="9.5" height="7.5" rx="1.8" />
+                    </svg>
+                  </span>
+                  <span className="uu-nav-item-label">开始协助</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`uu-nav-item ${navView === 'favorites' ? 'active' : ''}`}
+                  onClick={() => setNavView('favorites')}
+                >
+                  <span className="uu-nav-glyph blue" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-3.8L5 21V4a1 1 0 0 1 1-1zm6 4.2l-1.3 2.6-2.9.4 2.1 2-.5 2.9 2.6-1.4 2.6 1.4-.5-2.9 2.1-2-2.9-.4L12 7.2z" />
+                    </svg>
+                  </span>
+                  <span className="uu-nav-item-label">收藏设备</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="uu-sidebar-foot">
           <button
-            key={id}
             type="button"
-            className={`rail-btn ${railTab === id ? 'active' : ''}`}
-            onClick={() => setRailTab(id)}
+            className={`uu-nav-item uu-foot-btn ${navView === 'settings' ? 'active' : ''}`}
+            onClick={() => setNavView('settings')}
           >
-            <RailIcon name={id} />
-            <span>{label}</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span className="uu-nav-item-label">设置</span>
           </button>
-        ))}
+        </div>
 
-        <div className="rail-spacer" />
-      </nav>
+        {/* Compact Phone Bottom Navigation (only shown on .tier-phone via CSS) */}
+        <div className="uu-phone-bottom-nav">
+          {[
+            ['all', '设备'],
+            ['assist', '协助'],
+            ['favorites', '收藏'],
+            ['settings', '设置'],
+          ].map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`rail-btn ${navView === id ? 'active' : ''}`}
+              onClick={() => setNavView(id)}
+            >
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      </aside>
 
-      <main className="home-scroll">
-        {railTab === 'home' && (
-          <div className="home-split" style={hasHostColumn ? undefined : { gridTemplateColumns: '1fr' }}>
-            {hasHostColumn && (
-              <HostHeroPanel
-                desktopApi={desktopApi}
-                state={hostState}
-                onOpenSettings={(sec) => {
-                  setSettingsSection(sec || 'general');
-                  setRailTab('settings');
-                }}
-              />
+      {/* Main White Studio Canvas */}
+      <main className="home-scroll uu-canvas">
+        {statusNotice && <div className="uu-floating-toast">{statusNotice}</div>}
+
+        {/* 1. DEVICE HERO DETAIL VIEW */}
+        {navView === 'device' && selectedDevice && (
+          <div className="uu-page uu-device-hero-page">
+            <div className="uu-hero-head">
+              <div className="uu-hero-title-wrap">
+                <span className={`uu-status-chip ${selectedDevice.online ? 'online' : 'offline'}`}>
+                  {selectedDevice.online ? '在线' : '离线'}
+                </span>
+                <h1 className="uu-page-title">
+                  {selectedDevice.alias || selectedDevice.name || selectedDevice.deviceId}
+                </h1>
+                <div className="uu-hero-menu-anchor">
+                  <button
+                    type="button"
+                    className="uu-icon-action-btn"
+                    aria-label="设备更多操作"
+                    onClick={() => setHeroMenuOpen((v) => !v)}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                      <circle cx="12" cy="5" r="1.8" />
+                      <circle cx="12" cy="12" r="1.8" />
+                      <circle cx="12" cy="19" r="1.8" />
+                    </svg>
+                  </button>
+                  {heroMenuOpen && (
+                    <div className="rd-top-popover rd-menu-popover" style={{ left: 0, right: 'auto' }}>
+                      <button type="button" className="rd-menu-item" onClick={() => { setHeroMenuOpen(false); openEditDeviceModal(selectedDevice); }}>
+                        编辑设备备注与密码
+                      </button>
+                      <button type="button" className="rd-menu-item" onClick={() => { setHeroMenuOpen(false); toggleFav(selectedDevice); }}>
+                        {selectedDevice.favorite ? '取消收藏' : '加入收藏设备'}
+                      </button>
+                      <button type="button" className="rd-menu-item" onClick={() => { setHeroMenuOpen(false); setInfoModal(selectedDevice); }}>
+                        查看设备信息
+                      </button>
+                      {selectedDevice.mac && (
+                        <button type="button" className="rd-menu-item" onClick={() => { setHeroMenuOpen(false); void handleWol(selectedDevice); }}>
+                          发送网络唤醒 (WoL)
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <span className="muted mono">{selectedDevice.deviceId || selectedDevice.directUrl}</span>
+            </div>
+
+            <div className="uu-hero-card">
+              <div
+                className="uu-hero-preview"
+                onClick={() => connectWithItem(selectedDevice, 'screen')}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') connectWithItem(selectedDevice, 'screen'); }}
+              >
+                {getDeviceThumbnail(selectedDevice.deviceId) ? (
+                  <img src={getDeviceThumbnail(selectedDevice.deviceId)} alt={selectedDevice.name || '桌面预览'} />
+                ) : (
+                  <div className="uu-hero-wallpaper">
+                    <div className="uu-hero-wallpaper-glow" />
+                    <div className="uu-hero-wallpaper-card">
+                      <div className="uu-hw-dots"><span /><span /><span /></div>
+                      <div className="uu-hw-body">
+                        <div className="uu-hw-title">{selectedDevice.alias || selectedDevice.name || selectedDevice.deviceId}</div>
+                        <div className="uu-hw-sub">{platformLabel(selectedDevice.platform)} 桌面就绪</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="uu-hero-overlay">
+                  <span className="uu-hero-connect-pill">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                    <span>进入桌面控制</span>
+                  </span>
+                </div>
+              </div>
+
+              <div className="uu-hero-actionbar">
+                <button type="button" className="uu-hero-action" onClick={() => connectWithItem(selectedDevice, 'files')}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+                  </svg>
+                  <span>文件传输</span>
+                </button>
+                <button type="button" className="uu-hero-action" onClick={() => connectWithItem(selectedDevice, 'screen')}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    <rect x="2" y="4" width="20" height="14" rx="2" />
+                    <polygon points="10 8.5 15 11 10 13.5 10 8.5" fill="currentColor" />
+                  </svg>
+                  <span>观看模式</span>
+                </button>
+                <button type="button" className="uu-hero-action" onClick={() => connectWithItem(selectedDevice, 'terminal')}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    <rect x="3" y="4" width="18" height="16" rx="2" />
+                    <path d="M7 9l3 3-3 3M13 15h4" />
+                  </svg>
+                  <span>终端</span>
+                </button>
+                <button
+                  type="button"
+                  className="uu-hero-action"
+                  onClick={() => (selectedDevice.mac ? handleWol(selectedDevice) : openEditDeviceModal(selectedDevice))}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    <path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0" />
+                  </svg>
+                  <span>{selectedDevice.mac ? '远程唤醒' : '配置唤醒'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="uu-hero-action icon-only"
+                  title="设备信息与编辑"
+                  aria-label="设备信息与编辑"
+                  onClick={() => openEditDeviceModal(selectedDevice)}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                    <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                    <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                    <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div className="uu-quick-launch-sec">
+              <div className="uu-section-caption">快速启动</div>
+              <button type="button" className="uu-quick-add-box" onClick={() => openAddDeviceModal(false)}>
+                <span className="uu-quick-plus">+</span>
+                <span>添加常用设备</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 2. ALL DEVICES VIEW ("全部设备") */}
+        {(navView === 'all' || (navView === 'device' && !selectedDevice)) && (
+          <div className="uu-page uu-all-devices-page">
+            <div className="uu-page-header">
+              <h1 className="uu-page-title">全部设备</h1>
+              <div className="uu-header-tools">
+                <input
+                  type="search"
+                  className="uu-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索设备名称 / ID..."
+                />
+                <button type="button" className="uu-outline-btn btn-sm" onClick={() => openAddDeviceModal(false)}>
+                  + 添加设备
+                </button>
+                <button
+                  type="button"
+                  className="uu-outline-btn btn-sm"
+                  onClick={() => {
+                    void fetchLanDevices();
+                    void fetchAccountDevices();
+                  }}
+                >
+                  {loadingDevices ? '刷新中...' : '刷新'}
+                </button>
+              </div>
+            </div>
+
+            {!bannerDismissed && (
+              <div className="uu-info-banner">
+                <span className="uu-info-dot" aria-hidden="true">i</span>
+                <div className="uu-info-banner-body">
+                  <div className="uu-info-banner-title">添加你的其他设备</div>
+                  <div className="uu-info-banner-desc">
+                    在其他电脑、手机或平板登录 RemoteDeck 后，即可毫秒级局域网 / P2P 远程办公、文件传输与终端管理。
+                  </div>
+                  <div style={{ marginTop: '10px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button type="button" className="uu-outline-btn btn-sm" onClick={() => setHowToOpen(true)}>
+                      如何添加设备
+                    </button>
+                    {!accountLoggedIn && (
+                      <button type="button" className="btn-primary btn-sm" onClick={() => setNavView('account')}>
+                        登录账号同步设备
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="uu-banner-close"
+                  aria-label="关闭提示"
+                  onClick={() => {
+                    setBannerDismissed(true);
+                    try { localStorage.setItem('remotedeck.banner.dismissed', '1'); } catch {}
+                  }}
+                >
+                  ×
+                </button>
+              </div>
             )}
 
-            <div className="home-main">
-              <form className="connect-panel" onSubmit={(e) => handleSubmitConnect(e, defaultLaunchTab)}>
-                <div className="connect-panel-head">
-                  <div>
-                    <h1 className="connect-panel-title">远程连接</h1>
-                    <p className="connect-panel-sub">输入对方识别码和密码即可连接</p>
-                  </div>
-                </div>
-                <div className="connect-row">
-                  <input
-                    ref={connectInputRef}
-                    type="text"
-                    className="input-control connect-hero-input tabular-nums"
-                    value={deviceId}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (v.includes('://') && v.includes('?')) {
-                        try {
-                          const u = new URL(v.trim());
-                          const id = u.searchParams.get('id');
-                          const p = u.searchParams.get('pin');
-                          const norm = id ? normalizeDeviceIdInput(id) : u.origin;
-                          pastedHintsRef.current = {
-                            deviceId: norm,
-                            origin: u.origin,
-                            mode: u.searchParams.get('mode') || 'auto',
-                          };
-                          setDeviceId(norm);
-                          if (p) setPin(p.toUpperCase());
-                          flashNotice(p ? '已自动识别链接中的识别码和密码' : '已自动识别链接中的识别码');
-                          return;
-                        } catch {}
-                      }
-                      pastedHintsRef.current = null;
-                      setDeviceId(looksLikeAddress(v) ? v.trim() : v.toUpperCase());
-                    }}
-                    placeholder="识别码（如 RD-1234-5678）或 IP 地址"
-                  />
-
-                  <div className="pin-input-wrap">
-                    <input
-                      type={showPinInput ? 'text' : 'password'}
-                      className="input-control connect-hero-input tabular-nums"
-                      style={{ paddingRight: '38px' }}
-                      value={pin}
-                      onChange={(e) => setPin(e.target.value)}
-                      placeholder="临时或固定密码"
-                    />
-                    <button
-                      type="button"
-                      className="pin-eye-btn"
-                      aria-label="切换密码显示"
-                      onClick={() => setShowPinInput((v) => !v)}
-                    >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
-                        <circle cx="12" cy="12" r="3" />
-                      </svg>
-                    </button>
-                  </div>
-
-                  <button type="submit" className="btn-primary connect-hero-btn">
-                    连接
+            {/* Clean Scheme 2 filter pills (preserves 我的设备 / 最近连接 / 常用设备 / 附近设备) */}
+            <div className="uu-filter-bar">
+              <div className="tab-pills" role="tablist" aria-label="设备筛选">
+                {[
+                  ['all', `全部 (${mergedRemoteDevices.length + (desktopApi && hostState.hostStatus ? 1 : 0)})`],
+                  ['account', `我的设备 (${otherAccountDevices.length})`],
+                  ['recent', `最近连接 (${recentCount})`],
+                  ['book', `常用设备 (${book.length})`],
+                  ...(canShowLanTab ? [['lan', `附近设备 (${lanDevices.length})`]] : []),
+                ].map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`tab-pill ${deviceSubTab === k ? 'active' : ''}`}
+                    onClick={() => setDeviceSubTab(k)}
+                  >
+                    {label}
                   </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Group 1: 电脑 */}
+            <section className="uu-device-group">
+              <button type="button" className="uu-group-toggle" onClick={() => setPcGroupOpen((v) => !v)}>
+                <svg className={`uu-chevron ${pcGroupOpen ? '' : 'collapsed'}`} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+                <span>电脑</span>
+                <span className="uu-group-count">{totalComputerCount}</span>
+              </button>
+
+              {pcGroupOpen && (
+                <div className="uu-device-list">
+                  {showLocalHostRow && (
+                    <div className="uu-device-row local">
+                      <div className="uu-device-row-main">
+                        <OsTileIcon platform="win32" online={true} size={36} />
+                        <div className="uu-device-row-info">
+                          <div className="uu-device-row-name-line">
+                            <span className="uu-device-row-name">{hostState.hostStatus.deviceName || '本机'}</span>
+                            <span className="uu-self-tag">本机</span>
+                            <span className="uu-engine-tag">{hostState.hostStatus.engine === 'rust' ? 'Rust DXGI' : '在线'}</span>
+                          </div>
+                          <div className="uu-device-row-sub mono">{hostState.hostStatus.deviceId}</div>
+                        </div>
+                      </div>
+                      <div className="uu-device-row-end">
+                        <button
+                          type="button"
+                          className="uu-icon-action-btn"
+                          title="查看本机识别码与协助"
+                          aria-label="查看本机信息"
+                          onClick={() => setNavView('assist')}
+                        >
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                            <circle cx="12" cy="12" r="9" />
+                            <path d="M12 16v-4M12 8h.01" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {computerDevices.map((item) => {
+                    const title = item.alias || item.name || item.deviceId || item.directUrl || '未命名电脑';
+                    return (
+                      <div
+                        key={item.key}
+                        className="uu-device-row clickable"
+                        onClick={() => {
+                          setSelectedDeviceKey(item.key);
+                          setNavView('device');
+                        }}
+                      >
+                        <div className="uu-device-row-main">
+                          <OsTileIcon platform={item.platform} online={item.online} size={36} />
+                          <div className="uu-device-row-info">
+                            <div className="uu-device-row-name-line">
+                              <span className="uu-device-row-name">{title}</span>
+                              {item.online ? <span className="uu-online-dot" title="在线" /> : null}
+                              {item.savedPin ? <span className="uu-soft-tag">免密直连</span> : null}
+                            </div>
+                            <div className="uu-device-row-sub mono">
+                              {item.deviceId || item.directUrl}
+                              {item.note ? ` | ${item.note}` : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="uu-device-row-end" onClick={(e) => e.stopPropagation()}>
+                          <div className="device-actions uu-row-actions">
+                            <button type="button" className="btn-primary btn-sm" onClick={() => connectWithItem(item, 'screen')}>
+                              连接
+                            </button>
+                            <button type="button" className="uu-outline-btn btn-sm" onClick={() => connectWithItem(item, 'files')}>
+                              文件
+                            </button>
+                            <button type="button" className="uu-outline-btn btn-sm" onClick={() => connectWithItem(item, 'terminal')}>
+                              终端
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            className="uu-icon-action-btn"
+                            title="设备详情"
+                            aria-label="设备详情"
+                            onClick={() => setInfoModal(item)}
+                          >
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                              <circle cx="12" cy="12" r="9" />
+                              <path d="M12 16v-4M12 8h.01" />
+                            </svg>
+                          </button>
+                          <button
+                            type="button"
+                            className="uu-icon-action-btn"
+                            title="进入设备详情页"
+                            aria-label="进入设备详情页"
+                            onClick={() => {
+                              setSelectedDeviceKey(item.key);
+                              setNavView('device');
+                            }}
+                          >
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                              <path d="M9 6l6 6-6 6" />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {totalComputerCount === 0 && (
+                    <div className="uu-empty-inline">
+                      <span>当前分类暂无电脑设备，</span>
+                      <button type="button" className="rd-link-btn" onClick={() => setNavView('assist')}>
+                        前往远程协助连接
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            {/* Group 2: 手机/平板 */}
+            {(mobileDevices.length > 0 || canShowPhonesRail) && (
+              <section className="uu-device-group">
+                <button type="button" className="uu-group-toggle" onClick={() => setMobileGroupOpen((v) => !v)}>
+                  <svg className={`uu-chevron ${mobileGroupOpen ? '' : 'collapsed'}`} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M6 9l6 6 6-6" />
+                  </svg>
+                  <span>手机/平板</span>
+                  <span className="uu-group-count">{mobileDevices.length}</span>
+                </button>
+
+                {mobileGroupOpen && (
+                  <div className="uu-device-list">
+                    {mobileDevices.map((item) => {
+                      const title = item.alias || item.name || item.deviceId || '移动设备';
+                      return (
+                        <div
+                          key={item.key}
+                          className="uu-device-row clickable"
+                          onClick={() => setNavView('phones')}
+                        >
+                          <div className="uu-device-row-main">
+                            <OsTileIcon platform={item.platform} mobile={true} online={item.online} size={36} />
+                            <div className="uu-device-row-info">
+                              <div className="uu-device-row-name-line">
+                                <span className="uu-device-row-name">{title}</span>
+                                <span className="uu-soft-tag">{platformLabel(item.platform)}</span>
+                              </div>
+                              <div className="uu-device-row-sub mono">{item.deviceId}</div>
+                            </div>
+                          </div>
+                          <div className="uu-device-row-end" onClick={(e) => e.stopPropagation()}>
+                            <button type="button" className="uu-outline-btn btn-sm" onClick={() => setNavView('phones')}>
+                              无线投屏
+                            </button>
+                            <button
+                              type="button"
+                              className="uu-icon-action-btn"
+                              title="设备信息"
+                              onClick={() => setInfoModal(item)}
+                            >
+                              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                                <circle cx="12" cy="12" r="9" />
+                                <path d="M12 16v-4M12 8h.01" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {mobileDevices.length === 0 && canShowPhonesRail && (
+                      <div className="uu-device-row clickable" onClick={() => setNavView('phones')}>
+                        <div className="uu-device-row-main">
+                          <OsTileIcon platform="harmony" mobile={true} online={true} size={36} />
+                          <div className="uu-device-row-info">
+                            <div className="uu-device-row-name-line">
+                              <span className="uu-device-row-name">连接手机 / 平板投屏</span>
+                              <span className="uu-soft-tag">HarmonyOS / Android</span>
+                            </div>
+                            <div className="uu-device-row-sub">支持 USB 与局域网 60fps 硬件解码投屏控制</div>
+                          </div>
+                        </div>
+                        <div className="uu-device-row-end">
+                          <span className="rd-link-btn">打开投屏 &gt;</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        )}
+
+        {/* 3. REMOTE ASSIST VIEW ("开始协助" / "远程协助") */}
+        {navView === 'assist' && (
+          <div className="uu-page uu-assist-page">
+            <div className="uu-page-header">
+              <h1 className="uu-page-title">远程协助</h1>
+            </div>
+
+            {desktopHost && hostState.hostStatus && (
+              <HostAssistCard desktopApi={desktopApi} state={hostState} />
+            )}
+
+            <form className="uu-card uu-assist-partner-card" onSubmit={(e) => handleSubmitConnect(e, defaultLaunchTab)}>
+              <div className="uu-card-head-block">
+                <h3>远控伙伴设备</h3>
+                <p className="muted">通过其他设备的【设备ID】及【设备验证码】启动远程控制</p>
+              </div>
+
+              <div className="uu-assist-form-body">
+                <div className="form-two-col uu-assist-inputs">
+                  <div className="form-field">
+                    <label>伙伴的设备ID</label>
+                    <input
+                      ref={connectInputRef}
+                      type="text"
+                      className="input-control uu-input tabular-nums"
+                      value={deviceId}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v.includes('://') && v.includes('?')) {
+                          try {
+                            const u = new URL(v.trim());
+                            const id = u.searchParams.get('id');
+                            const p = u.searchParams.get('pin');
+                            const norm = id ? normalizeDeviceIdInput(id) : u.origin;
+                            pastedHintsRef.current = {
+                              deviceId: norm,
+                              origin: u.origin,
+                              mode: u.searchParams.get('mode') || 'auto',
+                            };
+                            setDeviceId(norm);
+                            if (p) setPin(p.toUpperCase());
+                            flashNotice(p ? '已自动识别链接中的设备ID和验证码' : '已自动识别链接中的设备ID');
+                            return;
+                          } catch {}
+                        }
+                        pastedHintsRef.current = null;
+                        setDeviceId(looksLikeAddress(v) ? v.trim() : v.toUpperCase());
+                      }}
+                      placeholder="请输入设备ID（如 RD-1234-5678）或 IP"
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label>设备验证码 / 固定密码</label>
+                    <div className="pin-input-wrap">
+                      <input
+                        type={showPinInput ? 'text' : 'password'}
+                        className="input-control uu-input tabular-nums"
+                        style={{ paddingRight: '38px' }}
+                        value={pin}
+                        onChange={(e) => setPin(e.target.value)}
+                        placeholder="请输入验证码或访问密码"
+                      />
+                      <button
+                        type="button"
+                        className="pin-eye-btn"
+                        aria-label="切换密码显示"
+                        onClick={() => setShowPinInput((v) => !v)}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+                          <circle cx="12" cy="12" r="3" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
-                <div className="connect-subrow">
+                <div className="uu-assist-submit-row">
                   <div className="seg-switch" role="tablist" aria-label="默认打开方式">
                     {[
                       ['screen', '桌面控制'],
@@ -651,294 +1348,80 @@ export function ConnectView({
                       </button>
                     ))}
                   </div>
+
+                  <button
+                    type="submit"
+                    className="btn-primary uu-connect-submit-btn"
+                    disabled={!deviceId.trim() || !pin.trim()}
+                  >
+                    连接
+                  </button>
                 </div>
 
                 {formError && <div className="alert-error">{formError}</div>}
-                {statusNotice && <div className="alert-info">{statusNotice}</div>}
-              </form>
-
-              <div className="devices-toolbar">
-                <div className="tab-pills" role="tablist">
-                  {[
-                    ['account', `我的设备 (${otherAccountDevices.length})`],
-                    ['recent', `最近连接 (${recentCount})`],
-                    ['book', `常用设备 (${book.length})`],
-                    ...(canShowLanTab ? [['lan', `附近设备 (${lanDevices.length})`]] : []),
-                  ].map(([k, label]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      className={`tab-pill ${deviceSubTab === k ? 'active' : ''}`}
-                      onClick={() => {
-                        setDeviceSubTab(k);
-                        if (k !== 'book') setFavoriteOnly(false);
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                  <input
-                    type="search"
-                    className="input-control"
-                    style={{ width: '170px', height: '30px', fontSize: '12px' }}
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="搜索备注 / ID / 标签..."
-                  />
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    onClick={() =>
-                      setEditModal({
-                        isNew: true,
-                        mode: 'lan',
-                        deviceId: '',
-                        directUrl: '',
-                        alias: '',
-                        note: '',
-                        tagsText: '',
-                        savedPin: '',
-                        mac: '',
-                        broadcastIp: '255.255.255.255',
-                        favorite: false,
-                      })
-                    }
-                  >
-                    + 添加设备
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    onClick={() => {
-                      void fetchLanDevices();
-                      void fetchAccountDevices();
-                    }}
-                  >
-                    {loadingDevices ? '刷新中...' : '刷新'}
-                  </button>
-                </div>
               </div>
-
-              {((deviceSubTab === 'book' && favoriteCount > 0) || (allTags.length > 0 && deviceSubTab !== 'lan' && deviceSubTab !== 'account')) && (
-                <div className="tag-filter-row">
-                  {deviceSubTab === 'book' && favoriteCount > 0 && (
-                    <button
-                      type="button"
-                      className={`tag-chip ${favoriteOnly ? 'active' : ''}`}
-                      onClick={() => setFavoriteOnly((v) => !v)}
-                    >
-                      仅看星标 ({favoriteCount})
-                    </button>
-                  )}
-                  {allTags.length > 0 && (
-                    <>
-                      <button
-                        type="button"
-                        className={`tag-chip ${selectedTag === '' ? 'active' : ''}`}
-                        onClick={() => setSelectedTag('')}
-                      >
-                        全部标签
-                      </button>
-                      {allTags.map((tag) => (
-                        <button
-                          key={tag}
-                          type="button"
-                          className={`tag-chip ${selectedTag === tag ? 'active' : ''}`}
-                          onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
-                        >
-                          {tag}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                </div>
-              )}
-
-              {unifiedCards.length === 0 ? (
-                <div className="card-box rd-empty-panel">
-                  {deviceSubTab === 'account' ? (
-                    accountLoggedIn ? (
-                      <>
-                        <p>当前账号暂未登录其他设备</p>
-                        <small className="muted">在其他电脑或手机登录同一账号后，设备会自动出现在这里</small>
-                      </>
-                    ) : (
-                      <>
-                        <p>登录后可查看同账号下的其他设备</p>
-                        <button
-                          type="button"
-                          className="btn-primary btn-sm"
-                          style={{ marginTop: '8px' }}
-                          onClick={() => setRailTab('account')}
-                        >
-                          去登录
-                        </button>
-                      </>
-                    )
-                  ) : deviceSubTab === 'recent' ? (
-                    <>
-                      <p>暂无最近连接记录</p>
-                      <small className="muted">输入对方识别码连接后，连接过的设备会自动记录在这里</small>
-                    </>
-                  ) : deviceSubTab === 'book' ? (
-                    <>
-                      <p>{favoriteOnly ? '暂无星标常用设备' : '暂无常用设备'}</p>
-                      <small className="muted">点击「+ 添加设备」或为设备标星，方便随时快速连接</small>
-                    </>
-                  ) : (
-                    <>
-                      <p>附近暂无可用设备</p>
-                      <small className="muted">请确认目标设备在同一局域网内并点击「刷新」</small>
-                    </>
-                  )}
-                </div>
-              ) : (
-                <div className="device-grid">
-                  {unifiedCards.map((item) => {
-                    const thumb = getDeviceThumbnail(item.deviceId);
-                    const title = item.alias || item.name || item.deviceId || item.directUrl || '未命名主机';
-                    return (
-                      <article key={item.key} className="device-card">
-                        <div className="device-thumb" onClick={() => connectWithItem(item, 'screen')} style={{ cursor: 'pointer' }}>
-                          {thumb ? (
-                            <img src={thumb} alt={title} />
-                          ) : (
-                            <div className={`device-thumb-placeholder device-thumb-art ${platformArtClass(item.platform)}`}>
-                              <div className="os-art-window">
-                                <div className="os-art-bar">
-                                  <span className="os-art-dot" />
-                                  <span className="os-art-dot" />
-                                  <span className="os-art-dot" />
-                                </div>
-                                <div className="os-art-lines">
-                                  <span />
-                                  <span />
-                                </div>
-                              </div>
-                            </div>
-                          )}
-                          <div className="device-thumb-top">
-                            <span className="device-os-tag">
-                              <span className={`status-dot ${item.online ? 'ok' : ''}`} />
-                              <span>{platformLabel(item.platform)}</span>
-                            </span>
-                            <button
-                              type="button"
-                              className={`star-btn ${item.favorite ? 'fav' : ''}`}
-                              title={item.favorite ? '取消星标' : '设为常用设备'}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const existing = book.find((b) => b.key === item.key || (item.deviceId && b.deviceId === item.deviceId));
-                                if (existing) {
-                                  setBook(toggleDeviceFavorite(existing.key));
-                                } else {
-                                  setBook(upsertDeviceRecord({
-                                    mode: item.mode === 'relay' ? 'relay' : 'lan',
-                                    deviceId: item.deviceId || '',
-                                    directUrl: item.directUrl || '',
-                                    serverUrl: item.serverUrl || '',
-                                    name: item.name || '',
-                                    mac: item.mac || '',
-                                    platform: item.platform || 'win32',
-                                    favorite: true,
-                                    lastAt: 0,
-                                  }));
-                                  flashNotice('已加入常用设备');
-                                }
-                              }}
-                            >
-                              {item.favorite ? '★' : '☆'}
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="device-card-body">
-                          <div className="device-title-row">
-                            <span className="device-title" title={title}>{title}</span>
-                            {item.savedPin ? <span className="badge-pill">已存密码</span> : null}
-                          </div>
-
-                          <div className="device-id-sub mono">{item.deviceId || item.directUrl}</div>
-
-                          {item.note ? <div className="muted" style={{ fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.note}</div> : null}
-
-                          {item.tags?.length > 0 && (
-                            <div className="device-tags-row">
-                              {item.tags.map((t) => (
-                                <span key={t} className="device-mini-tag">{t}</span>
-                              ))}
-                            </div>
-                          )}
-
-                          <div className="device-actions">
-                            <button type="button" className="device-act-btn primary" onClick={() => connectWithItem(item, 'screen')}>
-                              桌面
-                            </button>
-                            <button type="button" className="device-act-btn" onClick={() => connectWithItem(item, 'files')}>
-                              文件
-                            </button>
-                            <button type="button" className="device-act-btn" onClick={() => connectWithItem(item, 'terminal')}>
-                              终端
-                            </button>
-                            {item.mac && (
-                              <button type="button" className="device-act-btn" title={`唤醒 ${item.mac}`} onClick={() => handleWol(item)}>
-                                唤醒
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="device-act-btn"
-                              onClick={() =>
-                                setEditModal({
-                                  isNew: false,
-                                  key: item.key,
-                                  mode: item.mode || 'lan',
-                                  deviceId: item.deviceId || '',
-                                  directUrl: item.directUrl || '',
-                                  alias: item.alias || '',
-                                  note: item.note || '',
-                                  tagsText: (item.tags || []).join(', '),
-                                  savedPin: item.savedPin || '',
-                                  mac: item.mac || '',
-                                  broadcastIp: item.broadcastIp || '255.255.255.255',
-                                  favorite: Boolean(item.favorite),
-                                })
-                              }
-                            >
-                              编辑
-                            </button>
-                            {deviceSubTab === 'account' && item.deviceId && (
-                              <button
-                                type="button"
-                                className="device-act-btn"
-                                onClick={async () => {
-                                  const token = getAccountToken();
-                                  if (!token) return;
-                                  const res = await unbindAccountDevice(item.deviceId, token).catch(() => null);
-                                  if (res?.ok !== false) {
-                                    setAccountDevices((cur) => cur.filter((d) => d.deviceId !== item.deviceId));
-                                    flashNotice('已从我的设备移除');
-                                  }
-                                }}
-                              >
-                                移除
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            </form>
           </div>
         )}
 
-        {railTab === 'settings' && (
+        {/* 4. FAVORITE DEVICES VIEW ("收藏设备") */}
+        {navView === 'favorites' && (
+          <div className="uu-page uu-favorites-page">
+            <div className="uu-page-header">
+              <h1 className="uu-page-title">收藏设备</h1>
+              <button type="button" className="uu-outline-btn" onClick={() => openAddDeviceModal(true)}>
+                添加收藏设备
+              </button>
+            </div>
+
+            {favoriteDevices.length === 0 ? (
+              <div className="uu-empty-center">
+                <EmptyBoxArt />
+                <div className="uu-empty-label">暂无收藏</div>
+              </div>
+            ) : (
+              <div className="uu-device-list">
+                {favoriteDevices.map((item) => {
+                  const title = item.alias || item.name || item.deviceId || item.directUrl || '未命名设备';
+                  return (
+                    <div
+                      key={item.key}
+                      className="uu-device-row clickable"
+                      onClick={() => {
+                        setSelectedDeviceKey(item.key);
+                        setNavView('device');
+                      }}
+                    >
+                      <div className="uu-device-row-main">
+                        <OsTileIcon platform={item.platform} mobile={isMobileDevice(item)} online={item.online} size={36} />
+                        <div className="uu-device-row-info">
+                          <div className="uu-device-row-name-line">
+                            <span className="uu-device-row-name">{title}</span>
+                            {item.online ? <span className="uu-online-dot" /> : null}
+                          </div>
+                          <div className="uu-device-row-sub mono">{item.deviceId || item.directUrl}</div>
+                        </div>
+                      </div>
+                      <div className="uu-device-row-end" onClick={(e) => e.stopPropagation()}>
+                        <div className="device-actions uu-row-actions">
+                          <button type="button" className="btn-primary btn-sm" onClick={() => connectWithItem(item, 'screen')}>
+                            连接
+                          </button>
+                          <button type="button" className="uu-outline-btn btn-sm" onClick={() => toggleFav(item)}>
+                            取消收藏
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 5. SETTINGS VIEW ("设置") */}
+        {navView === 'settings' && (
           <HostSettingsPanel
             desktopApi={desktopApi}
             state={hostState}
@@ -951,20 +1434,40 @@ export function ConnectView({
           />
         )}
 
-        {canShowPhonesRail && railTab === 'phones' && <PhoneMirrorPane />}
+        {/* 6. PHONE MIRROR VIEW ("无线投屏") */}
+        {navView === 'phones' && canShowPhonesRail && (
+          <div className="uu-page">
+            <div className="uu-page-header">
+              <h1 className="uu-page-title">无线投屏与手机控制</h1>
+              <button type="button" className="uu-outline-btn btn-sm" onClick={() => setNavView('all')}>
+                返回全部设备
+              </button>
+            </div>
+            <PhoneMirrorPane />
+          </div>
+        )}
 
-        {railTab === 'account' && (
-          <AccountPane
-            selfDevice={hostState.hostStatus}
-            onAccountChanged={() => {
-              void fetchAccountDevices();
-            }}
-            onConnectDevice={(targetId) => {
-              setDeviceId(normalizeDeviceIdInput(targetId));
-              setRailTab('home');
-              setTimeout(() => connectInputRef.current?.focus(), 40);
-            }}
-          />
+        {/* 7. ACCOUNT VIEW ("账号") */}
+        {navView === 'account' && (
+          <div className="uu-page">
+            <div className="uu-page-header">
+              <h1 className="uu-page-title">账号与云同步</h1>
+              <button type="button" className="uu-outline-btn btn-sm" onClick={() => setNavView('all')}>
+                返回全部设备
+              </button>
+            </div>
+            <AccountPane
+              selfDevice={hostState.hostStatus}
+              onAccountChanged={() => {
+                void fetchAccountDevices();
+              }}
+              onConnectDevice={(targetId) => {
+                setDeviceId(normalizeDeviceIdInput(targetId));
+                setNavView('assist');
+                setTimeout(() => connectInputRef.current?.focus(), 40);
+              }}
+            />
+          </div>
         )}
 
         {!desktopHost && !nativeMobile && (
@@ -978,6 +1481,117 @@ export function ConnectView({
         )}
       </main>
 
+      {/* How To Add Device Guide Modal */}
+      {howToOpen && (
+        <div className="modal-backdrop" onClick={() => setHowToOpen(false)}>
+          <div className="modal-card" style={{ width: 'min(440px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>如何添加设备</span>
+              <button type="button" className="btn-ghost" onClick={() => setHowToOpen(false)}>关闭</button>
+            </div>
+            <div className="uu-guide-steps">
+              <div className="uu-guide-step">
+                <span className="uu-step-num">1</span>
+                <div>
+                  <strong>在目标电脑安装并打开 RemoteDeck</strong>
+                  <p className="muted">同账号登录后设备会自动出现在左侧「我的设备」与「全部设备」中。</p>
+                </div>
+              </div>
+              <div className="uu-guide-step">
+                <span className="uu-step-num">2</span>
+                <div>
+                  <strong>无需登录也可通过设备 ID 直连</strong>
+                  <p className="muted">切换到左侧「开始协助」，输入对方设备 ID 和验证码即可毫秒级连接。</p>
+                </div>
+              </div>
+              <div className="uu-guide-step">
+                <span className="uu-step-num">3</span>
+                <div>
+                  <strong>同局域网自动发现与无线投屏</strong>
+                  <p className="muted">同一 Wi-Fi / 局域网下的设备会自动出现在「附近设备」，手机可在顶部点击无线投屏图标连接。</p>
+                </div>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn-secondary btn-sm" onClick={() => { setHowToOpen(false); setNavView('assist'); }}>
+                去开始协助
+              </button>
+              <button type="button" className="btn-primary btn-sm" onClick={() => setHowToOpen(false)}>
+                知道了
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Device Info (i) Modal */}
+      {infoModal && (
+        <div className="modal-backdrop" onClick={() => setInfoModal(null)}>
+          <div className="modal-card" style={{ width: 'min(400px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>设备详情</span>
+              <button type="button" className="btn-ghost" onClick={() => setInfoModal(null)}>关闭</button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <OsTileIcon platform={infoModal.platform} mobile={isMobileDevice(infoModal)} online={infoModal.online} size={42} />
+              <div>
+                <div style={{ fontSize: '15px', fontWeight: 600 }}>{infoModal.alias || infoModal.name || infoModal.deviceId}</div>
+                <div className="muted">{platformLabel(infoModal.platform)} | {infoModal.online ? '在线' : '离线'}</div>
+              </div>
+            </div>
+            <div className="uu-info-kv">
+              <div><span>设备 ID</span><strong className="mono">{infoModal.deviceId || '直连地址'}</strong></div>
+              {infoModal.directUrl ? <div><span>直连地址</span><strong className="mono">{infoModal.directUrl}</strong></div> : null}
+              {infoModal.mac ? <div><span>MAC 地址</span><strong className="mono">{infoModal.mac}</strong></div> : null}
+              {infoModal.note ? <div><span>备注</span><strong>{infoModal.note}</strong></div> : null}
+            </div>
+            <div className="modal-foot">
+              {infoModal.isAccountDevice && infoModal.deviceId && (
+                <button
+                  type="button"
+                  className="btn-danger-ghost"
+                  onClick={async () => {
+                    const token = getAccountToken();
+                    if (!token) return;
+                    const res = await unbindAccountDevice(infoModal.deviceId, token).catch(() => null);
+                    if (res?.ok !== false) {
+                      setAccountDevices((cur) => cur.filter((d) => d.deviceId !== infoModal.deviceId));
+                      setInfoModal(null);
+                      flashNotice('已从我的设备移除');
+                    }
+                  }}
+                >
+                  移除设备
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => {
+                  const target = infoModal;
+                  setInfoModal(null);
+                  openEditDeviceModal(target);
+                }}
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => {
+                  const target = infoModal;
+                  setInfoModal(null);
+                  connectWithItem(target, 'screen');
+                }}
+              >
+                立即连接
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Password Prompt Modal */}
       {promptTarget && (
         <div className="modal-backdrop" onClick={() => setPromptTarget(null)}>
           <form
@@ -1000,7 +1614,7 @@ export function ConnectView({
               <button type="button" className="btn-ghost" onClick={() => setPromptTarget(null)}>关闭</button>
             </div>
             <div className="form-field">
-              <label>输入临时或固定访问密码 ({promptTarget.deviceId || promptTarget.serverUrl})</label>
+              <label>输入临时验证码或固定访问密码 ({promptTarget.deviceId || promptTarget.serverUrl})</label>
               <input
                 type="password"
                 className="input-control mono"
@@ -1019,7 +1633,7 @@ export function ConnectView({
                   </svg>
                 ) : null}
               </span>
-              <span style={{ fontSize: '12.5px' }}>记住访问密码到此设备卡片</span>
+              <span style={{ fontSize: '12.5px' }}>记住访问密码到此设备</span>
             </div>
             <div className="modal-foot">
               <button type="button" className="btn-secondary" onClick={() => setPromptTarget(null)}>取消</button>
@@ -1029,6 +1643,7 @@ export function ConnectView({
         </div>
       )}
 
+      {/* Edit / Add Device Modal */}
       {editModal && (
         <div className="modal-backdrop" onClick={() => setEditModal(null)}>
           <form
@@ -1057,7 +1672,7 @@ export function ConnectView({
             }}
           >
             <div className="modal-header">
-              <span>{editModal.isNew ? '添加到常用设备' : '编辑设备信息'}</span>
+              <span>{editModal.isNew ? (editModal.favorite ? '添加收藏设备' : '添加设备') : '编辑设备信息'}</span>
               <button type="button" className="btn-ghost" onClick={() => setEditModal(null)}>关闭</button>
             </div>
             <div className="form-grid">
@@ -1068,7 +1683,7 @@ export function ConnectView({
                   className="input-control"
                   value={editModal.alias}
                   onChange={(e) => setEditModal((m) => ({ ...m, alias: e.target.value }))}
-                  placeholder="例如: 办公室主力机 / 测试服务器"
+                  placeholder="例如: 办公室主机 / 家里电脑"
                 />
               </div>
               <div className="form-two-col">
@@ -1083,7 +1698,7 @@ export function ConnectView({
                   />
                 </div>
                 <div className="form-field">
-                  <label>自定义直连地址 (可选，一般留空)</label>
+                  <label>自定义直连地址 (可选)</label>
                   <input
                     type="text"
                     className="input-control mono"
@@ -1105,19 +1720,7 @@ export function ConnectView({
                   />
                 </div>
                 <div className="form-field">
-                  <label>标签分组 (逗号分隔)</label>
-                  <input
-                    type="text"
-                    className="input-control"
-                    value={editModal.tagsText}
-                    onChange={(e) => setEditModal((m) => ({ ...m, tagsText: e.target.value }))}
-                    placeholder="办公, 服务器"
-                  />
-                </div>
-              </div>
-              <div className="form-two-col">
-                <div className="form-field">
-                  <label>MAC 地址 (Wake-on-LAN)</label>
+                  <label>MAC 地址 (远程唤醒)</label>
                   <input
                     type="text"
                     className="input-control mono"
@@ -1126,16 +1729,16 @@ export function ConnectView({
                     placeholder="AA:BB:CC:DD:EE:FF"
                   />
                 </div>
-                <div className="form-field">
-                  <label>备注说明</label>
-                  <input
-                    type="text"
-                    className="input-control"
-                    value={editModal.note}
-                    onChange={(e) => setEditModal((m) => ({ ...m, note: e.target.value }))}
-                    placeholder="位置 / 用途说明"
-                  />
-                </div>
+              </div>
+              <div className="form-field">
+                <label>备注说明</label>
+                <input
+                  type="text"
+                  className="input-control"
+                  value={editModal.note}
+                  onChange={(e) => setEditModal((m) => ({ ...m, note: e.target.value }))}
+                  placeholder="位置 / 用途说明"
+                />
               </div>
             </div>
             <div className="modal-foot">
