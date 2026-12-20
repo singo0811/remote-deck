@@ -547,7 +547,7 @@ export function WindowTabBar({
               <div>
                 <div style={{ fontSize: '15px', fontWeight: 700 }}>RemoteDeck</div>
                 <div className="muted">
-                  版本 v{updateState?.currentVersion || '1.2.18'} (Rust 原生采编引擎)
+                  版本 v{updateState?.currentVersion || hostSummary?.hostVersion || '1.2.19'} (Rust 原生采编引擎)
                 </div>
               </div>
             </div>

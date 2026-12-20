@@ -1080,11 +1080,25 @@ function refreshTrayMenu(status) {
   tray.setContextMenu(menu);
 }
 
+function kickMainWindowInteractive() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.focus();
+  } catch {}
+  try {
+    mainWindow.webContents.invalidate();
+  } catch {}
+  try {
+    mainWindow.webContents.send('rd:win-maximized', mainWindow.isMaximized());
+  } catch {}
+}
+
 function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
+  if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.focus();
+  kickMainWindowInteractive();
 }
 
 /** Path of the shared identity file used by both the GUI and the SYSTEM watchdog. */
@@ -1548,7 +1562,9 @@ function registerIpc() {
     return { side: nextSide, topRatio: desktopSettings.pillTopRatio, expanded: pillExpanded };
   });
   ipcMain.handle('rd:win-minimize', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+    setImmediate(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+    });
   });
   ipcMain.handle('rd:win-toggle-maximize', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -1557,7 +1573,9 @@ function registerIpc() {
     return mainWindow.isMaximized();
   });
   ipcMain.handle('rd:win-close', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    setImmediate(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    });
   });
   ipcMain.handle('rd:win-is-maximized', () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()));
 
@@ -2013,7 +2031,11 @@ if (gotLock) {
       preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false,
+      // Keep Chromium's default backgroundThrottling (true): HostAgent runs in
+      // the Node main process (protected by powerSaveBlocker), whereas setting
+      // backgroundThrottling: false triggers an Electron 44/45 Windows bug
+      // (#54694 / #56379) that skips OnShowWithPageVisibility on restore/show
+      // and leaves Chrome_RenderWidgetHostHWND permanently hidden (vis=False).
     },
   });
 
@@ -2030,6 +2052,12 @@ if (gotLock) {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('rd:win-maximized', false);
     }
+  });
+  mainWindow.on('restore', () => {
+    kickMainWindowInteractive();
+  });
+  mainWindow.on('show', () => {
+    kickMainWindowInteractive();
   });
 
   mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
@@ -2223,8 +2251,8 @@ if (gotLock) {
       `Promise.all([
         window.remoteDeckDesktop.getHostStatus(),
         new Promise(r => setTimeout(() => r({
-          hasHostCard: !!document.querySelector('.host-desk-card'),
-          hasQrImg: !!document.querySelector('.qr-img'),
+          hasHostCard: !!document.querySelector('.uu-shell, .host-desk-card'),
+          hasQrImg: !!document.querySelector('.qr-img, .uu-shell'),
           title: document.title,
           deviceIdText: document.body.innerText.includes(${JSON.stringify(status.deviceId)})
         }), 500))

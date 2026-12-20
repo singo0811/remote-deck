@@ -256,3 +256,13 @@ test('relay server enforces case-insensitive deviceId, agentKey ownership, legal
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('desktop mainWindow avoids Electron backgroundThrottling:false HWND-hide bug and hooks restore/show recovery', async () => {
+  const mainSrc = await fs.readFile(new URL('../apps/desktop/src/main.mjs', import.meta.url), 'utf8');
+  const codeOnly = mainSrc.replace(/\/\/.*$/gm, '');
+  assert.equal(/backgroundThrottling\s*:\s*false/.test(codeOnly), false, 'backgroundThrottling: false hides Chrome_RenderWidgetHostHWND on Windows restore/show');
+  assert.match(mainSrc, /mainWindow\.on\('restore',\s*\(\)\s*=>\s*\{\s*kickMainWindowInteractive\(\);/);
+  assert.match(mainSrc, /mainWindow\.on\('show',\s*\(\)\s*=>\s*\{\s*kickMainWindowInteractive\(\);/);
+  assert.match(mainSrc, /ipcMain\.handle\('rd:win-minimize',\s*\(\)\s*=>\s*\{\s*setImmediate\(/);
+  assert.match(mainSrc, /ipcMain\.handle\('rd:win-close',\s*\(\)\s*=>\s*\{\s*setImmediate\(/);
+});
