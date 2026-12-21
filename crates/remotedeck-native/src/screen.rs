@@ -1109,7 +1109,7 @@ fn encode_jpeg(bgra: &[u8], w: u16, h: u16, quality: u8) -> Result<Vec<u8>, Stri
 fn encode_png_lossless(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     let px_count = (w as usize) * (h as usize);
     let mut rgb = Vec::with_capacity(px_count * 3);
-    for chunk in bgra.as_chunks::<4>().0.iter().take(px_count) {
+    for chunk in bgra.chunks_exact(4).take(px_count) {
         rgb.push(chunk[2]);
         rgb.push(chunk[1]);
         rgb.push(chunk[0]);

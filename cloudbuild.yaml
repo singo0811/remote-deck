@@ -1,0 +1,51 @@
+timeout: 1800s
+
+steps:
+  # Install JavaScript dependencies and build the browser bundle.
+  - name: 'node:22-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        npm ci
+        npm run build
+
+  # Build the portable Go host helper for the Linux test worker.
+  - name: 'golang:1.23-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        mkdir -p packages/host-agent/bin
+        cd packages/host-agent/native
+        CGO_ENABLED=0 go build -o ../bin/remote-native .
+
+  # Build the Rust native engine and STUN helper used by the integration tests.
+  - name: 'rust:1.85-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        cargo build --release -p remotedeck-native -p remotedeck-stun
+        cp target/release/remote-native-rs packages/host-agent/bin/remote-native-rs
+        cp target/release/remotedeck-stun packages/host-agent/bin/remotedeck-stun
+        chmod +x packages/host-agent/bin/remote-native packages/host-agent/bin/remote-native-rs packages/host-agent/bin/remotedeck-stun
+
+  # Run the complete Node test suite after all build artifacts are present.
+  - name: 'node:22-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends imagemagick xvfb
+        Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+        XVFB_PID=$$!
+        trap 'kill $$XVFB_PID || true' EXIT
+        for i in $(seq 1 20); do
+          if [ -S /tmp/.X11-unix/X99 ]; then break; fi
+          sleep 1
+        done
+        export DISPLAY=:99
+        export REMOTEDECK_NATIVE_ENGINE=go
+        npm test

@@ -162,7 +162,7 @@ test('E2E LAN direct: auth, real screen JPEG capture, PTY execution, and file CR
         const env = decodeBinaryEnvelope(data);
         if (env.kind === FRAME_KIND.PTY_OUT && env.meta.id === ptyId) {
           acc += Buffer.from(env.payload).toString('utf8');
-          if (!inputSent && acc.includes('>')) {
+          if (!inputSent && (acc.includes('>') || acc.includes('$') || acc.includes('#'))) {
             inputSent = true;
             ws.send(JSON.stringify({ type: MSG.PTY_INPUT, id: ptyId, data: 'echo REMOTEDECK_PTY_VERIFIED\r' }));
           }

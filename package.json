@@ -22,7 +22,8 @@
     "start:mcp": "node packages/mcp-server/src/index.mjs",
     "start:cli": "node packages/cli/src/cli.mjs",
     "sync:mobile": "npm run build && npm --workspace @remote-deck/mobile run sync",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "pretest": "npm run build"
   },
   "engines": {
     "node": ">=22.15.0"
