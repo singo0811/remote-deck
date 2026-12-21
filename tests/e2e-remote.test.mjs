@@ -109,7 +109,9 @@ test('E2E LAN direct: auth, real screen JPEG capture, PTY execution, and file CR
     assert.ok(info.displays.length >= 1);
 
     // HTTP info & PWA static check on LAN server
-    const infoRes = await fetch(`http://127.0.0.1:${info.lanPort}/api/info`);
+    const infoRes = await fetch(`http://127.0.0.1:${info.lanPort}/api/info`, {
+      headers: { 'X-RemoteDeck-Pin': 'TESTPIN8' },
+    });
     assert.equal(infoRes.status, 200);
     const infoJson = await infoRes.json();
     assert.equal(infoJson.deviceId, 'RD-9001-0001');

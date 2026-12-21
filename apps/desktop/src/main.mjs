@@ -337,12 +337,12 @@ async function refreshReusedStatus(port) {
   try {
     const tokens = await readSharedControlTokens(false);
     const fetchInfo = async (t) =>
-      await fetch(`http://127.0.0.1:${port}/api/info`, {
-        headers: t ? { 'x-remotedeck-control-token': t } : {},
+      t ? await fetch(`http://127.0.0.1:${port}/api/info`, {
+        headers: { 'x-remotedeck-control-token': t },
         signal: AbortSignal.timeout(3000),
-      });
+      }) : null;
     let res = await fetchInfo(tokens[0] || '');
-    if (!res.ok) return;
+    if (!res?.ok) return;
     let info = await res.json();
     if (info && info.deviceId) {
       if (info.pin === undefined) {

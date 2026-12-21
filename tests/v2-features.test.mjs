@@ -98,7 +98,9 @@ test('HostAgent enforces dual-password modes without exposing raw permanent pass
     assert.equal('permanentPin' in status, false);
 
     // Info endpoint must never leak permanentPin, while loopback receives full host panel state
-    const infoRes = await fetch(`http://127.0.0.1:${status.lanPort}/api/info`);
+    const infoRes = await fetch(`http://127.0.0.1:${status.lanPort}/api/info`, {
+      headers: { 'X-RemoteDeck-Pin': 'TEMP8888' },
+    });
     const info = await infoRes.json();
     assert.equal(info.hasPermanentPin, true);
     assert.equal(info.passwordMode, 'both');
@@ -106,7 +108,8 @@ test('HostAgent enforces dual-password modes without exposing raw permanent pass
     assert.equal(typeof info.requireApproval, 'boolean');
     assert.equal(typeof info.autoRotatePin, 'boolean');
     assert.equal(typeof info.activeSessions, 'number');
-    assert.equal(info.pin, 'TEMP8888');
+    // The PIN authenticates this request but is never echoed back by /api/info.
+    assert.equal('pin' in info, false);
 
     const secRes = await fetch(`http://127.0.0.1:${status.lanPort}/api/host/security`, {
       method: 'POST',
@@ -117,7 +120,9 @@ test('HostAgent enforces dual-password modes without exposing raw permanent pass
     assert.equal(secData.ok, true);
     assert.equal(secData.status?.requireApproval, true);
     assert.equal(secData.status?.autoRotatePin, true);
-    const infoAfter = await (await fetch(`http://127.0.0.1:${status.lanPort}/api/info`)).json();
+    const infoAfter = await (await fetch(`http://127.0.0.1:${status.lanPort}/api/info`, {
+      headers: { 'X-RemoteDeck-Pin': 'TEMP8888' },
+    })).json();
     assert.equal(infoAfter.requireApproval, true);
     assert.equal(infoAfter.autoRotatePin, true);
     await fetch(`http://127.0.0.1:${status.lanPort}/api/host/security`, {
@@ -634,16 +639,18 @@ test('HostAgent omits pin across CORS/tunnel, fixes tunnel endpoint, isolates un
     const status = await agent.start();
     const base = `http://127.0.0.1:${status.lanPort}`;
 
-    // Cross-origin GET /api/info omits pin and withholds ACA-Origin
+    // Cross-origin GET /api/info requires credentials and withholds ACA-Origin
     const crossInfoRes = await fetch(`${base}/api/info`, { headers: { Origin: 'https://evil.example' } });
-    assert.equal(crossInfoRes.status, 200);
+    assert.equal(crossInfoRes.status, 401);
     assert.equal(crossInfoRes.headers.get('access-control-allow-origin'), null);
     const crossInfo = await crossInfoRes.json();
-    assert.equal('pin' in crossInfo, false);
+    assert.equal('deviceId' in crossInfo, false);
 
-    // Reverse-proxy / Cloudflare Tunnel header omits pin on /api/info and blocks POST /api/host/*
-    const cfInfo = await (await fetch(`${base}/api/info`, { headers: { 'cf-ray': 'abc-ray' } })).json();
-    assert.equal('pin' in cfInfo, false);
+    // Reverse-proxy / Cloudflare Tunnel header cannot authenticate /api/info
+    const cfInfoRes = await fetch(`${base}/api/info`, { headers: { 'cf-ray': 'abc-ray' } });
+    assert.equal(cfInfoRes.status, 401);
+    const cfInfo = await cfInfoRes.json();
+    assert.equal('deviceId' in cfInfo, false);
 
     const cfHostPost = await fetch(`${base}/api/host/security`, {
       method: 'POST',
@@ -766,7 +773,7 @@ test('v1.2.13 HostAgent enforces controlToken, Host guard, HTTP PIN lockout, tsn
       status.lanPort,
       `GET /api/info HTTP/1.0\r\nHost: evil.attacker.test:${status.lanPort}\r\nX-RemoteDeck-Control-Token: tok-abc-123\r\nConnection: close\r\n\r\n`,
     );
-    assert.equal(rebindInfo.status, 200);
+    assert.equal(rebindInfo.status, 403);
     assert.equal('pin' in JSON.parse(rebindInfo.body), false);
 
     const rebindBody = JSON.stringify({ requireApproval: true });
@@ -777,8 +784,10 @@ test('v1.2.13 HostAgent enforces controlToken, Host guard, HTTP PIN lockout, tsn
     assert.equal(rebindPost.status, 403);
 
     // 2. controlToken gates local /api/info pin disclosure and /api/host/* mutations
-    const noTokInfo = await (await fetch(`${base}/api/info`)).json();
-    assert.equal('pin' in noTokInfo, false);
+    const noTokInfoRes = await fetch(`${base}/api/info`);
+    assert.equal(noTokInfoRes.status, 401);
+    const noTokInfo = await noTokInfoRes.json();
+    assert.equal('deviceId' in noTokInfo, false);
 
     const withTokInfo = await (
       await fetch(`${base}/api/info`, { headers: { 'x-remotedeck-control-token': 'tok-abc-123' } })
@@ -811,7 +820,7 @@ test('v1.2.13 HostAgent enforces controlToken, Host guard, HTTP PIN lockout, tsn
       tsPort,
       `GET /api/info HTTP/1.0\r\nHost: 127.0.0.1:${tsPort}\r\nX-RemoteDeck-Control-Token: tok-abc-123\r\nConnection: close\r\n\r\n`,
     );
-    assert.equal(tsInfo.status, 200);
+    assert.equal(tsInfo.status, 403);
     assert.equal('pin' in JSON.parse(tsInfo.body), false);
 
     const tsPost = await rawHttp(

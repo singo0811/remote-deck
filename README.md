@@ -119,7 +119,7 @@ node apps/desktop/scripts/make-installer.mjs
 
 ## 排障：手机连不上电脑
 
-1. `curl http://127.0.0.1:9601/api/health` 应返回 `deviceId` / `lanEndpoints`。
+1. `curl http://127.0.0.1:9601/api/health` 只返回公开的健康状态。设备详情请在请求中携带 `X-RemoteDeck-Pin` 或本机控制令牌访问 `/api/info` / `/api/devices`。
 2. `netstat -ano | findstr "9601 9602"` 确认端口在监听。
 3. 端口不是 9601 说明被别的程序占用，手机会按旧地址连不上，关掉占用进程后重启 App。
 4. 手机端重新扫描局域网设备，或手动填电脑的 `IP:9601`。
