@@ -3,7 +3,7 @@ const PROFILE_KEY = 'rd_account_profile';
 const BASE_KEY = 'rd_account_base';
 
 export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
-export const MOBILE_RELAY_URL = 'https://relay.miaosizhineng.online';
+export const MOBILE_RELAY_URL = DEFAULT_RELAY_URL;
 
 export function isCapacitorNative() {
   return Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
@@ -112,6 +112,7 @@ export const registerDevice = (device, token) => call('/api/auth/device', {
     name: String(device?.name || device?.deviceName || '').trim(),
     platform: String(device?.platform || '').trim(),
     kind: String(device?.kind || 'pc').trim(),
+    ...(device?.agentKey ? { agentKey: String(device.agentKey) } : {}),
   },
   token,
 });

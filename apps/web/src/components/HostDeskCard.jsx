@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { accountApiBase, isCapacitorNative } from '../lib/account.js';
 
 export function SwitchRow({ icon = null, title, desc, checked, onChange, disabled = false, showStateLabel = true }) {
   return (
@@ -151,7 +152,6 @@ export function publicAddressOf(hostStatus) {
 export function useHostDesk(desktopApi) {
   const [hostStatus, setHostStatus] = useState(null);
   const [showPin, setShowPin] = useState(false);
-  const [qrTarget, setQrTarget] = useState('lan');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [adminAuto, setAdminAuto] = useState(false);
@@ -159,7 +159,6 @@ export function useHostDesk(desktopApi) {
   const [svcMsg, setSvcMsg] = useState('');
   const [copiedMsg, setCopiedMsg] = useState('');
   const [natState, setNatState] = useState({ status: 'idle', latencyMs: null, symmetric: false, mappedAddr: '', error: '' });
-  const prevTunnelRef = useRef('');
 
   useEffect(() => {
     if (!desktopApi) return;
@@ -167,13 +166,6 @@ export function useHostDesk(desktopApi) {
     const applyHostStatus = (st) => {
       if (!mounted || !st) return;
       setHostStatus(st);
-      if (st.tunnelUrl && !prevTunnelRef.current) {
-        prevTunnelRef.current = st.tunnelUrl;
-        setQrTarget('wan');
-      } else if (!st.tunnelUrl && prevTunnelRef.current) {
-        prevTunnelRef.current = '';
-        setQrTarget('lan');
-      }
     };
     const loadStatus = async () => {
       try {
@@ -345,8 +337,6 @@ export function useHostDesk(desktopApi) {
     hostStatus,
     showPin,
     setShowPin,
-    qrTarget,
-    setQrTarget,
     qrDataUrl,
     autoLaunch,
     setAutoLaunch,
@@ -385,6 +375,25 @@ export function HostAssistCard({ desktopApi, state }) {
   const [pwModalOpen, setPwModalOpen] = useState(false);
   const [permPwDraft, setPermPwDraft] = useState('');
   const [pwModeDraft, setPwModeDraft] = useState('both');
+  const qrWrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!qrOpen) return undefined;
+    const onDown = (e) => {
+      if (qrWrapRef.current && !qrWrapRef.current.contains(e.target)) {
+        setQrOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setQrOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [qrOpen]);
 
   if (!desktopApi || !hostStatus) return null;
 
@@ -522,7 +531,7 @@ export function HostAssistCard({ desktopApi, state }) {
           >
             复制并分享
           </button>
-          <div className="qr-popover-wrap">
+          <div className="qr-popover-wrap" ref={qrWrapRef}>
             <button
               type="button"
               className="uu-icon-action-btn"
@@ -676,7 +685,12 @@ export function HostSettingsPanel({
     mcpSnippet,
   } = state || {};
 
-  const normalizeSection = (s) => (['general', 'security', 'keyboard', 'network'].includes(s) ? s : 'general');
+  const hasHostTabs = Boolean(desktopApi && hostStatus);
+  const normalizeSection = (s) => {
+    if (s === 'general' || s === 'keyboard') return s;
+    if ((s === 'security' || s === 'network') && hasHostTabs) return s;
+    return 'general';
+  };
   const [section, setSection] = useState(() => normalizeSection(initialSection));
   const [permPwDraft, setPermPwDraft] = useState('');
   const [mcpOpen, setMcpOpen] = useState(false);
@@ -685,7 +699,8 @@ export function HostSettingsPanel({
 
   useEffect(() => {
     setSection(normalizeSection(initialSection));
-  }, [initialSection]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSection, hasHostTabs]);
 
   const tabs = [
     ['general', '常规'],
@@ -788,7 +803,7 @@ export function HostSettingsPanel({
                     <span className="uu-setting-icon"><SettingIcon name="service" /></span>
                     <div className="uu-setting-text">
                       <div className="settings-row-title">
-                        当前版本 v{updateState?.currentVersion || '1.2.18'}
+                        当前版本 v{updateState?.currentVersion || hostStatus?.uiVersion || hostStatus?.hostVersion || '1.2.19'}
                         {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
                           ? ` (界面 v${updateState.activeWebVersion})`
                           : ''}
@@ -914,6 +929,38 @@ export function HostSettingsPanel({
                 </>
               )}
             </div>
+
+            {isCapacitorNative() && (
+              <div className="uu-card uu-settings-card">
+                <div className="uu-setting-row">
+                  <div className="uu-setting-left">
+                    <span className="uu-setting-icon"><SettingIcon name="shield" /></span>
+                    <div className="uu-setting-text">
+                      <div className="settings-row-title">隐私与条款</div>
+                      <div className="settings-row-desc">查看 RemoteDeck 用户服务协议与隐私政策</div>
+                    </div>
+                  </div>
+                  <div className="uu-setting-right">
+                    <a
+                      className="rd-link-btn"
+                      href={`${accountApiBase()}/terms`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      用户协议
+                    </a>
+                    <a
+                      className="rd-link-btn"
+                      href={`${accountApiBase()}/privacy`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      隐私政策
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
 

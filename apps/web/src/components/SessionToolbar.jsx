@@ -692,7 +692,7 @@ export function SessionToolbar({
     return <header className="session-docked-hud">{controls}</header>;
   }
 
-  const visible = hovering || hotkeyOpen || qualityOpen;
+  const visible = hovering || hotkeyOpen || qualityOpen || moreOpen;
 
   return (
     <div

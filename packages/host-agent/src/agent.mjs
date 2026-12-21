@@ -2678,7 +2678,6 @@ export class HostAgent {
       stopScreen: () => {
         streaming = false;
         clearStreamTimer();
-        stopPacer();
         releaseVideo();
         streamConfig.codec = 'jpeg';
       },
@@ -3031,47 +3030,6 @@ export class HostAgent {
     let schedDelay = 0;
     let timerLagEma = 0; // Electron's main loop fires timers late; compensate for it
     let captureEma = 16; // measured capture cost, used to keep sleeps deterministic
-    // A worker-owned timer keeps the cadence stable; the main thread's I/O no
-    // longer delays ticks. Falls back to setTimeout if the worker cannot start.
-    let pacer = null;
-    const pacerInterval = () => {
-      const eff = getEffectiveStreamParams();
-      return Math.max(12, Math.round(1000 / Math.max(1, Math.min(60, eff.fps))));
-    };
-    const startPacer = () => {
-      return; // worker pacer measured slower: main-loop message delivery still queues
-      if (pacer) return;
-      try {
-        const url = new URL('./pacer-worker.mjs', import.meta.url);
-        pacer = new Worker(url, { type: 'module' });
-        pacer.on('message', (msg) => {
-          if (!msg || msg.type !== 'tick') return;
-          void (async () => {
-            try {
-              if (streaming && !capturing) await captureAndPush();
-            } finally {
-              try {
-                pacer?.postMessage({ type: 'ack' });
-              } catch {}
-            }
-          })();
-        });
-        pacer.on('error', () => {
-          pacer = null;
-        });
-        pacer.postMessage({ type: 'start', intervalMs: pacerInterval() });
-      } catch {
-        pacer = null;
-      }
-    };
-    const stopPacer = () => {
-      if (!pacer) return;
-      try {
-        pacer.postMessage({ type: 'stop' });
-        pacer.terminate();
-      } catch {}
-      pacer = null;
-    };
     const scheduleNextFrame = (delayMs = 0) => {
       clearStreamTimer();
       if (!streaming || !transport.isOpen()) return;
@@ -3086,11 +3044,6 @@ export class HostAgent {
         nextDeadline = now + targetInterval;
       } else {
         nextDeadline += targetInterval;
-      }
-      if (pacer) {
-        pacer.postMessage({ type: 'interval', intervalMs: targetInterval });
-        schedAt = 0;
-        return;
       }
       if (delayMs > 0) {
         schedAt = Date.now();
@@ -3594,7 +3547,6 @@ export class HostAgent {
           videoKickFrames = Math.max(videoKickFrames, 4);
           if (!streaming) {
             streaming = true;
-            startPacer();
             captureAndPush();
           }
           return;

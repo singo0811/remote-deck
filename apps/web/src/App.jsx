@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useDeviceEnvironment } from './lib/device.js';
 import { applyTheme, getThemeMode, subscribeSystemTheme } from './lib/theme.js';
-import { consumeTokenFromUrl as consumeAccountTokenFromUrl, isCapacitorNative } from './lib/account.js';
+import { accountApiBase, consumeTokenFromUrl as consumeAccountTokenFromUrl, isCapacitorNative } from './lib/account.js';
 import { WindowTabBar } from './components/WindowTabBar.jsx';
 import { ConnectView } from './components/ConnectView.jsx';
 import { SessionWorkspace } from './components/SessionWorkspace.jsx';
+
+const MOBILE_PRIVACY_KEY = 'rd_mobile_privacy_accepted_v1';
 
 export function App() {
   const desktopApi = typeof window !== 'undefined' ? window.remoteDeckDesktop : null;
@@ -28,6 +30,17 @@ export function App() {
   const [bannerToast, setBannerToast] = useState('');
   const [updateState, setUpdateState] = useState(null);
   const [initialAuthResult] = useState(() => consumeAccountTokenFromUrl());
+  const [mobilePrivacyAccepted, setMobilePrivacyAccepted] = useState(() => {
+    if (!isCapacitorNative()) return true;
+    try {
+      return localStorage.getItem(MOBILE_PRIVACY_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const lastBackPressRef = useRef(0);
 
   useEffect(() => {
     const eff = applyTheme(themeMode);
@@ -37,6 +50,38 @@ export function App() {
       setEffectiveTheme(applyTheme('system'));
     });
   }, [themeMode]);
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return;
+    const sb = window.Capacitor?.Plugins?.StatusBar;
+    sb?.setStyle?.({ style: effectiveTheme === 'dark' ? 'DARK' : 'LIGHT' })?.catch?.(() => {});
+  }, [effectiveTheme]);
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return undefined;
+    const capApp = window.Capacitor?.Plugins?.App;
+    if (!capApp?.addListener) return undefined;
+    let handle = null;
+    Promise.resolve(
+      capApp.addListener('backButton', () => {
+        if (activeTabIdRef.current !== 'home') {
+          setActiveTabId('home');
+          return;
+        }
+        const now = Date.now();
+        if (now - lastBackPressRef.current < 2000) {
+          capApp.exitApp?.();
+          return;
+        }
+        lastBackPressRef.current = now;
+        setBannerToast('再按一次返回键退出应用');
+        setTimeout(() => setBannerToast((cur) => (cur === '再按一次返回键退出应用' ? '' : cur)), 2000);
+      }),
+    ).then((h) => { handle = h; }).catch(() => {});
+    return () => {
+      try { handle?.remove?.(); } catch {}
+    };
+  }, []);
 
   useEffect(() => {
     if ('serviceWorker' in navigator) {
@@ -241,6 +286,44 @@ export function App() {
             />
             <button type="submit" className="btn-primary btn-sm">回复</button>
           </form>
+        </div>
+      )}
+      {!mobilePrivacyAccepted && (
+        <div className="modal-backdrop" style={{ zIndex: 200 }}>
+          <div className="modal-card" style={{ width: 'min(420px, calc(100vw - 32px))' }}>
+            <div className="modal-header">
+              <span>用户协议与隐私政策</span>
+            </div>
+            <p className="muted" style={{ lineHeight: 1.65, margin: 0 }}>
+              感谢使用 RemoteDeck！为保护您的个人信息与设备安全，在您开始使用前请阅读并确认
+              {' '}
+              <a href={`${accountApiBase()}/terms`} target="_blank" rel="noopener noreferrer">《用户协议》</a>
+              {' '}与{' '}
+              <a href={`${accountApiBase()}/privacy`} target="_blank" rel="noopener noreferrer">《隐私政策》</a>
+              。本应用仅在您主动发起远程控制、登录同步设备或文件传输时使用必要网络与剪贴板能力。
+            </p>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  window.Capacitor?.Plugins?.App?.exitApp?.();
+                }}
+              >
+                暂不同意
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  try { localStorage.setItem(MOBILE_PRIVACY_KEY, '1'); } catch {}
+                  setMobilePrivacyAccepted(true);
+                }}
+              >
+                同意并继续
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

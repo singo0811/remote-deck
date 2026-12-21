@@ -19,6 +19,7 @@
 #include <sstream>
 #include <sys/time.h>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <multimedia/player_framework/native_avbuffer.h>
@@ -548,8 +549,44 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
         int64_t deadlineMs = 0;
         std::string buf;
         bool isUsb = false;
+        uint32_t peerIp = 0;
+    };
+    struct AuthFailInfo {
+        int count = 0;
+        int64_t windowStartMs = 0;
+        int64_t blockedUntilMs = 0;
     };
     std::vector<PendingClient> pending;
+    std::unordered_map<uint32_t, AuthFailInfo> authFails;
+
+    auto isIpLocked = [&](uint32_t ip, int64_t nowMs) -> bool {
+        if (ip == 0 || ip == htonl(INADDR_LOOPBACK)) return false;
+        auto it = authFails.find(ip);
+        if (it == authFails.end()) return false;
+        if (it->second.blockedUntilMs > nowMs) return true;
+        if (nowMs - it->second.windowStartMs > 60000) {
+            authFails.erase(it);
+        }
+        return false;
+    };
+
+    auto recordAuthFailure = [&](uint32_t ip, int64_t nowMs) {
+        if (ip == 0 || ip == htonl(INADDR_LOOPBACK)) return;
+        if (authFails.size() > 256) {
+            authFails.clear();
+        }
+        AuthFailInfo& info = authFails[ip];
+        if (info.windowStartMs == 0 || nowMs - info.windowStartMs > 60000) {
+            info.windowStartMs = nowMs;
+            info.count = 1;
+            info.blockedUntilMs = 0;
+        } else {
+            info.count += 1;
+            if (info.count >= 5) {
+                info.blockedUntilMs = nowMs + 60000;
+            }
+        }
+    };
 
     const int lfd = st.listenFd;
     const int ufd = st.usbListenFd;
@@ -639,10 +676,14 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
             socklen_t peerLen = sizeof(peer);
             int cfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&peer), &peerLen);
             if (cfd >= 0) {
-                if (pending.size() >= 16) {
+                const uint32_t peerIp = peer.sin_addr.s_addr;
+                const int64_t acceptNow = NowMs();
+                if (pending.size() >= 16 || isIpLocked(peerIp, acceptNow)) {
+                    const char* errMsg = "RDPH_ERR\n";
+                    SendAllNonFatal(cfd, reinterpret_cast<const uint8_t*>(errMsg), 9);
                     ::close(cfd);
                 } else {
-                    pending.push_back(PendingClient{ cfd, NowMs() + 3000, "" });
+                    pending.push_back(PendingClient{ cfd, acceptNow + 3000, "", false, peerIp });
                 }
             }
         }
@@ -705,8 +746,14 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
                                     (line.rfind("RDPH1 ", 0) == 0 && PinEquals(line.substr(6), expectedPin)) ||
                                     (expectedPin.empty() && line == "RDPH1");
                                 if (ok) {
+                                    if (!p.isUsb && p.peerIp != 0) {
+                                        authFails.erase(p.peerIp);
+                                    }
                                     promoteClient(p.fd, p.isUsb);
                                 } else {
+                                    if (!p.isUsb) {
+                                        recordAuthFailure(p.peerIp, now);
+                                    }
                                     const char* errMsg = "RDPH_ERR\n";
                                     SendAllNonFatal(p.fd, reinterpret_cast<const uint8_t*>(errMsg), 9);
                                     ::close(p.fd);

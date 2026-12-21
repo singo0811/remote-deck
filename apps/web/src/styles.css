@@ -371,10 +371,11 @@ button {
 }
 
 .rd-tabbar {
-  height: 46px;
+  min-height: 46px;
+  height: calc(46px + env(safe-area-inset-top));
   display: flex;
   align-items: center;
-  padding: 0 10px 0 16px;
+  padding: env(safe-area-inset-top) calc(10px + env(safe-area-inset-right)) 0 calc(16px + env(safe-area-inset-left));
   gap: 8px;
   background: var(--tabbar-bg);
   border-bottom: none;
@@ -1626,7 +1627,7 @@ button {
 .session-docked-hud {
   flex-shrink: 0;
   width: 100%;
-  padding: 5px 10px;
+  padding: 5px calc(10px + env(safe-area-inset-right)) 5px calc(10px + env(safe-area-inset-left));
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   display: flex;
@@ -2030,7 +2031,7 @@ button {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 6px 10px;
+  padding: 6px calc(10px + env(safe-area-inset-right)) 6px calc(10px + env(safe-area-inset-left));
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   color: var(--text);
@@ -3817,6 +3818,7 @@ button {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
+  max-width: calc(100vw - 16px);
   z-index: 120;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -3825,6 +3827,13 @@ button {
   color: var(--text);
   overflow: hidden;
   -webkit-app-region: no-drag;
+}
+
+@media (max-width: 600px) {
+  .rd-top-popover {
+    width: min(300px, calc(100vw - 16px)) !important;
+    max-width: calc(100vw - 16px);
+  }
 }
 
 .rd-pop-section {
@@ -5202,7 +5211,7 @@ button {
 .tier-phone .uu-sidebar.rd-rail {
   width: 100%;
   height: calc(54px + env(safe-area-inset-bottom));
-  padding: 4px 10px env(safe-area-inset-bottom);
+  padding: 4px calc(10px + env(safe-area-inset-right)) env(safe-area-inset-bottom) calc(10px + env(safe-area-inset-left));
   flex-direction: row;
   border-top: 1px solid var(--border);
 }

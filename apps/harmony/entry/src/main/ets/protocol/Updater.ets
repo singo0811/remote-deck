@@ -30,6 +30,7 @@ export interface HarmonyUpdateInfo {
   downloadUrl: string;
   assetName: string;
   assetSize: number;
+  sha256: string;
   notes: string;
   error: string;
   hotConfig: HotConfig | null;
@@ -63,6 +64,7 @@ interface RelayAssetPayload {
   name?: string;
   url?: string;
   size?: number;
+  sha256?: string;
 }
 
 interface HotManifestPayload {
@@ -70,6 +72,7 @@ interface HotManifestPayload {
   windowsExeAsset?: string;
   harmonyAsset?: string;
   harmonySize?: number;
+  harmonySha256?: string;
   notes?: string;
   defaultServer?: string;
   preferHevc?: boolean;
@@ -145,14 +148,50 @@ export async function getCachedDefaultServer(ctx: common.UIAbilityContext): Prom
   return srv.length > 0 ? srv : DEFAULT_SERVER;
 }
 
-function safeHttpsUrl(raw: string | undefined, fallback: string): string {
+function extractHttpsHost(raw: string): string {
+  const s = raw.trim();
+  if (!s.startsWith('https://')) return '';
+  const rest = s.slice(8);
+  const endIdx = rest.search(/[/?#]/);
+  const authority = (endIdx >= 0 ? rest.slice(0, endIdx) : rest).toLowerCase();
+  if (authority.includes('@')) return '';
+  const colonIdx = authority.indexOf(':');
+  return colonIdx >= 0 ? authority.slice(0, colonIdx) : authority;
+}
+
+export function isTrustedUpdateHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  if (h.length === 0) return false;
+  return (
+    h === 'miaosizhineng.online' ||
+    h.endsWith('.miaosizhineng.online') ||
+    h === 'github.com' ||
+    h === 'api.github.com' ||
+    h === 'objects.githubusercontent.com' ||
+    h === 'release-assets.githubusercontent.com'
+  );
+}
+
+export function isTrustedServerHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  return h === 'miaosizhineng.online' || h.endsWith('.miaosizhineng.online');
+}
+
+function safeHttpsUrl(raw: string | undefined, fallback: string, requireTrusted: boolean = true): string {
   const s = (raw ?? '').trim().replace(/\/+$/, '');
-  return s.startsWith('https://') ? s : fallback;
+  if (!s.startsWith('https://')) return fallback;
+  if (requireTrusted && !isTrustedUpdateHost(extractHttpsHost(s))) {
+    return fallback;
+  }
+  return s;
 }
 
 function toHotConfig(manifest: HotManifestPayload | null | undefined, versionFallback: string): HotConfig | null {
   if (!manifest) return null;
-  const server = safeHttpsUrl(manifest.defaultServer, DEFAULT_SERVER);
+  const candidateSrv = (manifest.defaultServer ?? '').trim().replace(/\/+$/, '');
+  const server = candidateSrv.startsWith('https://') && isTrustedServerHost(extractHttpsHost(candidateSrv))
+    ? candidateSrv
+    : DEFAULT_SERVER;
   return {
     version: (manifest.version ?? versionFallback).trim().replace(/^v/i, ''),
     defaultServer: server,
@@ -249,6 +288,8 @@ async function fetchJsonText(url: string, accept: string, timeoutMs: number = 80
       throw new Error('返回了非 JSON 响应');
     }
     return text;
+  } catch (err) {
+    throw (err instanceof Error ? err : new Error(String(err)));
   } finally {
     req.destroy();
   }
@@ -287,18 +328,19 @@ export async function checkHarmonyUpdate(
   // Prefer domestic relay update mirror first so users without VPN check and
   // download updates quickly, falling back to GitHub CDN / API only if needed.
   const base = relayServer.trim().replace(/\/+$/, '') || DEFAULT_SERVER;
+  const isOfficialRelay = base.startsWith('https://') && isTrustedServerHost(extractHttpsHost(base));
   try {
     const raw = await fetchJsonText(`${base}/api/updates/latest`, 'application/json', 6000);
     const parsed = JSON.parse(raw) as RelayUpdatesPayload;
     const latest = (parsed.version ?? parsed.tag ?? '').trim().replace(/^v/i, '');
     if (parsed.ok === true && latest.length > 0) {
-      const hotCfg = toHotConfig(parsed.hotManifest, latest);
+      const hotCfg = isOfficialRelay ? toHotConfig(parsed.hotManifest, latest) : null;
       if (hotCfg && ctx) {
         await saveHotConfig(ctx, hotCfg);
       }
-      const pageUrl = safeHttpsUrl(parsed.downloadPageUrl, '');
-      const releaseUrl = pageUrl.length > 0 ? pageUrl : safeHttpsUrl(parsed.releaseUrl, fallbackReleaseUrl);
-      const downloadUrl = safeHttpsUrl(parsed.harmony?.url, releaseUrl);
+      const pageUrl = safeHttpsUrl(parsed.downloadPageUrl, '', true);
+      const releaseUrl = pageUrl.length > 0 ? pageUrl : safeHttpsUrl(parsed.releaseUrl, fallbackReleaseUrl, true);
+      const downloadUrl = safeHttpsUrl(parsed.harmony?.url, releaseUrl, true);
       return {
         ok: true,
         currentVersion: current,
@@ -308,6 +350,7 @@ export async function checkHarmonyUpdate(
         downloadUrl,
         assetName: parsed.harmony?.name ?? '',
         assetSize: parsed.harmony?.size ?? 0,
+        sha256: (parsed.harmony?.sha256 ?? parsed.hotManifest?.harmonySha256 ?? '').trim().toLowerCase(),
         notes: parsed.notes ?? '',
         error: '',
         hotConfig: hotCfg,
@@ -349,6 +392,7 @@ export async function checkHarmonyUpdate(
         downloadUrl,
         assetName: harmonyName,
         assetSize: manifest.harmonySize ?? 0,
+        sha256: (manifest.harmonySha256 ?? '').trim().toLowerCase(),
         notes: (manifest.notes ?? manifest.harmonyNotice ?? manifest.notice ?? '').trim(),
         error: '',
         hotConfig: hotCfg,
@@ -383,11 +427,14 @@ export async function checkHarmonyUpdate(
         }
       }
       let hotCfg: HotConfig | null = null;
-      const hotUrl = safeHttpsUrl(hotAsset?.browser_download_url, '');
+      let sha256 = '';
+      const hotUrl = safeHttpsUrl(hotAsset?.browser_download_url, '', true);
       if (hotUrl.length > 0) {
         try {
           const hmRaw = await fetchJsonText(hotUrl, 'application/json', 8000);
-          hotCfg = toHotConfig(JSON.parse(hmRaw) as HotManifestPayload, latest);
+          const hmParsed = JSON.parse(hmRaw) as HotManifestPayload;
+          sha256 = (hmParsed.harmonySha256 ?? '').trim().toLowerCase();
+          hotCfg = toHotConfig(hmParsed, latest);
           if (hotCfg && ctx) {
             await saveHotConfig(ctx, hotCfg);
           }
@@ -395,16 +442,17 @@ export async function checkHarmonyUpdate(
           // Best-effort hot-config sync
         }
       }
-      const releaseUrl = safeHttpsUrl(parsed.html_url, fallbackReleaseUrl);
+      const releaseUrl = safeHttpsUrl(parsed.html_url, fallbackReleaseUrl, true);
       return {
         ok: true,
         currentVersion: current,
         latestVersion: latest,
         hasUpdate: compareSemver(latest, current) > 0,
         releaseUrl,
-        downloadUrl: safeHttpsUrl(hapAsset?.browser_download_url, releaseUrl),
+        downloadUrl: safeHttpsUrl(hapAsset?.browser_download_url, releaseUrl, true),
         assetName: hapAsset?.name ?? '',
         assetSize: hapAsset?.size ?? 0,
+        sha256,
         notes: parsed.body ?? '',
         error: '',
         hotConfig: hotCfg,
@@ -427,6 +475,7 @@ export async function checkHarmonyUpdate(
     downloadUrl: fallbackReleaseUrl,
     assetName: '',
     assetSize: 0,
+    sha256: '',
     notes: '',
     error: primaryErr || '检查更新失败',
     hotConfig: null,

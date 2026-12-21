@@ -336,9 +336,17 @@ export default function AccountPane({ onConnectDevice, selfDevice, onAccountChan
                     className="btn-ghost"
                     onClick={async () => {
                       const res = await account.unbindDevice(dev.deviceId, token);
-                      if (res.ok) { setUser(res.user); account.saveProfile(res.user); }
-                      setDevices((cur) => cur.filter((d) => d.deviceId !== dev.deviceId));
-                      onAccountChanged?.();
+                      if (res.ok) {
+                        setError('');
+                        if (res.user) {
+                          setUser(res.user);
+                          account.saveProfile(res.user);
+                        }
+                        setDevices((cur) => cur.filter((d) => d.deviceId !== dev.deviceId));
+                        onAccountChanged?.();
+                      } else {
+                        setError(res.error || '移除设备失败，请重试');
+                      }
                     }}
                   >
                     移除

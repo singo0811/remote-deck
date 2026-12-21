@@ -125,6 +125,91 @@ const postJson = (url: string, body: Object, token: string = '') =>
 const getJson = (url: string, token: string) =>
   request(url, http.RequestMethod.GET, null, token);
 
+@CustomDialog
+struct DeleteAccountDialog {
+  controller?: CustomDialogController;
+  @Prop isDark: boolean = false;
+  @State pwdInput: string = '';
+  @State errorText: string = '';
+  @State busy: boolean = false;
+  onConfirm: (pwd: string) => Promise<string> = async () => '';
+  private t(): ThemeColors { return getTheme(this.isDark); }
+
+  build() {
+    Column({ space: 12 }) {
+      Text('注销账号')
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.t().danger)
+
+      Text('注销后将永久删除当前账号及绑定设备记录，此操作不可恢复。')
+        .fontSize(12)
+        .fontColor(this.t().textMuted)
+        .width('100%')
+
+      TextInput({
+        text: this.pwdInput,
+        placeholder: '输入登录密码以确认 (无密码账号可留空)',
+      })
+        .type(InputType.Password)
+        .height(42)
+        .fontSize(14)
+        .fontColor(this.t().text)
+        .placeholderColor(this.t().textDim)
+        .backgroundColor(this.t().bgInset)
+        .borderRadius(8)
+        .border({ width: 1, color: this.t().border })
+        .onChange((v: string) => { this.pwdInput = v; })
+
+      if (this.errorText.length > 0) {
+        Text(this.errorText)
+          .fontSize(12)
+          .fontColor(this.t().danger)
+          .width('100%')
+      }
+
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(38)
+          .backgroundColor(this.t().bgSubtle)
+          .fontColor(this.t().textMuted)
+          .borderRadius(8)
+          .onClick(() => { this.controller?.close(); })
+        Button(this.busy ? '注销中...' : '确认注销')
+          .layoutWeight(1)
+          .height(38)
+          .backgroundColor(this.t().danger)
+          .fontColor('#FFFFFF')
+          .borderRadius(8)
+          .enabled(!this.busy)
+          .onClick(async () => {
+            if (this.busy) return;
+            this.busy = true;
+            this.errorText = '';
+            try {
+              const err = await this.onConfirm(this.pwdInput);
+              if (err.length === 0) {
+                this.controller?.close();
+              } else {
+                this.errorText = err;
+              }
+            } finally {
+              this.busy = false;
+            }
+          })
+      }
+      .width('100%')
+    }
+    .width('88%')
+    .constraintSize({ maxWidth: 380 })
+    .padding(18)
+    .backgroundColor(this.t().bgSurface)
+    .borderRadius(10)
+    .border({ width: 1, color: this.t().borderStrong })
+  }
+}
+
 @Component
 export struct AccountPane {
   @Prop isDark: boolean = false;
@@ -151,10 +236,7 @@ export struct AccountPane {
   @State checkingUpdate: boolean = false;
   @State updateInfo: HarmonyUpdateInfo | null = null;
   @State hotConfig: HotConfig | null = null;
-  @State showDeleteModal: boolean = false;
-  @State deletePwdInput: string = '';
-  @State deleteError: string = '';
-  @State deletingAccount: boolean = false;
+  private deleteDialogController: CustomDialogController | null = null;
 
   private server: string = DEFAULT_SERVER;
   private phoneId: string = '';
@@ -440,24 +522,31 @@ export struct AccountPane {
     this.onAccountChanged();
   }
 
-  private async confirmDeleteAccount(): Promise<void> {
-    if (this.deletingAccount || this.token.length === 0) return;
-    this.deletingAccount = true;
-    this.deleteError = '';
-    try {
-      const body: DeleteBody = { password: this.deletePwdInput, confirm: true };
-      const res = await postJson(`${this.server}/api/auth/delete`, body, this.token);
-      if (res.ok === true) {
-        this.showDeleteModal = false;
-        this.deletePwdInput = '';
-        await this.logout();
-        this.onToast('账号已永久注销');
-      } else {
-        this.deleteError = formatNetworkError(res.error ?? '', '注销失败，请检查密码或网络');
-      }
-    } finally {
-      this.deletingAccount = false;
+  private openDeleteDialog(): void {
+    this.deleteDialogController = new CustomDialogController({
+      builder: DeleteAccountDialog({
+        isDark: this.isDark,
+        onConfirm: async (pwd: string): Promise<string> => {
+          return await this.confirmDeleteAccount(pwd);
+        },
+      }),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      customStyle: true,
+    });
+    this.deleteDialogController.open();
+  }
+
+  private async confirmDeleteAccount(pwd: string): Promise<string> {
+    if (this.token.length === 0) return '当前未登录';
+    const body: DeleteBody = { password: pwd, confirm: true };
+    const res = await postJson(`${this.server}/api/auth/delete`, body, this.token);
+    if (res.ok === true) {
+      await this.logout();
+      this.onToast('账号已永久注销');
+      return '';
     }
+    return formatNetworkError(res.error ?? '', '注销失败，请检查密码或网络');
   }
 
   @Builder
@@ -602,8 +691,11 @@ export struct AccountPane {
   @Builder
   private deviceRow(dev: AccountDevice) {
     Row({ space: 10 }) {
-      Circle({ width: 8, height: 8 })
-        .fill(dev.online === true ? this.t().ok : this.t().textDim)
+      Row()
+        .width(8)
+        .height(8)
+        .borderRadius(4)
+        .backgroundColor(dev.online === true ? this.t().ok : this.t().textDim)
       Column({ space: 3 }) {
         Text(dev.name ?? dev.deviceId ?? '')
           .fontSize(14)
@@ -682,9 +774,7 @@ export struct AccountPane {
           .fontColor(this.t().danger)
           .borderRadius(6)
           .onClick(() => {
-            this.deletePwdInput = '';
-            this.deleteError = '';
-            this.showDeleteModal = true;
+            this.openDeleteDialog();
           })
       }
       .width('100%')
@@ -837,89 +927,20 @@ export struct AccountPane {
   }
 
   build() {
-    Stack() {
-      Column({ space: 14 }) {
-        if (!this.loaded) {
-          Text('加载中...')
-            .fontSize(13)
-            .fontColor('#8B909A')
-            .margin({ top: 24 })
-        } else if (this.token.length > 0) {
-          this.profileView()
-        } else {
-          this.authView()
-        }
-        this.updateCard()
+    Column({ space: 14 }) {
+      if (!this.loaded) {
+        Text('加载中...')
+          .fontSize(13)
+          .fontColor('#8B909A')
+          .margin({ top: 24 })
+      } else if (this.token.length > 0) {
+        this.profileView()
+      } else {
+        this.authView()
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-
-      if (this.showDeleteModal) {
-        Column() {
-          Column({ space: 12 }) {
-            Text('注销账号')
-              .fontSize(16)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.t().danger)
-
-            Text('注销后将永久删除当前账号及绑定设备记录，此操作不可恢复。')
-              .fontSize(12)
-              .fontColor(this.t().textMuted)
-              .width('100%')
-
-            TextInput({
-              text: this.deletePwdInput,
-              placeholder: '输入登录密码以确认 (无密码账号可留空)',
-            })
-              .type(InputType.Password)
-              .height(42)
-              .fontSize(14)
-              .fontColor(this.t().text)
-              .placeholderColor(this.t().textDim)
-              .backgroundColor(this.t().bgInset)
-              .borderRadius(8)
-              .border({ width: 1, color: this.t().border })
-              .onChange((v: string) => { this.deletePwdInput = v; })
-
-            if (this.deleteError.length > 0) {
-              Text(this.deleteError)
-                .fontSize(12)
-                .fontColor(this.t().danger)
-                .width('100%')
-            }
-
-            Row({ space: 10 }) {
-              Button('取消')
-                .layoutWeight(1)
-                .height(38)
-                .backgroundColor(this.t().bgSubtle)
-                .fontColor(this.t().textMuted)
-                .borderRadius(8)
-                .onClick(() => { this.showDeleteModal = false; })
-              Button(this.deletingAccount ? '注销中...' : '确认注销')
-                .layoutWeight(1)
-                .height(38)
-                .backgroundColor(this.t().danger)
-                .fontColor('#FFFFFF')
-                .borderRadius(8)
-                .enabled(!this.deletingAccount)
-                .onClick(() => { void this.confirmDeleteAccount(); })
-            }
-            .width('100%')
-          }
-          .width('88%')
-          .constraintSize({ maxWidth: 380 })
-          .padding(18)
-          .backgroundColor(this.t().bgSurface)
-          .borderRadius(10)
-          .border({ width: 1, color: this.t().borderStrong })
-        }
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#AA000000')
-        .justifyContent(FlexAlign.Center)
-      }
+      this.updateCard()
     }
     .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 }

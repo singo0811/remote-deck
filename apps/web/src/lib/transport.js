@@ -14,7 +14,7 @@ import {
   RtcVideoAssembler,
   packetizeDcMessage,
 } from '@remote-deck/shared/rtc-video';
-import { isCapacitorNative } from './account.js';
+import { getToken as getAccountToken, isCapacitorNative } from './account.js';
 
 function isAuthFailure(err) {
   const m = String(err?.message || '');
@@ -420,12 +420,35 @@ export class RemoteTransport {
         }
       };
 
+      const cleanupPendingRtc = () => {
+        if (this.activeChannel) return;
+        if (this.rtcDc) {
+          this.rtcDc.onclose = null;
+          try { this.rtcDc.close(); } catch {}
+          this.rtcDc = null;
+        }
+        if (this.rtcPc) {
+          this.rtcPc.onconnectionstatechange = null;
+          try { this.rtcPc.close(); } catch {}
+          this.rtcPc = null;
+        }
+      };
+
       const fail = (err) => {
         clearConnectTimer();
+        cleanupPendingRtc();
         if (!settled) {
           settled = true;
           reject(err);
         }
+      };
+
+      const armApprovalTimeout = () => {
+        clearConnectTimer();
+        connectTimer = setTimeout(() => {
+          fail(new Error('等待被控端确认超时'));
+          try { ws.close(); } catch {}
+        }, 28000);
       };
 
       let connectTimer = setTimeout(() => {
@@ -440,10 +463,12 @@ export class RemoteTransport {
           try { ws.close(); } catch {}
           return;
         }
+        const accountToken = getAccountToken();
         ws.send(JSON.stringify({
           type: MSG.CONTROLLER_CONNECT,
           deviceId,
           ...(relaySecret ? { relaySecret } : {}),
+          ...(accountToken ? { accountToken } : {}),
         }));
       };
 
@@ -522,7 +547,7 @@ export class RemoteTransport {
               onConnected: () => doneResolve(),
               onAuthPending: (message) => {
                 if (!this.activeChannel) {
-                  clearConnectTimer();
+                  armApprovalTimeout();
                   this.emitStatus('connecting', message || '等待被控端确认允许连接...');
                 }
               },
@@ -581,7 +606,7 @@ export class RemoteTransport {
 
         if (msg.type === MSG.AUTH_PENDING && !this.activeChannel) {
           if (!allowRelayFallback) return;
-          clearConnectTimer();
+          armApprovalTimeout();
           this.emitStatus('connecting', msg.message || '等待被控端确认允许连接...');
           return;
         }
@@ -642,11 +667,13 @@ export class RemoteTransport {
       ? { onConnected: callbacksOrOnConnected }
       : (callbacksOrOnConnected || {});
     const onConnected = callbacks.onConnected || (() => {});
+    let pc = null;
+    let dc = null;
     try {
-      const pc = new RTCPeerConnection({ iceServers });
+      pc = new RTCPeerConnection({ iceServers });
       this.rtcPc = pc;
       this.pendingRtcIce = [];
-      const dc = pc.createDataChannel('remotedeck', { ordered: true });
+      dc = pc.createDataChannel('remotedeck', { ordered: true });
       dc.binaryType = 'arraybuffer';
       this.rtcDc = dc;
       const dcAssembler = new DcMessageAssembler();
@@ -858,8 +885,12 @@ export class RemoteTransport {
           sdp: offer.sdp,
         }));
       }
-    } catch {
-      // Relay WS remains active
+    } catch (err) {
+      if (dc && this.rtcDc === dc) this.rtcDc = null;
+      if (pc && this.rtcPc === pc) this.rtcPc = null;
+      try { if (dc) { dc.onclose = null; dc.close(); } } catch {}
+      try { if (pc) { pc.onconnectionstatechange = null; pc.close(); } } catch {}
+      callbacks.onFailed?.(err instanceof Error ? err : makeP2pError('无法建立 P2P 直连'));
     }
   }
 

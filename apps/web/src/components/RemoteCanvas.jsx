@@ -139,7 +139,7 @@ export function RemoteCanvas({
     }
     const tag = (ae.tagName || '').toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable) return false;
-    if (ae.closest?.('.xterm, .chat-panel, .modal-card, .file-panel')) return false;
+    if (ae.closest?.('.xterm, .chat-panel, .modal-card, .file-panel, .rd-top-popover, .hud-dropdown, .hud-more-pop, .session-float-hud, .session-docked-hud, .top-hud')) return false;
     return true;
   };
 
@@ -1772,6 +1772,7 @@ export function RemoteCanvas({
                   onClick={() => {
                     setOrbOpen(false);
                     onToggleImmersive?.();
+                    setShowTextBridge(false);
                     setShowVirtualKeys(true);
                   }}
                 >
@@ -1783,6 +1784,7 @@ export function RemoteCanvas({
                   onClick={() => {
                     setOrbOpen(false);
                     onToggleImmersive?.();
+                    setShowVirtualKeys(false);
                     setShowTextBridge(true);
                   }}
                 >
@@ -1903,7 +1905,13 @@ export function RemoteCanvas({
             <button
               type="button"
               className={`dock-btn ${showVirtualKeys ? 'active' : ''}`}
-              onClick={() => setShowVirtualKeys((v) => !v)}
+              onClick={() => {
+                setShowVirtualKeys((v) => {
+                  const next = !v;
+                  if (next) setShowTextBridge(false);
+                  return next;
+                });
+              }}
             >
               快捷键
             </button>
@@ -1920,7 +1928,13 @@ export function RemoteCanvas({
             <button
               type="button"
               className={`dock-btn ${showTextBridge ? 'active' : ''}`}
-              onClick={() => setShowTextBridge((v) => !v)}
+              onClick={() => {
+                setShowTextBridge((v) => {
+                  const next = !v;
+                  if (next) setShowVirtualKeys(false);
+                  return next;
+                });
+              }}
               title="粘贴一整段文字到远端"
             >
               粘贴

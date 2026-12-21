@@ -127,6 +127,7 @@ export struct FilePane {
       const buf = new ArrayBuffer(chunkSize);
       let offset = 0;
       this.uploadPct = 0;
+      const donePromise = this.client.waitForUploadDone(transferId, 20000);
       while (offset < total || total === 0) {
         const readLen = total === 0 ? 0 : fileIo.readSync(f.fd, buf, { offset, length: chunkSize });
         if (total > 0 && readLen <= 0) {
@@ -140,9 +141,10 @@ export struct FilePane {
         if (!sent) {
           throw new Error('上传数据发送失败');
         }
-        this.uploadPct = total > 0 ? Math.round((offset / total) * 100) : 100;
+        this.uploadPct = total > 0 ? Math.min(99, Math.round((offset / total) * 100)) : 99;
         if (done) break;
       }
+      await donePromise;
       this.uploadPct = -1;
     } catch {
       if (acked) {

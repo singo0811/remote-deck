@@ -8,6 +8,7 @@ import {
   RecentDeviceItem,
   RemoteDeviceInfo,
   emptyPhoneShareStatus,
+  generateSecurePin,
   parseConnectUrl,
 } from '../protocol/Protocol';
 import { TsnetPeer, TsnetStatus, emptyTsnetStatus } from '../protocol/TsnetClient';
@@ -144,9 +145,7 @@ export struct ConnectPane {
       const code = (await store.get('phone_device_id', '')) as string;
       let pin = (await store.get('phone_pin', '')) as string;
       if (pin.length === 0) {
-        pin = '';
-        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        for (let i = 0; i < 8; i++) pin += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+        pin = generateSecurePin(8);
         await store.put('phone_pin', pin);
         await store.flush();
       }
@@ -495,8 +494,11 @@ export struct ConnectPane {
       Row({ space: 10 }) {
         Column({ space: 3 }) {
           Row({ space: 6 }) {
-            Circle({ width: 8, height: 8 })
-              .fill(
+            Row()
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor(
                 this.tsnetStatus.tailscaleIp.length > 0
                   ? '#22C55E'
                   : this.tsnetStatus.enabled
@@ -620,8 +622,11 @@ export struct ConnectPane {
           Column({ space: 6 }) {
             ForEach(this.tsnetStatus.peers.slice(0, 5), (peer: TsnetPeer) => {
               Row({ space: 8 }) {
-                Circle({ width: 7, height: 7 })
-                  .fill(peer.online ? '#22C55E' : '#525763')
+                Row()
+                  .width(7)
+                  .height(7)
+                  .borderRadius(4)
+                  .backgroundColor(peer.online ? '#22C55E' : '#525763')
                 Text(peer.name)
                   .fontSize(12)
                   .fontColor('#ECEEF2')
@@ -893,8 +898,11 @@ export struct ConnectPane {
             ForEach(this.filteredRecent(), (item: RecentDeviceItem) => {
               Column({ space: 8 }) {
                 Row({ space: 10 }) {
-                  Circle({ width: 8, height: 8 })
-                    .fill(this.isDeviceOnline(item.deviceId) ? this.t().ok : this.t().textDim)
+                  Row()
+                    .width(8)
+                    .height(8)
+                    .borderRadius(4)
+                    .backgroundColor(this.isDeviceOnline(item.deviceId) ? this.t().ok : this.t().textDim)
                   Column({ space: 2 }) {
                     Text(item.alias || item.deviceName || item.deviceId)
                       .fontSize(14)
@@ -1021,8 +1029,11 @@ export struct ConnectPane {
 
           ForEach(this.acctDevices, (dev: AcctDevice) => {
             Row({ space: 10 }) {
-              Circle({ width: 8, height: 8 })
-                .fill(dev.online === true ? this.t().ok : this.t().textDim)
+              Row()
+                .width(8)
+                .height(8)
+                .borderRadius(4)
+                .backgroundColor(dev.online === true ? this.t().ok : this.t().textDim)
               Column({ space: 3 }) {
                 Text(dev.name ?? dev.deviceId ?? '')
                   .fontSize(14)
@@ -1091,8 +1102,11 @@ export struct ConnectPane {
               Row({ space: 10 }) {
                 Column({ space: 4 }) {
                   Row({ space: 6 }) {
-                    Circle({ width: 8, height: 8 })
-                      .fill(dev.online ? this.t().ok : this.t().textDim)
+                    Row()
+                      .width(8)
+                      .height(8)
+                      .borderRadius(4)
+                      .backgroundColor(dev.online ? this.t().ok : this.t().textDim)
                     Text(dev.deviceName || dev.deviceId)
                       .fontSize(15)
                       .fontWeight(FontWeight.Medium)

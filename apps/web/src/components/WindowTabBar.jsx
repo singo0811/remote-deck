@@ -51,16 +51,38 @@ export function WindowTabBar({
 
   useEffect(() => {
     if (openMenu !== 'account' && openMenu !== 'mirror') return;
+    let alive = true;
     const tok = account.getToken();
     if (!tok) {
       setAccountUser(null);
       setAccountDevs([]);
-      return;
+      return undefined;
     }
-    setAccountUser(account.loadProfile());
+    const cached = account.loadProfile();
+    setAccountUser(cached);
+    if (!cached) {
+      account.me(tok).then((res) => {
+        if (!alive) return;
+        if (res?.ok && res.user) {
+          account.saveProfile(res.user);
+          setAccountUser(res.user);
+        } else if (res?.status === 401) {
+          account.setToken('');
+          setAccountUser(null);
+          setAccountDevs([]);
+        }
+      }).catch(() => {});
+    }
     account.listDevices(tok).then((res) => {
+      if (!alive) return;
       if (res?.ok && Array.isArray(res.devices)) setAccountDevs(res.devices);
+      else if (res?.status === 401) {
+        account.setToken('');
+        setAccountUser(null);
+        setAccountDevs([]);
+      }
     }).catch(() => {});
+    return () => { alive = false; };
   }, [openMenu]);
 
   const mobileDevs = accountDevs.filter((d) => {
@@ -81,7 +103,7 @@ export function WindowTabBar({
 
   return (
     <>
-      <header className="rd-tabbar" role="tablist" aria-label="工作区标签栏">
+      <header className="rd-tabbar">
         <div
           className="rd-tabbar-brand"
           onClick={() => onSelectTab('home')}
@@ -91,7 +113,7 @@ export function WindowTabBar({
           <span>RemoteDeck</span>
         </div>
 
-        <div className="rd-tabs-strip">
+        <div className="rd-tabs-strip" role="tablist" aria-label="工作区标签栏">
           {tabs.length > 0 && (
             <>
               <button
@@ -119,9 +141,16 @@ export function WindowTabBar({
                   <div
                     key={tab.id}
                     role="tab"
+                    tabIndex={0}
                     aria-selected={activeTabId === tab.id}
                     className={`rd-tab ${activeTabId === tab.id ? 'active' : ''}`}
                     onClick={() => onSelectTab(tab.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectTab(tab.id);
+                      }
+                    }}
                     title={`${tab.title}${tab.rttMs != null ? ` (${tab.rttMs} ms)` : ''}`}
                   >
                     <span className={`status-dot ${dotClass}`} />
@@ -186,7 +215,8 @@ export function WindowTabBar({
             </button>
           )}
 
-          {/* 1. 无线投屏 / 副屏 */}
+          {/* 1. 无线投屏 / 副屏 (仅桌面端可用) */}
+          {desktopApi && (
           <div className="rd-top-pop-anchor">
             <button
               type="button"
@@ -250,6 +280,7 @@ export function WindowTabBar({
               </div>
             )}
           </div>
+          )}
 
           {/* 2. 消息与本机状态 */}
           <div className="rd-top-pop-anchor">
@@ -435,17 +466,19 @@ export function WindowTabBar({
                   </svg>
                   <span>切换外观 ({themeMode === 'system' ? '跟随系统' : effectiveTheme === 'dark' ? '深色' : '浅色'})</span>
                 </button>
-                <button
-                  type="button"
-                  className="rd-menu-item"
-                  onClick={() => navAndClose('settings', 'security')}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <rect x="4" y="11" width="16" height="10" rx="2" />
-                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                  </svg>
-                  <span>安全与权限</span>
-                </button>
+                {desktopApi && (
+                  <button
+                    type="button"
+                    className="rd-menu-item"
+                    onClick={() => navAndClose('settings', 'security')}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <rect x="4" y="11" width="16" height="10" rx="2" />
+                      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                    </svg>
+                    <span>安全与权限</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="rd-menu-item"
@@ -476,15 +509,20 @@ export function WindowTabBar({
                   type="button"
                   className="rd-menu-item"
                   onClick={() => {
-                    desktopApi?.checkForUpdates?.();
-                    navAndClose('settings', 'general');
+                    if (desktopApi?.checkForUpdates) {
+                      desktopApi.checkForUpdates();
+                      navAndClose('settings', 'general');
+                    } else {
+                      setOpenMenu('');
+                      window.open(`${account.accountApiBase()}/download`, '_blank', 'noopener,noreferrer');
+                    }
                   }}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
                     <circle cx="12" cy="12" r="9" />
                     <path d="M12 16V8M8.5 11.5L12 8l3.5 3.5" />
                   </svg>
-                  <span>检查更新</span>
+                  <span>{desktopApi ? '检查更新' : '下载客户端'}</span>
                 </button>
               </div>
             )}
@@ -547,7 +585,7 @@ export function WindowTabBar({
               <div>
                 <div style={{ fontSize: '15px', fontWeight: 700 }}>RemoteDeck</div>
                 <div className="muted">
-                  版本 v{updateState?.currentVersion || hostSummary?.hostVersion || '1.2.19'} (Rust 原生采编引擎)
+                  版本 v{updateState?.currentVersion || hostSummary?.uiVersion || hostSummary?.hostVersion || '1.2.19'} (Rust 原生采编引擎)
                 </div>
               </div>
             </div>

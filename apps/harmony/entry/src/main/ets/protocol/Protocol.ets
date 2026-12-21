@@ -1,6 +1,30 @@
 import { util } from '@kit.ArkTS';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 
 export const DEFAULT_SERVER: string = 'https://miaosizhineng.online';
+
+export function generateSecurePin(len: number = 8): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const count = Math.max(6, Math.min(32, len));
+  let out = '';
+  try {
+    if (canIUse('SystemCapability.Security.CryptoFramework.Rand')) {
+      const rand = cryptoFramework.createRandom();
+      const blob = rand.generateRandomSync(count);
+      const bytes = blob.data;
+      for (let i = 0; i < count; i++) {
+        out += alphabet.charAt(bytes[i] % alphabet.length);
+      }
+      return out;
+    }
+  } catch {
+    // Fallback below if hardware RNG is unavailable
+  }
+  for (let i = 0; i < count; i++) {
+    out += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+  }
+  return out;
+}
 
 export class FrameKind {
   static readonly SCREEN: number = 1;
@@ -137,6 +161,7 @@ export interface AuthOkInfo {
   hevcSupported?: boolean;
   lanEndpoints?: LanEndpoint[];
   tunnelUrl?: string;
+  mac?: string;
 }
 
 export interface TelemetryInfo {
@@ -206,6 +231,7 @@ export interface StreamConfigOptions {
   fps?: number;
   targetKbps?: number;
   maxWidth?: number;
+  clientMaxWidth?: number;
   bypassChannelCap?: boolean;
   idleRefine?: boolean;
   codec?: string;
@@ -412,6 +438,14 @@ export interface OutMsgAuthResp {
 export interface OutMsgControllerConnect {
   type: string;
   deviceId: string;
+  relaySecret?: string;
+  accountToken?: string;
+}
+
+export interface OutMsgWakeLan {
+  type: string;
+  mac: string;
+  broadcast?: string;
 }
 
 export interface OutMsgPing {
@@ -429,6 +463,7 @@ export interface OutMsgScreen {
   auto?: boolean;
   allowDirty?: boolean;
   maxWidth?: number;
+  clientMaxWidth?: number;
   targetKbps?: number;
   bypassChannelCap?: boolean;
   forceKey?: boolean;

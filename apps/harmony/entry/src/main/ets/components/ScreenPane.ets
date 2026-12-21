@@ -94,6 +94,8 @@ interface BufferedVideoFrame {
   meta: VideoFrameMeta;
 }
 
+const IME_SENTINEL: string = '\u200B';
+
 @Component
 export struct ScreenPane {
   @Prop tier: string = 'phone';
@@ -152,7 +154,7 @@ export struct ScreenPane {
 
   @State showVirtualKeys: boolean = false;
   @State showTextBridge: boolean = false;
-  @State textInput: string = '';
+  @State textInput: string = IME_SENTINEL;
   @State ctrlSticky: boolean = false;
   @State altSticky: boolean = false;
   @State shiftSticky: boolean = false;
@@ -934,13 +936,15 @@ export struct ScreenPane {
     if (!this.canControl || !this.client) return;
     // Enter on the soft keyboard becomes a real Enter keypress on the host.
     this.client.sendKey('tap', 0x0d);
-    this.textInput = '';
+    this.textInput = IME_SENTINEL;
   }
 
   /** IME-committed text (pre-edit / pinyin candidate阶段不会触发) -> 直接注入远端 */
   private forwardInsert(value: string): void {
     if (!this.canControl || !this.client || value.length === 0) return;
-    this.client.sendText(value);
+    const clean = value.replace(/\u200B/g, '');
+    if (clean.length === 0) return;
+    this.client.sendText(clean);
   }
 
   private forwardDelete(info: DeleteValue): void {
@@ -954,6 +958,7 @@ export struct ScreenPane {
 
   /** Raise the soft keyboard straight away so typing needs no extra tap. */
   private focusImeBox(): void {
+    this.textInput = IME_SENTINEL;
     if (!this.showTextBridge) {
       this.showTextBridge = true;
     }
@@ -973,10 +978,10 @@ export struct ScreenPane {
           Stack({ alignContent: Alignment.Center }) {
             if (this.videoActive) {
               XComponent({
-                id: 'rd-video-xcomp',
                 type: XComponentType.SURFACE,
                 controller: this.xCompController,
               })
+                .id('rd-video-xcomp')
                 .width((this.videoRoiW > 0.01 ? this.videoRoiW : 1) * this.getRenderedImageRect().w)
                 .height((this.videoRoiH > 0.01 ? this.videoRoiH : 1) * this.getRenderedImageRect().h)
                 .offset({
@@ -1049,10 +1054,12 @@ export struct ScreenPane {
                 })
                 .hitTestBehavior(HitTestMode.None)
             } else if (this.touchMode === 'trackpad' && (this.videoActive || this.pixelMap !== null)) {
-              Circle({ width: 12, height: 12 })
-                .fill('#3B82F6')
-                .stroke('#FFFFFF')
-                .strokeWidth(2)
+              Row()
+                .width(12)
+                .height(12)
+                .borderRadius(6)
+                .backgroundColor('#3B82F6')
+                .border({ width: 2, color: '#FFFFFF' })
                 .position({
                   x: this.cursorPosX(),
                   y: this.cursorPosY(),
@@ -1071,10 +1078,12 @@ export struct ScreenPane {
         .hitTestBehavior(HitTestMode.None)
 
         if (this.rippleVisible) {
-          Circle({ width: 32, height: 32 })
-            .fill('#00000000')
-            .stroke(this.rippleColor)
-            .strokeWidth(2.5)
+          Row()
+            .width(32)
+            .height(32)
+            .borderRadius(16)
+            .backgroundColor(Color.Transparent)
+            .border({ width: 2.5, color: this.rippleColor })
             .position({ x: this.rippleX, y: this.rippleY })
             .hitTestBehavior(HitTestMode.None)
         }
@@ -1278,17 +1287,33 @@ export struct ScreenPane {
                 .border({ width: 1, color: '#3B82F6' })
                 .enterKeyType(EnterKeyType.Send)
                 .onChange((val: string) => {
-                  this.textInput = val;
+                  if (val.length === 0) {
+                    // Fallback if soft-keyboard backspace bypassed onWillDelete
+                    if (this.canControl && this.client) {
+                      this.client.sendKey('tap', 0x08);
+                    }
+                    this.textInput = IME_SENTINEL;
+                  } else if (val !== IME_SENTINEL) {
+                    this.textInput = IME_SENTINEL;
+                  }
                 })
                 .onWillInsert((info: InsertValue) => {
                   // Only IME-committed text reaches here (pre-edit/pinyin is skipped),
-                  // reject locally so the box stays empty, and type it on the host.
+                  // reject locally so the sentinel stays intact, and type it on the host.
                   this.forwardInsert(info.insertValue);
                   return false;
                 })
                 .onWillDelete((info: DeleteValue) => {
                   this.forwardDelete(info);
                   return false;
+                })
+                .onKeyEvent((ev: KeyEvent) => {
+                  if (!this.canControl || !this.client || ev.type !== KeyType.Down) return;
+                  if (ev.keyCode === KeyCode.KEYCODE_DEL) {
+                    this.client.sendKey('tap', 0x08);
+                  } else if (ev.keyCode === KeyCode.KEYCODE_FORWARD_DEL) {
+                    this.client.sendKey('tap', 0x2e);
+                  }
                 })
                 .onSubmit(() => {
                   this.submitText();

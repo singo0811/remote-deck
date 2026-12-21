@@ -174,7 +174,26 @@ export function ConnectView({
 
   const connectInputRef = useRef(null);
   const pastedHintsRef = useRef(null);
+  const heroMenuRef = useRef(null);
   const hostState = useHostDesk(desktopApi);
+
+  useEffect(() => {
+    if (!heroMenuOpen) return undefined;
+    const onDown = (e) => {
+      if (heroMenuRef.current && !heroMenuRef.current.contains(e.target)) {
+        setHeroMenuOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setHeroMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [heroMenuOpen]);
 
   useEffect(() => {
     onHostSummary?.(hostState.hostStatus || null);
@@ -444,9 +463,11 @@ export function ConnectView({
     });
   };
 
-  const connectWithItem = (item, launchTab = 'screen') => {
+  const connectWithItem = (item, launchTab = 'screen', opts = {}) => {
+    const viewOnly = Boolean(opts?.viewOnly);
     if (isMobileDevice(item) && !item.directUrl) {
-      setNavView('phones');
+      if (canShowPhonesRail) setNavView('phones');
+      else flashNotice('无线投屏仅支持在桌面端使用');
       return;
     }
     const targetId = item.deviceId || '';
@@ -472,6 +493,7 @@ export function ConnectView({
         mac: item.mac || matchedLan?.mac || '',
         platform: item.platform || matchedLan?.platform || 'win32',
         initialTab: launchTab,
+        viewOnly,
       });
       return;
     }
@@ -485,6 +507,7 @@ export function ConnectView({
       mac: item.mac || matchedLan?.mac || '',
       platform: item.platform || matchedLan?.platform || 'win32',
       initialTab: launchTab,
+      viewOnly,
     });
   };
 
@@ -493,19 +516,12 @@ export function ConnectView({
       flashNotice('请先在设备编辑中填写 MAC 地址');
       return;
     }
+    if (!desktopApi?.sendWol) {
+      flashNotice('浏览器模式暂不支持本地局域网唤醒，请在桌面端使用');
+      return;
+    }
     try {
-      let res;
-      if (desktopApi?.sendWol) {
-        res = await desktopApi.sendWol({ mac: item.mac, broadcast: item.broadcastIp || '255.255.255.255' });
-      } else {
-        const base = typeof window !== 'undefined' ? window.location.origin : '';
-        const r = await fetch(`${base}/api/host/wol`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mac: item.mac, broadcast: item.broadcastIp || '255.255.255.255' }),
-        });
-        res = await r.json();
-      }
+      const res = await desktopApi.sendWol({ mac: item.mac, broadcast: item.broadcastIp || '255.255.255.255' });
       flashNotice(res?.ok ? `已发送网络唤醒包到 ${item.mac}` : `唤醒失败: ${res?.error || '未知错误'}`);
     } catch {
       flashNotice('发送唤醒指令失败');
@@ -631,6 +647,12 @@ export function ConnectView({
   const canShowLanTab = Boolean(desktopApi || isHostOrigin);
   const showLocalHostRow = Boolean(desktopApi && hostState.hostStatus && (deviceSubTab === 'all' || deviceSubTab === 'account'));
   const totalComputerCount = computerDevices.length + (showLocalHostRow ? 1 : 0);
+
+  useEffect(() => {
+    if (navView === 'phones' && !canShowPhonesRail) {
+      setNavView('all');
+    }
+  }, [navView, canShowPhonesRail]);
 
   const openAddDeviceModal = (favoriteDefault = false) => {
     setEditModal({
@@ -855,7 +877,7 @@ export function ConnectView({
                 <h1 className="uu-page-title">
                   {selectedDevice.alias || selectedDevice.name || selectedDevice.deviceId}
                 </h1>
-                <div className="uu-hero-menu-anchor">
+                <div className="uu-hero-menu-anchor" ref={heroMenuRef}>
                   <button
                     type="button"
                     className="uu-icon-action-btn"
@@ -930,7 +952,7 @@ export function ConnectView({
                   </svg>
                   <span>文件传输</span>
                 </button>
-                <button type="button" className="uu-hero-action" onClick={() => connectWithItem(selectedDevice, 'screen')}>
+                <button type="button" className="uu-hero-action" onClick={() => connectWithItem(selectedDevice, 'screen', { viewOnly: true })}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
                     <rect x="2" y="4" width="20" height="14" rx="2" />
                     <polygon points="10 8.5 15 11 10 13.5 10 8.5" fill="currentColor" />
@@ -1661,13 +1683,19 @@ export function ConnectView({
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
+              const cleanDeviceId = normalizeDeviceIdInput(editModal.deviceId);
+              const cleanDirectUrl = editModal.directUrl.trim();
+              if (!cleanDeviceId && !cleanDirectUrl) {
+                flashNotice('请至少填写设备识别码 (ID) 或自定义直连地址');
+                return;
+              }
               const nextBook = upsertDeviceRecord({
                 key: editModal.isNew ? undefined : editModal.key,
                 replaceEditable: true,
-                mode: editModal.directUrl.trim() ? 'direct' : 'auto',
-                deviceId: normalizeDeviceIdInput(editModal.deviceId),
-                directUrl: editModal.directUrl.trim(),
-                serverUrl: editModal.directUrl.trim() || resolveRelayUrl(),
+                mode: cleanDirectUrl ? 'direct' : 'auto',
+                deviceId: cleanDeviceId,
+                directUrl: cleanDirectUrl,
+                serverUrl: cleanDirectUrl || resolveRelayUrl(),
                 alias: editModal.alias.trim(),
                 note: editModal.note.trim(),
                 tags: editModal.tagsText,

@@ -35,6 +35,8 @@ import {
   StreamConfigOptions,
   StreamStateInfo,
   TelemetryInfo,
+  base64ToBytes,
+  generateSecurePin,
   parseConnectUrl,
   formatNetworkError,
   toHttpBase,
@@ -154,11 +156,18 @@ struct Index {
   @State pixelMap: image.PixelMap | null = null;
   @State videoActive: boolean = false;
   @StorageProp('appForegroundTick') @Watch('onAppForeground') appForegroundTick: number = 0;
+  @StorageProp('appBackgroundTick') @Watch('onAppBackground') appBackgroundTick: number = 0;
+
+  private onAppBackground(): void {
+    this.client?.onAppBackground();
+  }
 
   private onAppForeground(): void {
     if (this.connState === 'connected' && this.client) {
       tsnetBridge.videoReset();
-      this.client.requestKeyFrame();
+      this.client.onAppForeground();
+    } else {
+      this.client?.onAppForeground();
     }
     if (this.phoneShareStatus.running) {
       tsnetBridge.shareKeyFrame();
@@ -429,12 +438,7 @@ struct Index {
   }
 
   private randomFallbackPin(): string {
-    let pin = '';
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    for (let i = 0; i < 8; i++) {
-      pin += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-    }
-    return pin;
+    return generateSecurePin(8);
   }
 
   private async ensurePhoneSharePin(): Promise<string> {
@@ -972,12 +976,12 @@ struct Index {
           if (!auto) this.showToast('远端剪贴板为空');
           return;
         }
+        if (imageBase64.length > 0) {
+          void this.writeImageToPasteboard(imageBase64, auto);
+          return;
+        }
         try {
           const pb = pasteboard.getSystemPasteboard();
-          if (imageBase64.length > 0) {
-            this.showToast(auto ? '远端复制了一张图片' : '远端剪贴板是一张图片');
-            return;
-          }
           const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
           pb.setData(data).then(() => {
             if (!auto) this.showToast('已同步远端剪贴板到本机');
@@ -1020,6 +1024,9 @@ struct Index {
       onFsDownloadReady: (fileName: string, bytes: Uint8Array) => {
         void this.saveDownloadedFile(fileName, bytes);
       },
+      onFsDownloadFileReady: (fileName: string, tempPath: string, _totalBytes: number) => {
+        void this.saveDownloadedTempFile(fileName, tempPath);
+      },
       onInputError: (message: string) => this.showToast(message),
       onFsError: (errMsg: string) => {
         this.fsLoading = false;
@@ -1038,8 +1045,92 @@ struct Index {
         }
       },
     });
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (ctx && ctx.cacheDir) {
+        c.setDownloadCacheDir(ctx.cacheDir);
+      }
+    } catch {
+      // Fallback to in-memory download buffer if context is unavailable
+    }
     this.client = c;
     return c;
+  }
+
+  private async writeImageToPasteboard(imageBase64: string, auto: boolean): Promise<void> {
+    let src: image.ImageSource | null = null;
+    let pm: image.PixelMap | null = null;
+    try {
+      const bytes = base64ToBytes(imageBase64);
+      if (bytes.byteLength === 0) {
+        if (!auto) this.showToast('远端剪贴板图片为空');
+        return;
+      }
+      const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      src = image.createImageSource(ab);
+      pm = await src.createPixelMap();
+      const pb = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_PIXELMAP, pm);
+      await pb.setData(data);
+      this.showToast(auto ? '已同步远端图片到本机剪贴板' : '已把远端图片复制到本机剪贴板');
+    } catch {
+      this.showToast(auto ? '远端复制了一张图片' : '远端剪贴板是一张图片（写入失败）');
+    } finally {
+      if (pm !== null) {
+        pm.release().catch(() => {});
+      }
+      if (src !== null) {
+        src.release().catch(() => {});
+      }
+    }
+  }
+
+  private async saveDownloadedTempFile(fileName: string, tempPath: string): Promise<void> {
+    let srcFile: fileIo.File | null = null;
+    let dstFile: fileIo.File | null = null;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const uris = await docPicker.save({ newFileNames: [fileName] });
+      if (!uris || uris.length === 0) {
+        this.showToast('已取消保存');
+        return;
+      }
+      srcFile = fileIo.openSync(tempPath, fileIo.OpenMode.READ_ONLY);
+      dstFile = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      const chunkBuf = new ArrayBuffer(64 * 1024);
+      let offset = 0;
+      while (true) {
+        const readLen = fileIo.readSync(srcFile.fd, chunkBuf, { offset, length: chunkBuf.byteLength });
+        if (readLen <= 0) break;
+        const writeBuf = readLen === chunkBuf.byteLength ? chunkBuf : chunkBuf.slice(0, readLen);
+        fileIo.writeSync(dstFile.fd, writeBuf);
+        offset += readLen;
+      }
+      this.showToast(`已保存 ${fileName}`);
+    } catch {
+      this.showToast(`保存 ${fileName} 失败`);
+    } finally {
+      if (dstFile !== null) {
+        try {
+          fileIo.closeSync(dstFile);
+        } catch {
+          // Ignore close error
+        }
+      }
+      if (srcFile !== null) {
+        try {
+          fileIo.closeSync(srcFile);
+        } catch {
+          // Ignore close error
+        }
+      }
+      try {
+        fileIo.unlinkSync(tempPath);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
   }
 
   private async saveDownloadedFile(fileName: string, bytes: Uint8Array): Promise<void> {
@@ -1227,6 +1318,16 @@ struct Index {
     }
   }
 
+  private async readAccountToken(): Promise<string> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const acctStore: preferences.Preferences = await preferences.getPreferences(ctx, 'remotedeck_account');
+      return ((await acctStore.get('token', '')) as string).trim();
+    } catch {
+      return '';
+    }
+  }
+
   private async resolveEndpointConnect(
     c: RemoteClient,
     effMode: string,
@@ -1236,15 +1337,16 @@ struct Index {
     extraEndpoints: LanEndpoint[],
     fallbackTunnelUrl: string,
   ): Promise<string[]> {
+    const accountToken = await this.readAccountToken();
     try {
-      await c.connect(effMode, effServer, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl);
+      await c.connect(effMode, effServer, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl, '', accountToken);
       return [effMode, effServer];
     } catch (directErr) {
       const errMsg = (directErr as Error)?.message || '';
       if (effMode === 'direct' && effDeviceId.startsWith('RD-') && !this.isAuthErrorMsg(errMsg)) {
         const relaySrv = await this.resolveDefaultRelayUrl();
         this.serverUrl = relaySrv;
-        await c.connect('relay', relaySrv, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl);
+        await c.connect('relay', relaySrv, effDeviceId, effPin, extraEndpoints, fallbackTunnelUrl, '', accountToken);
         return ['relay', relaySrv];
       }
       throw (directErr instanceof Error ? directErr : new Error(errMsg || '连接失败'));
@@ -1431,6 +1533,7 @@ struct Index {
           pin: effPin,
           tunnelUrl: finalTunnelUrl,
           lanEndpoints: finalLanEps,
+          mac: this.sessionInfo?.mac || '',
           updatedAt: Date.now(),
         });
       } catch (err) {
@@ -1572,12 +1675,23 @@ struct Index {
     this.showToast('正在拉取远端剪贴板...');
   }
 
+  private getDisplayMaxPixelWidth(): number {
+    try {
+      const disp = display.getDefaultDisplaySync();
+      const w = Math.max(disp.width || 0, disp.height || 0);
+      return w > 0 ? w : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   private currentStreamOptions(forceKey: boolean = false): StreamConfigOptions {
     return {
       resolutionKey: this.resolutionKey,
       fps: this.targetFps,
       targetKbps: this.targetKbps,
-      idleRefine: this.idleRefine,
+      clientMaxWidth: this.getDisplayMaxPixelWidth(),
+      idleRefine: this.codecMode === 'jpeg' ? this.idleRefine : false,
       codec: this.codecMode,
       forceKey,
     };
@@ -2224,8 +2338,11 @@ struct Index {
   private buildWorkspaceHud() {
     if (this.effectiveTier() === 'phone' && this.isLandscape) {
       Row({ space: 6 }) {
-        Circle({ width: 7, height: 7 })
-          .fill('#22C55E')
+        Row()
+          .width(7)
+          .height(7)
+          .borderRadius(4)
+          .backgroundColor('#22C55E')
         Text(`${this.telemetry.rttMs > 0 ? `${this.telemetry.rttMs}ms` : '--'} ${this.telemetry.fps}fps`)
           .fontSize(10)
           .fontColor('#8B909A')
@@ -2259,8 +2376,11 @@ struct Index {
     } else {
       Column({ space: 6 }) {
         Row({ space: 8 }) {
-          Circle({ width: 8, height: 8 })
-            .fill('#22C55E')
+          Row()
+            .width(8)
+            .height(8)
+            .borderRadius(4)
+            .backgroundColor('#22C55E')
           Text(this.sessionInfo?.deviceName || this.sessionInfo?.deviceId || '已连接')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)

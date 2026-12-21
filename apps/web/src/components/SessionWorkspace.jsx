@@ -139,7 +139,12 @@ export function SessionWorkspace({
   const videoStallSinceRef = useRef(0);
   const hiResRef = useRef(false);
   const pointerLockedRef = useRef(false);
-  const canControlRef = useRef(true);
+  const canControlRef = useRef(!config.viewOnly);
+  const tierRef = useRef(tier);
+  const isTouchRef = useRef(isTouch);
+  const deviceIdRef = useRef(config.deviceId || '');
+  const displaysRef = useRef([]);
+  const privacyEnabledRef = useRef(false);
   const stageShellRef = useRef(null);
   const utf8Decoder = useRef(new TextDecoder());
 
@@ -156,7 +161,12 @@ export function SessionWorkspace({
   useEffect(() => { sharpenLevelRef.current = sharpenLevel; }, [sharpenLevel]);
   useEffect(() => { viewModeRef.current = viewMode; }, [viewMode]);
   useEffect(() => { pointerLockedRef.current = pointerLocked; }, [pointerLocked]);
-  useEffect(() => { canControlRef.current = sessionInfo?.permissions?.control !== false; }, [sessionInfo]);
+  useEffect(() => { tierRef.current = tier; }, [tier]);
+  useEffect(() => { isTouchRef.current = isTouch; }, [isTouch]);
+  useEffect(() => { deviceIdRef.current = sessionInfo?.deviceId || config.deviceId || ''; }, [sessionInfo?.deviceId, config.deviceId]);
+  useEffect(() => { displaysRef.current = displays; }, [displays]);
+  useEffect(() => { privacyEnabledRef.current = privacyEnabled; }, [privacyEnabled]);
+  useEffect(() => { canControlRef.current = sessionInfo?.permissions?.control !== false && !config.viewOnly; }, [sessionInfo, config.viewOnly]);
   useEffect(() => {
     chatOpenRef.current = chatOpen;
     if (chatOpen) setUnreadChat(0);
@@ -168,7 +178,7 @@ export function SessionWorkspace({
   };
 
   const captureThumbnailNow = (force = false) => {
-    const devId = sessionInfo?.deviceId || config.deviceId;
+    const devId = deviceIdRef.current || config.deviceId;
     if (!devId || !canvasElRef.current) return;
     const now = Date.now();
     if (!force && now - lastThumbAtRef.current < 60000) return;
@@ -454,8 +464,11 @@ export function SessionWorkspace({
               }
             });
         }
-        if (clipSyncRef.current && authInfo.permissions?.control !== false) {
+        if (clipSyncRef.current && authInfo.permissions?.control !== false && !config.viewOnly) {
           t.sendJson({ type: MSG.CLIPBOARD_WATCH, enabled: true });
+        }
+        if (config.viewOnly) {
+          notify('已进入只读观看模式（键鼠控制已禁用）');
         }
         maybeAutoCodec();
         setAuthSeq((n) => n + 1);
@@ -472,7 +485,7 @@ export function SessionWorkspace({
           }
         };
         if (meta?.video || meta?.unchanged) {
-          if (latestFrameRef.current && !meta?.cursorShape && !isTouch && tier === 'desktop' && !pointerLockedRef.current && canControlRef.current) {
+          if (latestFrameRef.current && !meta?.cursorShape && !isTouchRef.current && tierRef.current === 'desktop' && !pointerLockedRef.current && canControlRef.current) {
             return;
           }
           const item = { meta, jpegBytes: null };
@@ -605,10 +618,23 @@ export function SessionWorkspace({
             void writeImageToLocalClipboard(msg.imageBase64, Boolean(msg.auto));
             return;
           }
-          if (text && navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(text).catch(() => {});
-            if (!msg.auto) notify('已拉取远端剪贴板到本地');
-            return;
+          if (text) {
+            const capClip = typeof window !== 'undefined' ? window.Capacitor?.Plugins?.Clipboard : null;
+            if (navigator.clipboard?.writeText) {
+              navigator.clipboard.writeText(text).catch(() => {
+                capClip?.write?.({ string: text }).catch(() => {});
+              });
+              if (!msg.auto) notify('已拉取远端剪贴板到本地');
+              return;
+            }
+            if (capClip?.write) {
+              capClip.write({ string: text }).then(() => {
+                if (!msg.auto) notify('已拉取远端剪贴板到本地');
+              }).catch(() => {
+                if (!msg.auto) notify(`远端剪贴板: ${text.slice(0, 40)}`);
+              });
+              return;
+            }
           }
           if (!msg.auto) notify(text ? `远端剪贴板: ${text.slice(0, 40)}` : '远端剪贴板为空');
         } else if (msg.type === MSG.CHAT_MESSAGE) {
@@ -714,6 +740,91 @@ export function SessionWorkspace({
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
+
+  // Advertised local control shortcuts (documented in Settings -> 键盘)
+  useEffect(() => {
+    if (!isActiveTab || connState !== 'connected') return undefined;
+    const onKeyDown = (e) => {
+      if (e.repeat) return;
+      const target = e.target;
+      if (target && typeof target.closest === 'function') {
+        if (target.closest('.xterm, .chat-panel, .modal-card, .file-panel')) return;
+      }
+      const code = e.code || '';
+      const key = e.key || '';
+
+      // Ctrl+\ : toggle HUD pin / visibility
+      if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (code === 'Backslash' || key === '\\')) {
+        e.preventDefault();
+        e.stopPropagation();
+        setHudPinned((v) => !v);
+        return;
+      }
+
+      if (!e.ctrlKey || !e.altKey || e.metaKey) return;
+
+      // Ctrl+Alt+Enter : toggle pointer lock
+      if (code === 'Enter' || key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (canControlRef.current) setPointerLockTrigger((n) => n + 1);
+        return;
+      }
+      // Ctrl+Alt+F : toggle fullscreen
+      if (code === 'KeyF' || key === 'f' || key === 'F') {
+        e.preventDefault();
+        e.stopPropagation();
+        const el = stageShellRef.current;
+        if (!el) return;
+        if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+        else el.requestFullscreen?.().catch(() => {});
+        return;
+      }
+      // Ctrl+Alt+ArrowLeft / ArrowRight : switch display
+      if (code === 'ArrowLeft' || code === 'ArrowRight') {
+        const list = displaysRef.current || [];
+        if (list.length <= 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const curIdx = Math.max(0, list.findIndex((d) => d.id === activeDisplayIdRef.current));
+        const delta = code === 'ArrowLeft' ? -1 : 1;
+        const nextDisp = list[(curIdx + delta + list.length) % list.length];
+        if (nextDisp) {
+          setActiveDisplayId(nextDisp.id);
+          setActiveWindowId(0);
+          transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, displayId: nextDisp.id, windowId: 0 });
+        }
+        return;
+      }
+      // Ctrl+Alt+P : toggle privacy screen
+      if (code === 'KeyP' || key === 'p' || key === 'P') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!canControlRef.current) return;
+        const next = !privacyEnabledRef.current;
+        transportRef.current?.sendJson({ type: MSG.PRIVACY_SET, enabled: next });
+        setPrivacyEnabled(next);
+        return;
+      }
+      // Ctrl+Alt+Delete : send CAD hotkey
+      if (code === 'Delete' || key === 'Delete') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!canControlRef.current) return;
+        transportRef.current?.sendJson({
+          type: MSG.INPUT_KEY,
+          action: 'tap',
+          vk: 0x2e,
+          ctrl: true,
+          alt: true,
+          shift: false,
+          meta: false,
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isActiveTab, connState]);
 
   const handleToggleAudio = async () => {
     if (!audioRef.current) audioRef.current = new RemoteAudioPlayer();
@@ -821,6 +932,18 @@ export function SessionWorkspace({
     try {
       if (navigator.clipboard?.readText) {
         const local = await navigator.clipboard.readText();
+        if (local) {
+          transportRef.current?.sendJson({ type: MSG.CLIPBOARD_SET, text: local });
+          notify('已推送剪贴板到远端');
+          return;
+        }
+      }
+    } catch {}
+    try {
+      const capClip = typeof window !== 'undefined' ? window.Capacitor?.Plugins?.Clipboard : null;
+      if (capClip?.read) {
+        const res = await capClip.read();
+        const local = typeof res?.value === 'string' ? res.value : '';
         if (local) {
           transportRef.current?.sendJson({ type: MSG.CLIPBOARD_SET, text: local });
           notify('已推送剪贴板到远端');
@@ -1373,7 +1496,7 @@ export function SessionWorkspace({
               frameQueueRef={frameQueueRef}
               frameTick={frameTick}
               videoRef={videoRef}
-              canControl={permissions.control !== false}
+              canControl={permissions.control !== false && !config.viewOnly}
               viewMode={viewMode}
               sharpenLevel={sharpenLevel}
               onViewportSize={handleViewportSize}

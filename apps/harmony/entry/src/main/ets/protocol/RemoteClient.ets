@@ -2,6 +2,7 @@ import { connection, http, socket, webSocket } from '@kit.NetworkKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
 import {
   AuthOkInfo,
   ChatMessageItem,
@@ -34,6 +35,7 @@ import {
   OutMsgScreen,
   OutMsgSimple,
   OutMsgText,
+  OutMsgWakeLan,
   OutMsgWheel,
   PermissionsInfo,
   QUALITY_PRESETS,
@@ -107,6 +109,7 @@ export interface ClientCallbacks {
   onFsReadText: (filePath: string, content: string, truncated: boolean) => void;
   onFsActionDone: (op: string, infoPath: string) => void;
   onFsDownloadReady: (fileName: string, bytes: Uint8Array) => void;
+  onFsDownloadFileReady?: (fileName: string, tempPath: string, totalBytes: number) => void;
   onFsError: (errorMsg: string) => void;
   onChatMessage?: (msg: ChatMessageItem) => void;
 }
@@ -115,6 +118,8 @@ interface DownloadBuffer {
   fileName: string;
   chunks: Uint8Array[];
   totalBytes: number;
+  tempPath: string;
+  file: fileIo.File | null;
 }
 
 interface PendingScreenFrame {
@@ -285,6 +290,10 @@ export class RemoteClient {
   private lastPin: string = '';
   private lastExtraEndpoints: LanEndpoint[] = [];
   private lastFallbackUrl: string = '';
+  private lastRelaySecret: string = '';
+  private lastAccountToken: string = '';
+  private inBackground: boolean = false;
+  private downloadCacheDir: string = '';
   private pingTimer: number = -1;
   private statsTimer: number = -1;
   private lastPingSentMs: number = 0;
@@ -308,6 +317,24 @@ export class RemoteClient {
   private ptyDecoder: util.TextDecoder = createUtf8StreamDecoder();
   private lastOpusHeadStr: string = '';
   private uploadAckWaiters: Map<string, UploadAckWaiter> = new Map();
+  private uploadDoneWaiters: Map<string, UploadAckWaiter> = new Map();
+
+  setDownloadCacheDir(dir: string): void {
+    this.downloadCacheDir = dir.trim().replace(/\/+$/, '');
+  }
+
+  onAppBackground(): void {
+    this.inBackground = true;
+  }
+
+  onAppForeground(): void {
+    this.inBackground = false;
+    this.lastRxMs = Date.now();
+    if (this.activeWs && !this.closed) {
+      this.sendPing();
+      this.requestKeyFrame();
+    }
+  }
 
   waitForUploadAck(transferId: string, reqId: string, timeoutMs: number = 5000): Promise<void> {
     const prev = this.uploadAckWaiters.get(transferId);
@@ -322,6 +349,22 @@ export class RemoteClient {
         reject(new Error('等待主机接收上传超时'));
       }, timeoutMs);
       this.uploadAckWaiters.set(transferId, { reqId, resolve, reject, timer });
+    });
+  }
+
+  waitForUploadDone(transferId: string, timeoutMs: number = 20000): Promise<void> {
+    const prev = this.uploadDoneWaiters.get(transferId);
+    if (prev) {
+      clearTimeout(prev.timer);
+      this.uploadDoneWaiters.delete(transferId);
+      prev.reject(new Error('上传任务已被替换'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.uploadDoneWaiters.delete(transferId);
+        reject(new Error('等待主机确认上传写入超时'));
+      }, timeoutMs);
+      this.uploadDoneWaiters.set(transferId, { reqId: transferId, resolve, reject, timer });
     });
   }
 
@@ -347,7 +390,7 @@ export class RemoteClient {
     const msg: OutMsgCodec = {
       type: MsgType.SCREEN_CONFIG,
       codec: this.codecMode,
-      idleRefine: idleRefine !== undefined ? idleRefine : undefined,
+      idleRefine: this.codecMode === 'jpeg' ? (idleRefine !== undefined ? idleRefine : undefined) : false,
     };
     this.sendJson(msg);
   }
@@ -768,7 +811,9 @@ export class RemoteClient {
     deviceId: string,
     pin: string,
     extraEndpoints: LanEndpoint[] = [],
-    fallbackUrl: string = ''
+    fallbackUrl: string = '',
+    relaySecret: string = '',
+    accountToken: string = ''
   ): Promise<void> {
     this.disconnect(false);
     const mySeq = ++this.connectSeq;
@@ -785,6 +830,8 @@ export class RemoteClient {
     this.lastPin = pin;
     this.lastExtraEndpoints = extraEndpoints;
     this.lastFallbackUrl = fallbackUrl;
+    this.lastRelaySecret = relaySecret;
+    this.lastAccountToken = accountToken;
 
     const wsUrl = toWsUrl(serverUrl);
     if (!wsUrl) {
@@ -807,7 +854,7 @@ export class RemoteClient {
 
     this.callbacks.onLog(`连接服务器: ${wsUrl}`);
     this.callbacks.onStatus('connecting', '正在查找设备并探测最优链路...');
-    await this.connectViaRelay(wsUrl, deviceId, pin, mySeq);
+    await this.connectViaRelay(wsUrl, deviceId, pin, mySeq, relaySecret, accountToken);
   }
 
   private openAndAuthWs(
@@ -894,6 +941,7 @@ export class RemoteClient {
             hevcSupported: vc !== null ? jsonBool(vc, 'hevc', false) : false,
             lanEndpoints: parseLanEndpoints(jsonArr(msg, 'lanEndpoints')),
             tunnelUrl: jsonStr(msg, 'tunnelUrl'),
+            mac: jsonStr(msg, 'mac'),
           };
           const authRes: WsAuthResult = { ws, kind: effectiveKind, info };
           resolve(authRes);
@@ -981,7 +1029,9 @@ export class RemoteClient {
     relayWsUrl: string,
     deviceId: string,
     pin: string,
-    expectedSeq: number = this.connectSeq
+    expectedSeq: number = this.connectSeq,
+    relaySecret: string = this.lastRelaySecret,
+    accountToken: string = this.lastAccountToken
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -1023,6 +1073,12 @@ export class RemoteClient {
           type: MsgType.CONTROLLER_CONNECT,
           deviceId,
         };
+        if (relaySecret.length > 0) {
+          msg.relaySecret = relaySecret;
+        }
+        if (accountToken.length > 0) {
+          msg.accountToken = accountToken;
+        }
         ws.send(JSON.stringify(msg)).catch(() => {});
       });
 
@@ -1056,37 +1112,62 @@ export class RemoteClient {
 
         if (msgType === MsgType.ROUTE_CANDIDATES) {
           const endpoints = parseLanEndpoints(jsonArr(msg, 'lanEndpoints'));
-          this.callbacks.onLog(`收到路由候选: LAN=${endpoints.length}`);
+          const tunnelUrl = jsonStr(msg, 'tunnelUrl');
+          this.callbacks.onLog(`收到路由候选: LAN=${endpoints.length}, TUNNEL=${tunnelUrl.length > 0 ? 1 : 0}`);
+          const tryPromoteDirect = (winner: WsAuthResult | null): boolean => {
+            if (!winner) return false;
+            if (!this.activeWs && !this.closed && !settled && expectedSeq === this.connectSeq) {
+              clearConnectTimer();
+              settled = true;
+              this.signalingWs = null;
+              this.callbacks.onLog(`直连成功 (${winner.kind})`);
+              this.activateWs(winner.ws, winner.kind, winner.info);
+              try {
+                ws.off('message');
+                ws.off('close');
+                ws.off('error');
+              } catch {
+                // Ignore listener cleanup errors
+              }
+              try {
+                ws.close();
+              } catch {
+                // Close relay signaling socket after direct win
+              }
+              resolve();
+              return true;
+            }
+            try {
+              winner.ws.close();
+            } catch {
+              // Close late direct winner after relay won or session closed
+            }
+            return false;
+          };
+
+          const tryTunnelFallback = (): void => {
+            if (tunnelUrl.length === 0 || this.activeWs || this.closed || settled || expectedSeq !== this.connectSeq) {
+              return;
+            }
+            const tWs = toWsUrl(tunnelUrl);
+            if (!tWs) return;
+            this.openAndAuthWs(tWs, pin, 'tunnel', 6000)
+              .then((tw) => {
+                tryPromoteDirect(tw);
+              })
+              .catch(() => {
+                // Keep relay session active
+              });
+          };
+
           if (endpoints.length > 0) {
             this.raceLanCandidates(endpoints, pin).then((winner) => {
-              if (!winner) return;
-              if (!this.activeWs && !this.closed && !settled && expectedSeq === this.connectSeq) {
-                clearConnectTimer();
-                settled = true;
-                this.signalingWs = null;
-                this.callbacks.onLog(`内网直连成功 (${winner.kind})`);
-                this.activateWs(winner.ws, winner.kind, winner.info);
-                try {
-                  ws.off('message');
-                  ws.off('close');
-                  ws.off('error');
-                } catch {
-                  // Ignore listener cleanup errors
-                }
-                try {
-                  ws.close();
-                } catch {
-                  // Close relay signaling socket after LAN win
-                }
-                resolve();
-              } else {
-                try {
-                  winner.ws.close();
-                } catch {
-                  // Close late LAN winner after relay won or session closed
-                }
+              if (!tryPromoteDirect(winner)) {
+                tryTunnelFallback();
               }
             });
+          } else if (tunnelUrl.length > 0) {
+            tryTunnelFallback();
           }
           return;
         }
@@ -1140,6 +1221,7 @@ export class RemoteClient {
             hevcSupported: vc !== null ? jsonBool(vc, 'hevc', false) : false,
             lanEndpoints: parseLanEndpoints(jsonArr(msg, 'lanEndpoints')),
             tunnelUrl: jsonStr(msg, 'tunnelUrl'),
+            mac: jsonStr(msg, 'mac'),
           };
           this.activateWs(ws, 'relay', info);
           resolve();
@@ -1263,7 +1345,7 @@ export class RemoteClient {
         }
         this.activateWs(auth.ws, auth.kind, auth.info);
       } else {
-        await this.connectViaRelay(wsUrl, this.lastDeviceId, this.lastPin, mySeq);
+        await this.connectViaRelay(wsUrl, this.lastDeviceId, this.lastPin, mySeq, this.lastRelaySecret, this.lastAccountToken);
       }
     } catch (err) {
       const msg = (err as Error)?.message || '';
@@ -1287,7 +1369,7 @@ export class RemoteClient {
     }, 2000);
 
     this.statsTimer = setInterval(() => {
-      if (this.activeWs && !this.closed && this.lastRxMs > 0 && Date.now() - this.lastRxMs > 12000) {
+      if (this.activeWs && !this.closed && !this.inBackground && this.lastRxMs > 0 && Date.now() - this.lastRxMs > 12000) {
         this.callbacks.onLog('心跳超时 (12s 无数据)，准备重连...');
         this.handleUnexpectedDrop('连接心跳超时');
         return;
@@ -1380,7 +1462,9 @@ export class RemoteClient {
     const resolvedBypass = opts?.bypassChannelCap !== undefined
       ? opts.bypassChannelCap
       : (preset.bypassChannelCap || resolvedFps > 30 || (opts?.targetKbps !== undefined && opts.targetKbps > 0) || (!preset.auto && (resolvedMaxWidth === 0 || resolvedMaxWidth >= 1920)));
-    const resolvedIdle = opts?.idleRefine !== undefined ? opts.idleRefine : preset.idleRefine;
+    const resolvedIdle = this.codecMode === 'jpeg'
+      ? (opts?.idleRefine !== undefined ? opts.idleRefine : preset.idleRefine)
+      : false;
     const msg: OutMsgScreen = {
       type: MsgType.SCREEN_START,
       displayId,
@@ -1390,6 +1474,7 @@ export class RemoteClient {
       auto: preset.auto,
       allowDirty: true,
       maxWidth: resolvedMaxWidth,
+      clientMaxWidth: opts?.clientMaxWidth,
       targetKbps: resolvedKbps,
       bypassChannelCap: resolvedBypass,
       singleFrame: true,
@@ -1410,7 +1495,9 @@ export class RemoteClient {
     const resolvedBypass = opts?.bypassChannelCap !== undefined
       ? opts.bypassChannelCap
       : (preset.bypassChannelCap || resolvedFps > 30 || (opts?.targetKbps !== undefined && opts.targetKbps > 0) || (!preset.auto && (resolvedMaxWidth === 0 || resolvedMaxWidth >= 1920)));
-    const resolvedIdle = opts?.idleRefine !== undefined ? opts.idleRefine : preset.idleRefine;
+    const resolvedIdle = this.codecMode === 'jpeg'
+      ? (opts?.idleRefine !== undefined ? opts.idleRefine : preset.idleRefine)
+      : false;
     const msg: OutMsgScreen = {
       type: MsgType.SCREEN_CONFIG,
       displayId,
@@ -1420,6 +1507,7 @@ export class RemoteClient {
       auto: preset.auto,
       allowDirty: true,
       maxWidth: resolvedMaxWidth,
+      clientMaxWidth: opts?.clientMaxWidth,
       targetKbps: resolvedKbps,
       bypassChannelCap: resolvedBypass,
       forceKey: opts?.forceKey,
@@ -1460,6 +1548,13 @@ export class RemoteClient {
   setPrivacy(enabled: boolean): void {
     const msg: OutMsgPrivacy = { type: MsgType.PRIVACY_SET, enabled };
     this.sendJson(msg);
+  }
+
+  sendWakeLan(mac: string, broadcast: string = '255.255.255.255'): boolean {
+    const clean = mac.trim().toUpperCase();
+    if (clean.length === 0) return false;
+    const msg: OutMsgWakeLan = { type: MsgType.WAKE_LAN, mac: clean, broadcast };
+    return this.sendJson(msg);
   }
 
   sendKey(action: string, vk: number): void {
@@ -1786,11 +1881,19 @@ export class RemoteClient {
     if (t === MsgType.FS_ERROR) {
       const errMsg = jsonStr(msg, 'error', '文件操作失败');
       const reqId = jsonStr(msg, 'reqId');
-      if (reqId.length > 0) {
+      const transferId = jsonStr(msg, 'transferId');
+      if (reqId.length > 0 || transferId.length > 0) {
         this.uploadAckWaiters.forEach((waiter, tid) => {
-          if (waiter.reqId === reqId) {
+          if ((reqId.length > 0 && waiter.reqId === reqId) || (transferId.length > 0 && tid === transferId)) {
             clearTimeout(waiter.timer);
             this.uploadAckWaiters.delete(tid);
+            waiter.reject(new Error(errMsg));
+          }
+        });
+        this.uploadDoneWaiters.forEach((waiter, tid) => {
+          if (transferId.length > 0 && tid === transferId) {
+            clearTimeout(waiter.timer);
+            this.uploadDoneWaiters.delete(tid);
             waiter.reject(new Error(errMsg));
           }
         });
@@ -1845,7 +1948,19 @@ export class RemoteClient {
         }
         return;
       } else if (op === 'upload_done') {
-        if (!jsonBool(msg, 'ok', true)) {
+        const tid = jsonStr(msg, 'transferId');
+        const ok = jsonBool(msg, 'ok', true);
+        const doneWaiter = tid.length > 0 ? this.uploadDoneWaiters.get(tid) : undefined;
+        if (doneWaiter) {
+          clearTimeout(doneWaiter.timer);
+          this.uploadDoneWaiters.delete(tid);
+          if (ok) {
+            doneWaiter.resolve();
+          } else {
+            doneWaiter.reject(new Error(jsonStr(msg, 'error', '上传写入失败')));
+          }
+        }
+        if (!ok) {
           this.callbacks.onFsError(jsonStr(msg, 'error', '上传写入失败'));
         } else {
           this.callbacks.onFsActionDone(op, jsonStr(msg, 'path'));
@@ -2059,16 +2174,64 @@ export class RemoteClient {
       const done = jsonBool(env.meta, 'done', false);
       let rec = this.downloads.get(transferId);
       if (!rec) {
-        rec = { fileName, chunks: [], totalBytes: 0 };
+        let tempPath = '';
+        let f: fileIo.File | null = null;
+        if (this.downloadCacheDir.length > 0 && this.callbacks.onFsDownloadFileReady) {
+          try {
+            const safeTid = transferId.replace(/[^a-zA-Z0-9_-]/g, '_');
+            tempPath = `${this.downloadCacheDir}/rd_dl_${safeTid}_${Date.now()}.tmp`;
+            f = fileIo.openSync(tempPath, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+          } catch {
+            tempPath = '';
+            f = null;
+          }
+        }
+        rec = { fileName, chunks: [], totalBytes: 0, tempPath, file: f };
         this.downloads.set(transferId, rec);
       }
       if (env.payload.byteLength > 0) {
-        const copy = env.payload.slice();
-        rec.chunks.push(copy);
-        rec.totalBytes += copy.byteLength;
+        if (rec.file !== null) {
+          try {
+            const chunkBuf = env.payload.buffer.slice(env.payload.byteOffset, env.payload.byteOffset + env.payload.byteLength);
+            fileIo.writeSync(rec.file.fd, chunkBuf);
+            rec.totalBytes += env.payload.byteLength;
+          } catch {
+            try {
+              fileIo.closeSync(rec.file);
+            } catch {
+              // Ignore
+            }
+            rec.file = null;
+            if (rec.tempPath.length > 0) {
+              try {
+                fileIo.unlinkSync(rec.tempPath);
+              } catch {
+                // Ignore
+              }
+              rec.tempPath = '';
+            }
+            this.downloads.delete(transferId);
+            this.callbacks.onFsError('写入下载缓存文件失败');
+            return;
+          }
+        } else {
+          const copy = env.payload.slice();
+          rec.chunks.push(copy);
+          rec.totalBytes += copy.byteLength;
+        }
       }
       if (done) {
         this.downloads.delete(transferId);
+        if (rec.file !== null && rec.tempPath.length > 0 && this.callbacks.onFsDownloadFileReady) {
+          try {
+            fileIo.closeSync(rec.file);
+          } catch {
+            // Ignore
+          }
+          rec.file = null;
+          this.callbacks.onFsDownloadFileReady(rec.fileName, rec.tempPath, rec.totalBytes);
+          return;
+        }
         const merged = new Uint8Array(rec.totalBytes);
         let offset = 0;
         for (let i = 0; i < rec.chunks.length; i++) {
@@ -2169,6 +2332,11 @@ export class RemoteClient {
       waiter.reject(new Error('连接已关闭'));
     });
     this.uploadAckWaiters.clear();
+    this.uploadDoneWaiters.forEach((waiter) => {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('连接已关闭'));
+    });
+    this.uploadDoneWaiters.clear();
     this.ptyDecoder = createUtf8StreamDecoder();
     TsnetClient.opusDestroy();
     this.opusHeadAb = undefined;
@@ -2214,6 +2382,23 @@ export class RemoteClient {
       this.retiredPixelMap.release().catch(() => {});
       this.retiredPixelMap = null;
     }
+    this.downloads.forEach((rec) => {
+      if (rec.file !== null) {
+        try {
+          fileIo.closeSync(rec.file);
+        } catch {
+          // Ignore
+        }
+        rec.file = null;
+      }
+      if (rec.tempPath.length > 0) {
+        try {
+          fileIo.unlinkSync(rec.tempPath);
+        } catch {
+          // Ignore
+        }
+      }
+    });
     this.downloads.clear();
     if (userInitiated) {
       this.callbacks.onStatus('idle', '');

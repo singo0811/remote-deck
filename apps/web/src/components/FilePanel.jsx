@@ -224,10 +224,21 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
 
       if (msg.type === MSG.FS_ERROR) {
         setLoading(false);
-        for (const [tid] of pendingStartsRef.current) {
-          upsertTransfer(tid, { status: 'error', error: msg.error || '远端拒绝上传' });
+        const targetTid = msg.transferId || '';
+        if (targetTid) {
+          if (pendingStartsRef.current.has(targetTid)) {
+            pendingStartsRef.current.delete(targetTid);
+          }
+          if (dualDownloadsRef.current.has(targetTid)) {
+            dualDownloadsRef.current.delete(targetTid);
+          }
+          upsertTransfer(targetTid, { status: 'error', error: msg.error || '远端操作失败' });
+        } else {
+          for (const [tid] of pendingStartsRef.current) {
+            upsertTransfer(tid, { status: 'error', error: msg.error || '远端拒绝上传' });
+          }
+          pendingStartsRef.current.clear();
         }
-        pendingStartsRef.current.clear();
         onNotify?.(msg.error || '远端文件操作失败');
         continue;
       }
@@ -260,6 +271,8 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
           onNotify?.(msg.error || '上传写入失败');
         } else {
           upsertTransfer(msg.transferId, { status: 'done', doneBytes: msg.size || 0 });
+          const doneName = String(msg.path || '').split(/[\\/]/).filter(Boolean).pop() || '';
+          onNotify?.(doneName ? `已上传 ${doneName}` : '上传已完成');
           if (currentPath) openRemoteDir(currentPath);
         }
       }
@@ -312,7 +325,6 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
           await new Promise((r) => setTimeout(r, 8));
         }
       }
-      onNotify?.(`已上传 ${name}`);
     } catch (err) {
       upsertTransfer(transferId, { status: 'error', error: err?.message || '上传失败' });
     }
@@ -469,7 +481,17 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                 className="btn-secondary btn-xs"
                 onClick={() => {
                   if (dualSupported && localPath) {
-                    items.filter((x) => selected.has(x.path) && !x.isDir).forEach(downloadRemoteItem);
+                    const picked = items.filter((x) => selected.has(x.path));
+                    const files = picked.filter((x) => !x.isDir);
+                    const dirs = picked.filter((x) => x.isDir);
+                    files.forEach(downloadRemoteItem);
+                    if (dirs.length > 0) {
+                      transport?.sendJson({
+                        type: MSG.FS_ZIP_DOWNLOAD,
+                        paths: dirs.map((d) => d.path),
+                        transferId: `zip-${Date.now()}`,
+                      });
+                    }
                   } else {
                     transport?.sendJson({ type: MSG.FS_ZIP_DOWNLOAD, paths: [...selected], transferId: `zip-${Date.now()}` });
                   }
@@ -775,8 +797,16 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
                   className="btn-danger-ghost"
                   onClick={async () => {
                     if (window.confirm(`确定删除本地 ${item.name}？`)) {
-                      await desktopApi.localFsDelete(item.path);
-                      void openLocalDir(localPath);
+                      try {
+                        const res = await desktopApi.localFsDelete(item.path);
+                        if (res?.ok === false) {
+                          onNotify?.(res.error || `删除 ${item.name} 失败`);
+                        } else {
+                          void openLocalDir(localPath);
+                        }
+                      } catch (err) {
+                        onNotify?.(err?.message || `删除 ${item.name} 失败`);
+                      }
                     }
                   }}
                 >
@@ -904,7 +934,7 @@ export function FilePanel({ tier, transport, authSeq = 0, fsEventsRef, fsTick, o
             <form onSubmit={submitNameDialog}>
               <input
                 type="text"
-                className="fs-path-input"
+                className="input-control"
                 style={{ width: '100%' }}
                 autoFocus
                 placeholder={nameDialog.placeholder}

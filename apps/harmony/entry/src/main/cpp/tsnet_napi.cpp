@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +23,7 @@ typedef void (*FnTsnetFreeString)(char*);
 namespace {
 void* g_lib = nullptr;
 std::string g_lastDlError;
+std::mutex g_logoutMu;
 FnTsnetStart g_start = nullptr;
 FnTsnetNoArg g_stop = nullptr;
 FnTsnetNoArg g_logout = nullptr;
@@ -173,6 +175,7 @@ napi_value JsLogout(napi_env env, napi_callback_info /*info*/) {
     FnTsnetNoArg logoutFn = g_logout;
     FnTsnetFreeString freeFn = g_freeString;
     std::thread([logoutFn, freeFn]() {
+        std::lock_guard<std::mutex> lk(g_logoutMu);
         char* raw = logoutFn();
         if (raw) {
             if (freeFn) freeFn(raw);
