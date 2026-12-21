@@ -1,0 +1,38 @@
+timeout: 1800s
+
+steps:
+  # Install JavaScript dependencies and build the browser bundle.
+  - name: 'node:22-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        npm ci
+        npm run build
+
+  # Build the portable Go host helper for the Linux test worker.
+  - name: 'golang:1.23-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        mkdir -p packages/host-agent/bin
+        CGO_ENABLED=0 go build -o packages/host-agent/bin/remote-native ./packages/host-agent/native
+
+  # Build the Rust native engine and STUN helper used by the integration tests.
+  - name: 'rust:1.85-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        cargo build --release -p remotedeck-native -p remotedeck-stun
+        cp target/release/remote-native-rs packages/host-agent/bin/remote-native-rs
+        cp target/release/remotedeck-stun packages/host-agent/bin/remotedeck-stun
+        chmod +x packages/host-agent/bin/remote-native packages/host-agent/bin/remote-native-rs packages/host-agent/bin/remotedeck-stun
+
+  # Run the complete Node test suite after all build artifacts are present.
+  - name: 'node:22-bookworm'
+    entrypoint: bash
+    args:
+      - -ceu
+      - npm test

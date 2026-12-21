@@ -90,9 +90,13 @@ test('FileService rejects dangling symlink escape and safely unlinks symlinks wi
   try {
     await fs.symlink(danglingTarget, danglingLink, 'junction');
   } catch (err) {
-    if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+    if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'ENOENT') {
       await fs.rm(baseDir, { recursive: true, force: true });
-      t.skip('Symlink creation requires elevated or Developer Mode privileges on this host');
+      t.skip(
+        err?.code === 'ENOENT'
+          ? 'Windows junction symlinks require an existing target, so a dangling-link security case is unavailable on this host'
+          : 'Symlink creation requires elevated or Developer Mode privileges on this host',
+      );
       return;
     }
     throw err;

@@ -43,6 +43,39 @@ async function computeFileSha256(filePath) {
   return hash.digest('hex').toLowerCase();
 }
 
+async function extractZipArchive(zipPath, destination) {
+  await fs.mkdir(destination, { recursive: true });
+  // bsdtar is available in the supported Windows and Linux build images and
+  // avoids failures when PowerShell is blocked by a restricted test runner.
+  try {
+    await execFileAsync(
+      'tar',
+      ['-xf', zipPath, '-C', destination],
+      { windowsHide: true, timeout: 60000 },
+    );
+    return;
+  } catch (primaryErr) {
+    try {
+      await execFileAsync(
+        process.platform === 'win32' ? 'powershell.exe' : 'unzip',
+        process.platform === 'win32'
+          ? [
+              '-NoProfile',
+              '-NonInteractive',
+              '-WindowStyle',
+              'Hidden',
+              '-Command',
+              `Expand-Archive -LiteralPath '${psSingleQuote(zipPath)}' -DestinationPath '${psSingleQuote(destination)}' -Force`,
+            ]
+          : ['-o', zipPath, '-d', destination],
+        { windowsHide: true, timeout: 60000 },
+      );
+    } catch {
+      throw primaryErr;
+    }
+  }
+}
+
 function psSingleQuote(value) {
   return String(value || '').replace(/'/g, "''");
 }
@@ -902,18 +935,7 @@ export function createDesktopUpdater(options = {}) {
           const hotTargetDir = path.join(hotWebRoot, `v${safeVer}`);
           await fs.rm(hotTargetDir, { recursive: true, force: true }).catch(() => {});
           await fs.mkdir(hotTargetDir, { recursive: true });
-          await execFileAsync(
-            'powershell.exe',
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-WindowStyle',
-              'Hidden',
-              '-Command',
-              `Expand-Archive -LiteralPath '${psSingleQuote(zipPath)}' -DestinationPath '${psSingleQuote(hotTargetDir)}' -Force`,
-            ],
-            { windowsHide: true, timeout: 60000 },
-          );
+          await extractZipArchive(zipPath, hotTargetDir);
           if (!existsSync(path.join(hotTargetDir, 'index.html')) || !existsSync(path.join(hotTargetDir, 'app.js'))) {
             await fs.rm(hotTargetDir, { recursive: true, force: true }).catch(() => {});
             throw new Error('热更新包缺少必要的静态资源文件');
