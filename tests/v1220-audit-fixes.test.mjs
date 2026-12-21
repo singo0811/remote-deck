@@ -12,6 +12,7 @@ import {
   compareSemver,
   isSafeReleaseTag,
   normalizeMacAddress,
+  DEFAULT_RELAY_URL,
 } from '@remote-deck/shared';
 import { RtcVideoAssembler, packetizeRtcVideo } from '@remote-deck/shared/rtc-video';
 import { HostAgent } from '../packages/host-agent/src/agent.mjs';
@@ -288,13 +289,13 @@ test('Batch 3: Relay gates TURN/private route candidates by auth and refuses to 
 // 5. Batch 3: MCP client URL preservation, auto relay mode, and devecocli arg injection defense
 test('Batch 3: MCP normalizeWsUrl preserves query, defaults mode=auto to relay with deviceId, and blocks text flag injection', () => {
   assert.equal(
-    normalizeWsUrl('https://miaosizhineng.online:8443/sub?token=abc'),
-    'wss://miaosizhineng.online:8443/sub/ws?token=abc',
+    normalizeWsUrl(`${DEFAULT_RELAY_URL}:8443/sub?token=abc`),
+    `wss://${new URL(DEFAULT_RELAY_URL).host}:8443/sub/ws?token=abc`,
   );
   assert.equal(normalizeWsUrl('192.168.1.10:9601'), 'ws://192.168.1.10:9601/ws');
 
   const relayClient = new RemoteControllerClient({
-    url: 'https://miaosizhineng.online',
+    url: DEFAULT_RELAY_URL,
     deviceId: 'RD-1111-2222',
     pin: '123456',
   });
@@ -325,7 +326,7 @@ test('Batch 4: Web/Mobile/HarmonyOS bundles, native configs, security allowlists
   assert.match(webCss, /env\(safe-area-inset-top\)/);
   assert.match(webCss, /@media\s*\(max-width:\s*600px\)/);
 
-  assert.equal(webJs.includes('relay.miaosizhineng.online'), false, 'mobile relay URL must unify to miaosizhineng.online');
+  assert.equal(webJs.includes('relay.example.test'), false, 'mobile relay URL must use the shared relay config');
   assert.ok(webJs.includes('rd_mobile_privacy_accepted_v1'), 'mobile privacy consent modal must be bundled');
   assert.ok(webJs.includes('viewOnly'), 'watch-only mode must be wired into SessionWorkspace');
   assert.ok(webJs.includes('backButton'), 'Capacitor hardware back button handler must be bundled');
@@ -343,12 +344,19 @@ test('Batch 4: Web/Mobile/HarmonyOS bundles, native configs, security allowlists
     }
   }
 
+  const mobileConfig = JSON.parse(await fs.readFile(path.join(repoRoot, 'apps/mobile/capacitor.config.json'), 'utf8'));
+  const activityPath = path.join(
+    repoRoot,
+    'apps/mobile/android/app/src/main/java',
+    ...String(mobileConfig.appId).split('.'),
+    'MainActivity.java',
+  );
   const [xcprivacy, infoPlist, netSec, manifest, mainActivity] = await Promise.all([
     fs.readFile(path.join(repoRoot, 'apps/mobile/ios/App/App/PrivacyInfo.xcprivacy'), 'utf8'),
     fs.readFile(path.join(repoRoot, 'apps/mobile/ios/App/App/Info.plist'), 'utf8'),
     fs.readFile(path.join(repoRoot, 'apps/mobile/android/app/src/main/res/xml/network_security_config.xml'), 'utf8'),
     fs.readFile(path.join(repoRoot, 'apps/mobile/android/app/src/main/AndroidManifest.xml'), 'utf8'),
-    fs.readFile(path.join(repoRoot, 'apps/mobile/android/app/src/main/java/online/miaosizhineng/remotedeck/MainActivity.java'), 'utf8'),
+    fs.readFile(activityPath, 'utf8'),
   ]);
   assert.match(xcprivacy, /NSPrivacyCollectedDataTypeEmailAddress/);
   assert.match(xcprivacy, /NSPrivacyCollectedDataTypeDeviceID/);

@@ -40,6 +40,20 @@ const WS_REGISTER_TIMEOUT_MS = 15_000;
 const AGENT_SESSION_ATTACH_TIMEOUT_MS = 15_000;
 const MAX_UNAUTH_WS_FRAME_BYTES = 64 * 1024;
 const MAX_CONCURRENT_UPSTREAM_DOWNLOADS = 8;
+export const DEFAULT_RELAY_DATA_DIR = path.resolve(process.cwd(), 'data');
+export const MIN_RELAY_SECRET_BYTES = 32;
+
+export function validateRelaySecret(secret, nodeEnv = process.env.NODE_ENV) {
+  const value = String(secret ?? '');
+  const production = String(nodeEnv ?? '').trim().toLowerCase() === 'production';
+  const byteLength = Buffer.byteLength(value, 'utf8');
+  if (production && byteLength < MIN_RELAY_SECRET_BYTES) {
+    throw new Error(
+      `[relay] refusing to start in production: RELAY_SECRET must be at least ${MIN_RELAY_SECRET_BYTES} bytes`,
+    );
+  }
+  return { production, byteLength, valid: byteLength >= MIN_RELAY_SECRET_BYTES };
+}
 
 function filterStunOnly(iceList) {
   return (Array.isArray(iceList) ? iceList : []).filter((s) => {
@@ -296,9 +310,10 @@ function checkRateLimit(bucketMap, key, limit, windowMs = 60_000) {
 export function createRelayServer(options = {}) {
   const port = Number(options.port ?? 9600);
   const host = options.host ?? '0.0.0.0';
-  const relaySecret = options.relaySecret ?? '';
+  const relaySecret = String(options.relaySecret ?? '');
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? '';
   const trustedProxyRules = parseTrustedProxies(options.trustedProxies ?? process.env.TRUSTED_PROXIES ?? 'loopback');
-  const corsOrigin = options.corsOrigin ?? '*';
+  const corsOrigin = String(options.corsOrigin ?? process.env.CORS_ORIGIN ?? '*').trim();
   const publicDevices = Boolean(options.publicDevices);
   const webDistDir = options.webDistDir ? path.resolve(options.webDistDir) : null;
   const hasCustomIce = Array.isArray(options.iceServers) && options.iceServers.length > 0;
@@ -324,7 +339,13 @@ export function createRelayServer(options = {}) {
   const updatesFetchImpl = options.updatesFetchImpl ?? fetch;
   const updatesCacheTtlMs = Number(options.updatesCacheTtlMs ?? 300000);
   const wsPingIntervalMs = Number(options.wsPingIntervalMs ?? 20000);
-  const resolvedDataDir = String(options.dataDir ?? process.env.RELAY_DATA_DIR ?? '').trim();
+  // Node's test runner executes many relay instances in one process. Keep those
+  // instances isolated while production and normal CLI runs use persistent data.
+  const testRunner = Boolean(process.env.NODE_TEST_CONTEXT)
+    || process.argv.includes('--test')
+    || process.execArgv.includes('--test');
+  const defaultDataDir = testRunner ? '' : DEFAULT_RELAY_DATA_DIR;
+  const resolvedDataDir = String(options.dataDir ?? process.env.RELAY_DATA_DIR ?? defaultDataDir).trim();
   const releasesDir = options.releasesDir
     ? path.resolve(options.releasesDir)
     : process.env.RELEASES_DIR
@@ -1045,7 +1066,7 @@ export function createRelayServer(options = {}) {
 </html>`;
   }
   const accounts = createAccountStore({
-    dataDir: options.dataDir ?? process.env.RELAY_DATA_DIR ?? '',
+    dataDir: resolvedDataDir,
     secret: options.accountSecret ?? process.env.ACCOUNT_SECRET ?? '',
   });
   const ownerFile = resolvedDataDir ? path.join(resolvedDataDir, 'device-owners.json') : '';
@@ -2168,6 +2189,13 @@ export function createRelayServer(options = {}) {
     devices,
     sessions,
     async start() {
+      const secretStatus = validateRelaySecret(relaySecret, nodeEnv);
+      if (!secretStatus.valid) {
+        console.warn(
+          `[relay] WARNING: RELAY_SECRET is missing or weaker than ${MIN_RELAY_SECRET_BYTES} bytes; ` +
+            'use a strong secret before exposing this relay',
+        );
+      }
       await accounts.init();
       await loadDeviceOwners();
       await new Promise((resolve, reject) => {

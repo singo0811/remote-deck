@@ -1,7 +1,8 @@
 import path from 'node:path';
+export { DEFAULT_RELAY_URL, resolveRelayUrl } from './relay-config.mjs';
+import { DEFAULT_RELAY_URL } from './relay-config.mjs';
 
 export const DEFAULT_GITHUB_REPO = 'singo0811/remote-deck';
-export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
 
 export function isSafeReleaseTag(tag) {
   return /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(tag || '').trim());

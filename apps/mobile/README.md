@@ -4,7 +4,7 @@ Capacitor 7 mobile wrapper around `apps/web/dist` for **Android** and **iOS** (`
 
 ## Web & Relay Integration
 
-- Native mobile builds automatically target `https://relay.miaosizhineng.online` by default in `apps/web/src/lib/account.js` while still allowing user-configured relay/direct hosts.
+- Native mobile builds use the shared relay configuration from `packages/shared/src/relay-config.mjs` while still allowing user-configured relay/direct hosts.
 - Service Worker registration and loopback host-agent discovery are bypassed inside Capacitor native WebViews.
 
 ## Android Release Build (Windows)

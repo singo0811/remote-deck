@@ -16,7 +16,7 @@ import { buildZipBuffer, DEFAULT_RELAY_URL } from '../packages/shared/src/index.
 import { createRelayServer } from '../packages/relay-server/src/server.mjs';
 
 test('compareSemver orders stable and prerelease versions accurately', () => {
-  assert.equal(DEFAULT_RELAY_URL, 'https://miaosizhineng.online');
+  assert.match(DEFAULT_RELAY_URL, /^https:\/\//);
   assert.equal(compareSemver('1.2.0', '1.1.1'), 1);
   assert.equal(compareSemver('v1.2.0', '1.2.0'), 0);
   assert.equal(compareSemver('1.1.9', '1.2.0'), -1);

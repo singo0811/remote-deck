@@ -161,10 +161,11 @@ function extractHttpsHost(raw: string): string {
 
 export function isTrustedUpdateHost(host: string): boolean {
   const h = host.trim().toLowerCase();
+  const defaultHost = extractHttpsHost(DEFAULT_SERVER);
   if (h.length === 0) return false;
   return (
-    h === 'miaosizhineng.online' ||
-    h.endsWith('.miaosizhineng.online') ||
+    h === defaultHost ||
+    h.endsWith(`.${defaultHost}`) ||
     h === 'github.com' ||
     h === 'api.github.com' ||
     h === 'objects.githubusercontent.com' ||
@@ -174,7 +175,8 @@ export function isTrustedUpdateHost(host: string): boolean {
 
 export function isTrustedServerHost(host: string): boolean {
   const h = host.trim().toLowerCase();
-  return h === 'miaosizhineng.online' || h.endsWith('.miaosizhineng.online');
+  const defaultHost = extractHttpsHost(DEFAULT_SERVER);
+  return h === defaultHost || h.endsWith(`.${defaultHost}`);
 }
 
 function safeHttpsUrl(raw: string | undefined, fallback: string, requireTrusted: boolean = true): string {

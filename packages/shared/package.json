@@ -9,6 +9,7 @@
     "./protocol": "./src/protocol.mjs",
     "./auth": "./src/auth.mjs",
     "./network": "./src/network.mjs",
-    "./rtc-video": "./src/rtc-video.mjs"
+    "./rtc-video": "./src/rtc-video.mjs",
+    "./relay-config": "./src/relay-config.mjs"
   }
 }

@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_RELAY_URL } from '../packages/shared/src/relay-config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -327,7 +328,7 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
     harmonyAsset: harmonyName,
     harmonySize: harmonyStat.size,
     harmonySha256,
-    defaultServer: 'https://miaosizhineng.online',
+    defaultServer: DEFAULT_RELAY_URL,
     preferHevc: true,
     defaultQuality: 'auto',
     notes: resolvedNotes,
