@@ -639,16 +639,19 @@ test('HostAgent omits pin across CORS/tunnel, fixes tunnel endpoint, isolates un
     const status = await agent.start();
     const base = `http://127.0.0.1:${status.lanPort}`;
 
-    // Cross-origin GET /api/info requires credentials and withholds ACA-Origin
+    // Legacy /api/info probing remains a minimal public host-origin check and withholds ACA-Origin
     const crossInfoRes = await fetch(`${base}/api/info`, { headers: { Origin: 'https://evil.example' } });
-    assert.equal(crossInfoRes.status, 401);
+    assert.equal(crossInfoRes.status, 200);
     assert.equal(crossInfoRes.headers.get('access-control-allow-origin'), null);
     const crossInfo = await crossInfoRes.json();
     assert.equal('deviceId' in crossInfo, false);
+    assert.equal('mac' in crossInfo, false);
+    assert.equal('lanEndpoints' in crossInfo, false);
+    assert.equal('tunnelUrl' in crossInfo, false);
 
-    // Reverse-proxy / Cloudflare Tunnel header cannot authenticate /api/info
+    // Reverse-proxy / Cloudflare Tunnel receives only the same minimal probe
     const cfInfoRes = await fetch(`${base}/api/info`, { headers: { 'cf-ray': 'abc-ray' } });
-    assert.equal(cfInfoRes.status, 401);
+    assert.equal(cfInfoRes.status, 200);
     const cfInfo = await cfInfoRes.json();
     assert.equal('deviceId' in cfInfo, false);
 
@@ -785,7 +788,7 @@ test('v1.2.13 HostAgent enforces controlToken, Host guard, HTTP PIN lockout, tsn
 
     // 2. controlToken gates local /api/info pin disclosure and /api/host/* mutations
     const noTokInfoRes = await fetch(`${base}/api/info`);
-    assert.equal(noTokInfoRes.status, 401);
+    assert.equal(noTokInfoRes.status, 200);
     const noTokInfo = await noTokInfoRes.json();
     assert.equal('deviceId' in noTokInfo, false);
 

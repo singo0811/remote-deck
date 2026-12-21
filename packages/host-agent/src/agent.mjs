@@ -1605,16 +1605,33 @@ export class HostAgent {
           res.writeHead(auth?.status || 403, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: auth?.error || 'Forbidden' }));
         };
-        if (url.pathname === '/api/health') {
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        const writePublicHostProbe = () => {
+          // v1.2.20 clients probe /api/info before they have a PIN. Keep that
+          // probe useful for identifying a host origin while withholding every
+          // device or network identifier until the request is authenticated.
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          });
           res.end(JSON.stringify({
             ok: true,
             service: 'remote-deck-host',
             hostVersion: HOST_AGENT_VERSION,
           }));
+        };
+        if (url.pathname === '/api/health') {
+          writePublicHostProbe();
           return;
         }
         if (url.pathname === '/api/info') {
+          const hasInfoCredential = Boolean(
+            String(req.headers['x-remotedeck-control-token'] || '').trim()
+              || String(req.headers['x-remotedeck-pin'] || '').trim(),
+          );
+          if (!hasInfoCredential) {
+            writePublicHostProbe();
+            return;
+          }
           const infoAuth = requireInfoAuth();
           if (!infoAuth.ok) {
             rejectInfoAuth(infoAuth);
