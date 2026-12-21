@@ -4,7 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { updateManager } from '@kit.StoreKit';
 import { DEFAULT_SERVER, formatNetworkError } from './Protocol';
 
-export const CURRENT_VERSION: string = '1.2.19';
+export const CURRENT_VERSION: string = '1.2.20';
 export const GITHUB_REPO: string = 'singo0811/remote-deck';
 
 export type AppGalleryUpdateResult = 'updated' | 'latest' | 'unsupported';

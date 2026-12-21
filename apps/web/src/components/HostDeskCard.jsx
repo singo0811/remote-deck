@@ -803,7 +803,7 @@ export function HostSettingsPanel({
                     <span className="uu-setting-icon"><SettingIcon name="service" /></span>
                     <div className="uu-setting-text">
                       <div className="settings-row-title">
-                        当前版本 v{updateState?.currentVersion || hostStatus?.uiVersion || hostStatus?.hostVersion || '1.2.19'}
+                        当前版本 v{updateState?.currentVersion || hostStatus?.uiVersion || hostStatus?.hostVersion || '1.2.20'}
                         {updateState?.activeWebVersion && updateState.activeWebVersion !== updateState.currentVersion
                           ? ` (界面 v${updateState.activeWebVersion})`
                           : ''}
