@@ -148,9 +148,15 @@ export function buildIceServers(customServers = [], turnConfig = {}) {
  * Normalize a MAC address into XX:XX:XX:XX:XX:XX format, or return '' if invalid.
  */
 export function normalizeMacAddress(mac) {
-  const hex = String(mac || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
-  if (hex.length !== 12) return '';
-  return hex.match(/.{2}/g).join(':');
+  const raw = String(mac || '').trim();
+  if (!raw) return '';
+  if (/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(raw)) {
+    return raw.replace(/-/g, ':').toUpperCase();
+  }
+  if (/^[0-9a-fA-F]{12}$/.test(raw)) {
+    return raw.toUpperCase().match(/.{2}/g).join(':');
+  }
+  return '';
 }
 
 /**

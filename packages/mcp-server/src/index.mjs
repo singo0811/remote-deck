@@ -1,8 +1,18 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { MSG } from '@remote-deck/shared';
 import { RemoteControllerClient } from './client.mjs';
 import { buildDevecocliArgs, capturePhoneScreenshotBase64, runDevecocli } from './phone.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+let MCP_VERSION = '1.0.0';
+try {
+  MCP_VERSION = JSON.parse(readFileSync(path.resolve(__dirname, '../package.json'), 'utf8')).version || MCP_VERSION;
+} catch {}
 
 function parseArgs(argv) {
   const out = {};
@@ -12,6 +22,7 @@ function parseArgs(argv) {
     else if (a === '--pin' && argv[i + 1]) out.pin = argv[++i];
     else if (a === '--device-id' && argv[i + 1]) out.deviceId = argv[++i];
     else if (a === '--mode' && argv[i + 1]) out.mode = argv[++i];
+    else if (a === '--secret' && argv[i + 1]) out.relaySecret = argv[++i];
   }
   return out;
 }
@@ -21,7 +32,8 @@ const client = new RemoteControllerClient({
   url: args.url || process.env.REMOTEDECK_URL || 'ws://127.0.0.1:9601/ws',
   pin: args.pin || process.env.REMOTEDECK_PIN || '',
   deviceId: args.deviceId || process.env.REMOTEDECK_DEVICE_ID || '',
-  mode: args.mode || process.env.REMOTEDECK_MODE || 'direct',
+  mode: args.mode || process.env.REMOTEDECK_MODE || 'auto',
+  relaySecret: args.relaySecret || process.env.REMOTEDECK_RELAY_SECRET || '',
 });
 
 const TOOLS = [
@@ -286,6 +298,9 @@ async function runTool(name, params = {}) {
               height: frame.meta.height,
               fullWidth: frame.meta.fullWidth,
               fullHeight: frame.meta.fullHeight,
+              nativeWidth: frame.meta.fullWidth || frame.meta.width,
+              nativeHeight: frame.meta.fullHeight || frame.meta.height,
+              note: 'When calling rd_mouse_* with normalized=false, pass pixel coordinates in nativeWidth x nativeHeight (fullWidth x fullHeight), or pass normalized=true (0..1).',
             }),
           },
         ],
@@ -410,7 +425,7 @@ export function startMcpStdioServer() {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'remote-deck-mcp', version: '1.0.0' },
+            serverInfo: { name: 'remote-deck-mcp', version: MCP_VERSION },
           },
         });
       } else if (method === 'tools/list') {
@@ -448,7 +463,7 @@ export function startMcpStdioServer() {
   });
 }
 
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/'))) {
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   startMcpStdioServer();
 } else if (!process.env.REMOTEDECK_MCP_NO_AUTO) {
   startMcpStdioServer();

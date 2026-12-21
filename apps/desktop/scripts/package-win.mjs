@@ -198,13 +198,22 @@ await normalizeOutTimestamps(outDir);
 // Menu shortcut and the uninstaller use.
 if (process.argv.includes('--update-local-service')) {
 try {
-  const svcConfigPath = path.join(process.env.ProgramData || 'C:\\ProgramData', 'RemoteDeck', 'svc-config.json');
-  if (existsSync(svcConfigPath)) {
+  const progData = process.env.ProgramData || 'C:\\ProgramData';
+  const svcConfigPath = [
+    path.join(progData, 'RemoteDeck', 'service', 'svc-config.json'),
+    path.join(progData, 'RemoteDeck', 'svc-config.json'),
+  ].find((p) => existsSync(p));
+  if (svcConfigPath) {
     const raw = readFileSync(svcConfigPath, 'utf8').replace(/^\uFEFF/, '');
     const svcConfig = JSON.parse(raw);
     const exePath = path.join(outDir, 'RemoteDeck.exe');
-    const installedPath = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'RemoteDeck', 'RemoteDeck.exe');
-    const desired = process.env.LOCALAPPDATA && existsSync(installedPath) ? installedPath : exePath;
+    const versionedPath = path.join(process.env.LOCALAPPDATA || '', 'Programs', `RemoteDeck-${appVersion}`, 'RemoteDeck.exe');
+    const legacyInstalledPath = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'RemoteDeck', 'RemoteDeck.exe');
+    const desired = process.env.LOCALAPPDATA && existsSync(versionedPath)
+      ? versionedPath
+      : process.env.LOCALAPPDATA && existsSync(legacyInstalledPath)
+        ? legacyInstalledPath
+        : exePath;
     if (svcConfig.appPath !== desired) {
       svcConfig.appPath = desired;
       writeFileSync(svcConfigPath, JSON.stringify(svcConfig, null, 2), 'utf8');

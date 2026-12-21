@@ -64,32 +64,59 @@ export function resolveVk(key) {
 
 export function normalizeWsUrl(inputUrl) {
   const raw = String(inputUrl || '').trim() || 'ws://127.0.0.1:9601/ws';
-  if (raw.startsWith('ws://') || raw.startsWith('wss://')) {
-    return raw.endsWith('/ws') ? raw : `${raw.replace(/\/+$/, '')}/ws`;
+  const hasScheme = /^(?:ws|wss|http|https):\/\//i.test(raw);
+  const u = new URL(hasScheme ? raw : `http://${raw}`);
+  if (u.protocol === 'http:') u.protocol = 'ws:';
+  else if (u.protocol === 'https:') u.protocol = 'wss:';
+  const cleanPath = (u.pathname || '/').replace(/\/+$/, '');
+  if (!cleanPath || cleanPath === '/') {
+    u.pathname = '/ws';
+  } else if (!cleanPath.endsWith('/ws')) {
+    u.pathname = `${cleanPath}/ws`;
+  } else {
+    u.pathname = cleanPath;
   }
-  const norm = raw.startsWith('http://') || raw.startsWith('https://') ? raw : `http://${raw}`;
-  const u = new URL(norm);
-  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
-  u.pathname = '/ws';
-  u.search = '';
   return u.toString();
 }
 
 export class RemoteControllerClient extends EventEmitter {
-  constructor({ url = 'ws://127.0.0.1:9601/ws', pin = '', deviceId = '', mode = 'direct' } = {}) {
+  constructor({ url = 'ws://127.0.0.1:9601/ws', pin = '', deviceId = '', mode = 'auto', relaySecret = '' } = {}) {
     super();
     this.url = normalizeWsUrl(url);
     this.pin = pin;
-    this.deviceId = deviceId;
-    this.mode = deviceId && mode !== 'direct' ? 'relay' : mode;
+    this.deviceId = String(deviceId || '').trim().toUpperCase();
+    this.relaySecret = String(relaySecret || '').trim();
+    this.mode = this.deviceId && mode !== 'direct' ? 'relay' : (mode === 'relay' ? 'relay' : 'direct');
     this.ws = null;
     this.authInfo = null;
     this.connectPromise = null;
+    this.pingTimer = null;
     this.reqSeq = 1;
     this.pendingFs = new Map();
     this.pendingClipboard = [];
     this.lastFrame = null;
     this.frameWaiters = [];
+  }
+
+  #startKeepalive(ws) {
+    this.#stopKeepalive();
+    this.pingTimer = setInterval(() => {
+      if (this.ws !== ws || !this.connected) {
+        this.#stopKeepalive();
+        return;
+      }
+      try {
+        ws.send(JSON.stringify({ type: MSG.PING, ts: Date.now() }));
+      } catch {}
+    }, 15_000);
+    this.pingTimer.unref?.();
+  }
+
+  #stopKeepalive() {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
   }
 
   get connected() {
@@ -107,7 +134,7 @@ export class RemoteControllerClient extends EventEmitter {
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
-      const timer = setTimeout(() => {
+      let timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           try { ws.close(); } catch {}
@@ -125,14 +152,24 @@ export class RemoteControllerClient extends EventEmitter {
       };
 
       ws.on('open', () => {
+        if (this.ws !== ws) return;
         if (this.mode === 'relay' && this.deviceId) {
-          ws.send(JSON.stringify({ type: MSG.CONTROLLER_CONNECT, deviceId: this.deviceId }));
+          ws.send(JSON.stringify({
+            type: MSG.CONTROLLER_CONNECT,
+            deviceId: this.deviceId,
+            ...(this.relaySecret ? { relaySecret: this.relaySecret } : {}),
+          }));
         }
       });
 
-      ws.on('error', (err) => fail(err));
+      ws.on('error', (err) => {
+        if (this.ws !== ws) return;
+        fail(err);
+      });
 
       ws.on('close', () => {
+        if (this.ws !== ws) return;
+        this.#stopKeepalive();
         this.ws = null;
         this.authInfo = null;
         for (const [, p] of this.pendingFs) p.reject(new Error('Connection closed'));
@@ -146,16 +183,17 @@ export class RemoteControllerClient extends EventEmitter {
       });
 
       ws.on('message', (data, isBinary) => {
+        if (this.ws !== ws) return;
         if (isBinary) {
           try {
             const env = decodeBinaryEnvelope(data);
             if (env.kind === FRAME_KIND.SCREEN) {
               const frame = { meta: env.meta || {}, jpeg: Buffer.from(env.payload) };
-              if (!frame.meta.dirty) {
+              if (frame.jpeg.length > 0 && !frame.meta.dirty) {
                 this.lastFrame = frame;
               }
               this.emit('screen', frame);
-              if (this.frameWaiters.length > 0 && !frame.meta.dirty) {
+              if (this.frameWaiters.length > 0 && frame.jpeg.length > 0 && !frame.meta.dirty) {
                 const waiters = this.frameWaiters.splice(0, this.frameWaiters.length);
                 for (const w of waiters) w.resolve(frame);
               }
@@ -182,10 +220,22 @@ export class RemoteControllerClient extends EventEmitter {
           ws.send(JSON.stringify({ type: MSG.AUTH_RESPONSE, proof }));
           return;
         }
+        if (!settled && msg.type === MSG.AUTH_PENDING) {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try { ws.close(); } catch {}
+              reject(new Error('等待被控端确认超时'));
+            }
+          }, 35_000);
+          return;
+        }
         if (!settled && msg.type === MSG.AUTH_OK) {
           settled = true;
           clearTimeout(timer);
           this.authInfo = msg;
+          this.#startKeepalive(ws);
           resolve(msg);
           return;
         }
@@ -400,6 +450,7 @@ export class RemoteControllerClient extends EventEmitter {
       let finished = false;
       let inputSent = false;
       let quietTimer = null;
+      let sendTimer = null;
       const sendInputOnce = () => {
         if (finished || inputSent) return;
         inputSent = true;
@@ -444,12 +495,18 @@ export class RemoteControllerClient extends EventEmitter {
       this.on(MSG.PTY_OPENED, onOpened);
       this.on(MSG.PTY_EXIT, onExit);
       this.on('close', done);
-      this.sendJson({ type: MSG.PTY_OPEN, id, cols: 120, rows: 30, shell: effShell });
-      const sendTimer = setTimeout(sendInputOnce, 1200);
+      try {
+        this.sendJson({ type: MSG.PTY_OPEN, id, cols: 120, rows: 30, shell: effShell });
+      } catch {
+        done();
+        return;
+      }
+      sendTimer = setTimeout(sendInputOnce, 1200);
     });
   }
 
   disconnect() {
+    this.#stopKeepalive();
     for (const [, p] of this.pendingFs) p.reject(new Error('Connection closed'));
     this.pendingFs.clear();
     for (const cb of this.pendingClipboard) cb.reject(new Error('Connection closed'));

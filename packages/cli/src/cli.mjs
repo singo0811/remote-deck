@@ -41,8 +41,11 @@ function parseCliArgs(argv) {
 
 function runDoctor(jsonMode) {
   const binDir = path.join(repoRoot, 'packages/host-agent/bin');
-  const nativeBin = path.join(binDir, process.platform === 'win32' ? 'remote-native.exe' : 'remote-native');
-  const tsnetBin = path.join(binDir, process.platform === 'win32' ? 'remote-tsnet.exe' : 'remote-tsnet');
+  const exe = (base) => path.join(binDir, process.platform === 'win32' ? `${base}.exe` : base);
+  const nativeBin = exe('remote-native');
+  const nativeRsBin = exe('remote-native-rs');
+  const stunBin = exe('remotedeck-stun');
+  const tsnetBin = exe('remote-tsnet');
   const cloudflaredCached = path.join(
     process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
     'remote-deck/bin',
@@ -58,10 +61,12 @@ function runDoctor(jsonMode) {
     detectedRenderer: detectRendererPreference(),
     binaries: {
       nativeHelper: existsSync(nativeBin),
+      nativeRustHelper: existsSync(nativeRsBin),
+      stunProber: existsSync(stunBin),
       tsnetHelper: existsSync(tsnetBin),
       cloudflared:
         existsSync(cloudflaredCached) ||
-        existsSync(path.join(binDir, process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')),
+        existsSync(exe('cloudflared')),
     },
     endpoints: endpoints.map((e) => ({ iface: e.iface, ip: e.ip, family: e.family, kind: e.kind, virtual: e.virtual })),
   };
@@ -71,8 +76,9 @@ function runDoctor(jsonMode) {
     console.log('RemoteDeck CLI Doctor');
     console.log(`  Node: ${report.nodeVersion} (${report.platform}/${report.arch})`);
     console.log(`  Terminal: ${report.terminalSize.cols}x${report.terminalSize.rows} (renderer: ${report.detectedRenderer})`);
-    console.log(`  Native Helper: ${report.binaries.nativeHelper ? 'OK' : 'MISSING'}`);
-    console.log(`  Tailscale (tsnet): ${report.binaries.tsnetHelper ? 'OK' : 'MISSING'}`);
+    console.log(`  Native Helper (Rust): ${report.binaries.nativeRustHelper ? 'OK' : 'MISSING'}`);
+    console.log(`  Native Helper (Go): ${report.binaries.nativeHelper ? 'OK' : 'MISSING'}`);
+    console.log(`  STUN Prober: ${report.binaries.stunProber ? 'OK' : 'MISSING'}`);
     console.log(`  Cloudflared: ${report.binaries.cloudflared ? 'OK' : 'MISSING'}`);
     console.log('  Local Endpoints:');
     for (const ep of report.endpoints) {
@@ -141,7 +147,12 @@ async function runCliConnect(opts) {
   if (!pin) {
     pin = await promptPinHidden();
   }
-  const isAddr = opts.target.includes('.') || opts.target.includes(':') || opts.target.startsWith('http') || opts.target.startsWith('ws');
+  const isAddr =
+    /^localhost(?:$|[:/])/i.test(opts.target) ||
+    opts.target.includes('.') ||
+    opts.target.includes(':') ||
+    opts.target.startsWith('http') ||
+    opts.target.startsWith('ws');
   const client = new RemoteControllerClient({
     url: isAddr ? opts.target : (opts.relay || DEFAULT_RELAY_URL),
     deviceId: isAddr ? '' : opts.target.toUpperCase(),
@@ -240,15 +251,19 @@ async function runCliConnect(opts) {
         return;
       }
 
-      if (s === '\r' || s === '\n') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x0d });
-      else if (s === '\x7f' || s === '\b') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x08 });
-      else if (s === '\x1b') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x1b });
-      else if (s === '\t') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x09 });
-      else if (s === '\x1b[A') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x26 });
-      else if (s === '\x1b[B') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x28 });
-      else if (s === '\x1b[D') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x25 });
-      else if (s === '\x1b[C') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x27 });
-      else client.sendJson({ type: MSG.INPUT_TEXT, text: s });
+      try {
+        if (s === '\r' || s === '\n') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x0d });
+        else if (s === '\x7f' || s === '\b') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x08 });
+        else if (s === '\x1b') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x1b });
+        else if (s === '\t') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x09 });
+        else if (s === '\x1b[A') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x26 });
+        else if (s === '\x1b[B') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x28 });
+        else if (s === '\x1b[D') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x25 });
+        else if (s === '\x1b[C') client.sendJson({ type: MSG.INPUT_KEY, action: 'tap', vk: 0x27 });
+        else client.sendJson({ type: MSG.INPUT_TEXT, text: s });
+      } catch {
+        cleanup();
+      }
     });
   }
 

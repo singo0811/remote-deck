@@ -31,7 +31,9 @@ export function resolveDevecocliRunner() {
     if (process.env.APPDATA) {
       candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deveco', 'deveco-cli', 'dist', 'cli.js'));
     }
-    candidates.push('D:\\Tools\\npm-global\\node_modules\\@deveco\\deveco-cli\\dist\\cli.js');
+    if (process.env.NPM_CONFIG_PREFIX) {
+      candidates.push(path.join(process.env.NPM_CONFIG_PREFIX, 'node_modules', '@deveco', 'deveco-cli', 'dist', 'cli.js'));
+    }
   }
   for (const file of candidates) {
     if (file && existsSync(file)) {
@@ -125,6 +127,9 @@ export function buildDevecocliArgs(action, params = {}) {
     case 'text': {
       if (typeof params.text !== 'string' || params.text.length === 0) {
         throw new Error('text must be a non-empty string');
+      }
+      if (/[\r\n\0]/.test(params.text) || params.text.startsWith('-')) {
+        throw new Error('Invalid text parameter');
       }
       const args = ['ui', 'text', params.text];
       if (params.id) {

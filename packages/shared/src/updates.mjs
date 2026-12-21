@@ -27,17 +27,26 @@ function sanitizeAsset(asset) {
 }
 
 function normalizeVersionParts(ver) {
-  const clean = String(ver || '').trim().replace(/^v/i, '');
-  if (!clean) return null;
-  const [core, pre = ''] = clean.split('-', 2);
-  const segs = core.split('.').map((s) => Number.parseInt(s, 10));
-  if (segs.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  const raw = String(ver || '').trim().replace(/^v/i, '');
+  if (!raw) return null;
+  const withoutBuild = raw.split('+', 1)[0];
+  const dashIdx = withoutBuild.indexOf('-');
+  const core = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
+  const pre = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1) : '';
+  const rawSegs = core.split('.');
+  if (rawSegs.length === 0 || rawSegs.length > 3 || rawSegs.some((s) => !/^\d+$/.test(s))) {
+    return null;
+  }
+  const segs = rawSegs.map((s) => Number.parseInt(s, 10));
   while (segs.length < 3) segs.push(0);
-  return { major: segs[0], minor: segs[1], patch: segs[2], pre };
+  const preIds = pre ? pre.split('.') : [];
+  if (preIds.some((id) => id.length === 0)) return null;
+  return { major: segs[0], minor: segs[1], patch: segs[2], pre, preIds };
 }
 
 /**
- * Compare two semver strings (`1.2.0`, `v1.1.1`). Returns 1 if a > b, -1 if a < b, 0 if equal.
+ * Compare two semver strings (`1.2.0`, `v1.1.1`, `1.2.0-rc.10`) per SemVer 2.0.0 §11.
+ * Returns 1 if a > b, -1 if a < b, 0 if equal.
  */
 export function compareSemver(a, b) {
   const pa = normalizeVersionParts(a);
@@ -51,7 +60,27 @@ export function compareSemver(a, b) {
   if (pa.pre === pb.pre) return 0;
   if (!pa.pre) return 1;
   if (!pb.pre) return -1;
-  return pa.pre > pb.pre ? 1 : -1;
+  const len = Math.max(pa.preIds.length, pb.preIds.length);
+  for (let i = 0; i < len; i += 1) {
+    const idA = pa.preIds[i];
+    const idB = pb.preIds[i];
+    if (idA === undefined) return -1;
+    if (idB === undefined) return 1;
+    if (idA === idB) continue;
+    const numA = /^\d+$/.test(idA);
+    const numB = /^\d+$/.test(idB);
+    if (numA && numB) {
+      const nA = Number.parseInt(idA, 10);
+      const nB = Number.parseInt(idB, 10);
+      if (nA !== nB) return nA > nB ? 1 : -1;
+    } else if (numA !== numB) {
+      // SemVer §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+      return numA ? -1 : 1;
+    } else {
+      return idA > idB ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -165,6 +194,7 @@ export function pickReleaseFromHotManifest(
   const version = String(hotManifest.version || hotManifest.tag || '').trim().replace(/^v/i, '');
   if (!version) return null;
   const tag = String(hotManifest.tag || `v${version}`).trim();
+  if (!isSafeReleaseTag(tag)) return null;
   const base = String(releaseBaseUrl || 'https://github.com').replace(/\/+$/, '');
   const dlBase = `${base}/${repo}/releases/download/${tag}`;
 

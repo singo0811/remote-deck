@@ -170,6 +170,17 @@ async function bumpVersions(nextVersion) {
     await fs.writeFile(pbxprojPath, updatedPbx, 'utf8');
     console.log(`Updated apps/mobile/ios/App/App.xcodeproj/project.pbxproj -> ${nextVersion} (${mobileCode})`);
   }
+
+  const cargoTomlPath = path.join(repoRoot, 'Cargo.toml');
+  if (existsSync(cargoTomlPath)) {
+    const cargoRaw = await fs.readFile(cargoTomlPath, 'utf8');
+    const updatedCargo = cargoRaw.replace(
+      /(\[workspace\.package\][\s\S]*?\bversion\s*=\s*")[^"]+(")/,
+      `$1${nextVersion}$2`,
+    );
+    await fs.writeFile(cargoTomlPath, updatedCargo, 'utf8');
+    console.log(`Updated Cargo.toml workspace.package.version -> ${nextVersion}`);
+  }
 }
 
 async function sha256File(filePath) {
@@ -196,6 +207,9 @@ async function buildArtifacts(version, { allowUnsignedHap = false, minNative = '
 
   runCmd('npm', ['run', 'build:native']);
   runCmd('npm', ['run', 'build']);
+  if (existsSync(path.join(repoRoot, 'apps/mobile/package.json'))) {
+    runCmd('npm', ['--prefix', 'apps/mobile', 'run', 'sync']);
+  }
 
   const defaultWinDir = path.join(repoRoot, 'dist/RemoteDeck-win32-x64');
   let portableDir = defaultWinDir;

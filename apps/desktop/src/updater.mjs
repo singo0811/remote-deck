@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import {
   DEFAULT_GITHUB_REPO,
   compareSemver,
@@ -85,7 +88,7 @@ Get-Process -Name 'RemoteDeck' -ErrorAction SilentlyContinue | ForEach-Object {
     }
   } catch {}
 }
-Get-Process -Name 'remote-native' -ErrorAction SilentlyContinue | ForEach-Object {
+Get-Process -Name 'remote-native','remote-native-rs','remotedeck-stun' -ErrorAction SilentlyContinue | ForEach-Object {
   try {
     $p = $_.Path
     if (-not $p -or -not $p.StartsWith($dest, [StringComparison]::OrdinalIgnoreCase)) {
@@ -228,6 +231,7 @@ export function createDesktopUpdater(options = {}) {
   const downloadMaxRetries = Math.max(1, Number(options.downloadMaxRetries || 8));
   const downloadRetryDelayMs = Math.max(0, Number(options.downloadRetryDelayMs ?? 1500));
   const onStateChange = options.onStateChange;
+  const canHotUpdate = typeof options.canHotUpdate === 'function' ? options.canHotUpdate : () => true;
   const onHotWebApplied = options.onHotWebApplied;
   const onReloadForHotUpdate = options.onReloadForHotUpdate;
   const onBeforeQuitForUpdate = options.onBeforeQuitForUpdate;
@@ -449,7 +453,8 @@ export function createDesktopUpdater(options = {}) {
         const newer = compareSemver(picked.version, effectiveCurrent) > 0;
         const hotManifest = picked.hotManifest || null;
         const hotEligible = Boolean(
-          picked.webHot?.url &&
+          canHotUpdate() &&
+            picked.webHot?.url &&
             hotManifest?.minNativeVersion &&
             compareSemver(currentVersion, String(hotManifest.minNativeVersion)) >= 0,
         );
@@ -897,7 +902,7 @@ export function createDesktopUpdater(options = {}) {
           const hotTargetDir = path.join(hotWebRoot, `v${safeVer}`);
           await fs.rm(hotTargetDir, { recursive: true, force: true }).catch(() => {});
           await fs.mkdir(hotTargetDir, { recursive: true });
-          execFileSync(
+          await execFileAsync(
             'powershell.exe',
             [
               '-NoProfile',
@@ -910,7 +915,14 @@ export function createDesktopUpdater(options = {}) {
             { windowsHide: true, timeout: 60000 },
           );
           if (!existsSync(path.join(hotTargetDir, 'index.html')) || !existsSync(path.join(hotTargetDir, 'app.js'))) {
+            await fs.rm(hotTargetDir, { recursive: true, force: true }).catch(() => {});
             throw new Error('热更新包缺少必要的静态资源文件');
+          }
+          try {
+            await onHotWebApplied?.({ dir: hotTargetDir, version: state.latestVersion });
+          } catch (applyErr) {
+            await fs.rm(hotTargetDir, { recursive: true, force: true }).catch(() => {});
+            throw applyErr;
           }
           await fs.writeFile(
             path.join(hotWebRoot, 'active.json'),
@@ -926,7 +938,6 @@ export function createDesktopUpdater(options = {}) {
             ),
             'utf8',
           );
-          await onHotWebApplied?.({ dir: hotTargetDir, version: state.latestVersion });
           await fs.rm(zipPath, { force: true }).catch(() => {});
           setState({
             status: 'hot-ready',
@@ -1027,7 +1038,7 @@ export function createDesktopUpdater(options = {}) {
     try {
       await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
       await fs.mkdir(stageDir, { recursive: true });
-      execFileSync(
+      await execFileAsync(
         'powershell.exe',
         [
           '-NoProfile',

@@ -6,7 +6,10 @@ import fs from 'node:fs/promises';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { HostAgent, FileService } from '@remote-deck/host-agent';
+
+const execFileAsync = promisify(execFile);
 import { sendWakeOnLan, compareSemver, DEFAULT_RELAY_URL } from '@remote-deck/shared';
 import { buildAppIconPng } from './tray-icon.mjs';
 import { DEFAULT_GITHUB_REPO, createDesktopUpdater } from './updater.mjs';
@@ -137,6 +140,25 @@ async function triggerGpuFallbackRelaunch(reason) {
   app.exit(0);
 }
 
+async function restoreHardwareGpuRelaunch() {
+  try {
+    await fs.rm(gpuFallbackPath, { force: true });
+  } catch {}
+  writeDesktopLog('[gpu-fallback] restoring hardware acceleration and relaunching');
+  isQuitting = true;
+  quitFinalizing = true;
+  stopReusedStatusPolling();
+  syncPowerSaveBlocker(0);
+  const owned = agent;
+  agent = null;
+  if (owned) {
+    await owned.stop().catch(() => {});
+  }
+  const nextArgs = process.argv.slice(1).filter((a) => a !== '--disable-gpu');
+  app.relaunch({ args: nextArgs });
+  app.exit(0);
+}
+
 if (isHeadlessInstance || isSmokeTest) {
   try {
     const isolatedSessionDir = path.join(
@@ -148,12 +170,16 @@ if (isHeadlessInstance || isSmokeTest) {
   } catch {}
 }
 
-let gpuCrashCount = 0;
+const gpuCrashTimes = [];
 app.on('child-process-gone', (_ev, details) => {
   writeDesktopLog(`[child-process-gone] type=${details?.type} reason=${details?.reason} exitCode=${details?.exitCode}`);
   if (details?.type === 'GPU' && details?.reason !== 'clean-exit') {
-    gpuCrashCount += 1;
-    if (!gpuDisabledMode && !isSmokeTest && !isHeadlessInstance && gpuCrashCount >= 2 && !gpuFallbackTriggered) {
+    const now = Date.now();
+    gpuCrashTimes.push(now);
+    while (gpuCrashTimes.length > 0 && now - gpuCrashTimes[0] > 120_000) {
+      gpuCrashTimes.shift();
+    }
+    if (!gpuDisabledMode && !isSmokeTest && !isHeadlessInstance && gpuCrashTimes.length >= 2 && !gpuFallbackTriggered) {
       gpuFallbackTriggered = true;
       void triggerGpuFallbackRelaunch(`child-gpu:${details.reason || 'unknown'}`);
     }
@@ -432,14 +458,20 @@ async function canWriteDir(dirPath) {
   }
 }
 
+let cachedElevated = null;
 function isProcessElevated() {
-  if (process.platform !== 'win32') return typeof process.getuid === 'function' && process.getuid() === 0;
+  if (cachedElevated !== null) return cachedElevated;
+  if (process.platform !== 'win32') {
+    cachedElevated = typeof process.getuid === 'function' && process.getuid() === 0;
+    return cachedElevated;
+  }
   try {
     execFileSync('net', ['session'], { stdio: 'ignore', windowsHide: true });
-    return true;
+    cachedElevated = true;
   } catch {
-    return false;
+    cachedElevated = false;
   }
+  return cachedElevated;
 }
 
 function resolveSvcExe() {
@@ -463,7 +495,7 @@ async function runElevatedBat(commands) {
   await fs.writeFile(batPath, content, 'utf8');
   try {
     const escaped = batPath.replace(/'/g, "''");
-    execFileSync(
+    await execFileAsync(
       'powershell.exe',
       [
         '-NoProfile',
@@ -473,7 +505,7 @@ async function runElevatedBat(commands) {
         '-Command',
         `$p = Start-Process -FilePath '${escaped}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) { exit 1 }; exit $p.ExitCode`,
       ],
-      { stdio: 'ignore', windowsHide: true },
+      { windowsHide: true, timeout: 180_000 },
     );
   } catch (err) {
     let detail = '';
@@ -487,12 +519,12 @@ async function runElevatedBat(commands) {
   }
 }
 
-function taskExists(name) {
+async function taskExists(name) {
   try {
-    execFileSync('schtasks', ['/Query', '/TN', name], {
+    await execFileAsync('schtasks', ['/Query', '/TN', name], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      timeout: 8000,
     });
     return true;
   } catch (err) {
@@ -530,14 +562,14 @@ async function probeLocalHost(port) {
 // the single owner of the host, so these would only fight it for the LAN port.
 async function clearLogonAutostart() {
   try {
-    execFileSync('schtasks', ['/Delete', '/TN', AUTOSTART_TASK, '/F'], {
-      stdio: 'ignore',
+    await execFileAsync('schtasks', ['/Delete', '/TN', AUTOSTART_TASK, '/F'], {
       windowsHide: true,
+      timeout: 8000,
     });
   } catch {}
   // The task may have been registered with RunLevel=HighestAvailable, which a
   // non-elevated process cannot delete; retry through the UAC helper.
-  if (taskExists(AUTOSTART_TASK)) {
+  if (await taskExists(AUTOSTART_TASK)) {
     try {
       await runElevatedBat([`schtasks /Delete /TN "${AUTOSTART_TASK}" /F`]);
     } catch (err) {
@@ -549,13 +581,14 @@ async function clearLogonAutostart() {
   } catch {}
 }
 
-function svcProcessRunning() {
+async function svcProcessRunning() {
   try {
-    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq remote-deck-svc.exe'], {
+    const { stdout } = await execFileAsync('tasklist', ['/FI', 'IMAGENAME eq remote-deck-svc.exe'], {
       encoding: 'utf8',
       windowsHide: true,
+      timeout: 8000,
     });
-    return /remote-deck-svc\.exe/i.test(out);
+    return /remote-deck-svc\.exe/i.test(String(stdout || ''));
   } catch {
     return false;
   }
@@ -625,7 +658,7 @@ function bootTaskXml(svcExe, args) {
  * The app runs with highest available privileges, so it can install the rules
  * itself instead of leaving users to discover netsh.
  */
-function ensureLanFirewallRules() {
+async function ensureLanFirewallRules() {
   if (process.platform !== 'win32') return;
   const rules = [
     { name: 'RemoteDeck Host (TCP 9601)', protocol: 'TCP', port: 9601 },
@@ -633,17 +666,17 @@ function ensureLanFirewallRules() {
   ];
   for (const rule of rules) {
     try {
-      const existing = execFileSync('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${rule.name}`], {
+      const { stdout } = await execFileAsync('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${rule.name}`], {
         encoding: 'utf8',
         windowsHide: true,
         timeout: 8000,
       });
-      if (/RemoteDeck/i.test(existing)) continue;
+      if (/RemoteDeck/i.test(String(stdout || ''))) continue;
     } catch {
       // Not present (or netsh could not read it) — fall through and try to add.
     }
     try {
-      execFileSync(
+      await execFileAsync(
         'netsh',
         [
           'advfirewall', 'firewall', 'add', 'rule',
@@ -926,9 +959,16 @@ function syncSessionPill(status) {
       if (sessionPillWindow && !sessionPillWindow.isDestroyed()) {
         sessionPillWindow.webContents.send('rd:host-status', currentStatus());
         sendPillState({ peek: true });
+        if (!pillHiddenForSession && pillLastActiveCount > 0 && !sessionPillWindow.isVisible()) {
+          if (!pillDragging) {
+            applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
+          }
+          sessionPillWindow.showInactive();
+        }
       }
     });
     void sessionPillWindow.loadFile(path.join(__dirname, 'session-pill.html'));
+    return;
   } else {
     sessionPillWindow.webContents.send('rd:host-status', status);
     if (!pillDragging && becameActive) {
@@ -937,7 +977,7 @@ function syncSessionPill(status) {
     }
   }
 
-  if (sessionPillWindow && !sessionPillWindow.isDestroyed() && !sessionPillWindow.isVisible()) {
+  if (sessionPillWindow && !sessionPillWindow.isDestroyed() && !sessionPillWindow.isVisible() && !sessionPillWindow.webContents.isLoading()) {
     if (!pillDragging) {
       applySessionPillBounds({ expanded: pillExpanded, preferWindowDisplay: true });
       sendPillState({ peek: becameActive || pillExpanded });
@@ -1069,6 +1109,14 @@ function refreshTrayMenu(status) {
     },
     { type: 'separator' },
     updateMenuItem,
+    ...(gpuDisabledMode
+      ? [
+          {
+            label: '恢复硬件加速并重启',
+            click: () => void restoreHardwareGpuRelaunch(),
+          },
+        ]
+      : []),
     {
       label: '退出',
       click: () => {
@@ -1139,7 +1187,7 @@ async function ensureSharedIdentity(userData) {
 }
 
 async function startHostAgent() {
-  ensureLanFirewallRules();
+  void ensureLanFirewallRules().catch(() => {});
   const userData = app.getPath('userData');
   // Identity must be shared: the SYSTEM-session watchdog and the normal desktop
   // app are different accounts, otherwise the device ID / PIN would differ.
@@ -1194,7 +1242,11 @@ async function startHostAgent() {
       },
       onApproveSession: async ({ channel }) => {
         if (isSmokeTest) return true;
-        const win = !isHeadlessInstance && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+        if (isHeadlessInstance) {
+          writeDesktopLog('[approval] rejecting incoming connection: headless/SYSTEM session cannot display interactive approval dialog');
+          return false;
+        }
+        const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
         if (win) showMainWindow();
         const boxOpts = {
           type: 'question',
@@ -1329,35 +1381,48 @@ function registerIpc() {
   ipcMain.handle('rd:set-permissions', async (_ev, perms) => {
     if (!agent && reusedHostStatus) {
       const res = await callReusedHost('permissions', { permissions: perms });
-      const next = res?.permissions || perms;
+      if (res?.ok === false) {
+        return desktopSettings.permissions;
+      }
+      const next = { ...desktopSettings.permissions, ...(res?.permissions || perms) };
       desktopSettings.permissions = next;
       await saveSettings();
       return next;
     }
     const next = agent?.setPermissions(perms);
-    desktopSettings.permissions = next;
-    await saveSettings();
-    return next;
+    if (next) {
+      desktopSettings.permissions = { ...desktopSettings.permissions, ...next };
+      await saveSettings();
+    }
+    return next || desktopSettings.permissions;
   });
   ipcMain.handle('rd:set-quick-tunnel', async (_ev, enabled) => {
-    desktopSettings.quickTunnel = Boolean(enabled);
+    const nextEnabled = Boolean(enabled);
     if (!agent && reusedHostStatus) {
-      await callReusedHost('tunnel', { enabled: desktopSettings.quickTunnel });
+      const res = await callReusedHost('tunnel', { enabled: nextEnabled });
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.quickTunnel = nextEnabled;
     } else {
+      desktopSettings.quickTunnel = nextEnabled;
       agent?.setQuickTunnel(desktopSettings.quickTunnel);
     }
     await saveSettings();
     return currentStatus();
   });
   ipcMain.handle('rd:set-relay-config', async (_ev, cfg) => {
-    desktopSettings.relayUrl = String(cfg?.relayUrl || '').trim() || DEFAULT_RELAY_URL;
-    desktopSettings.relaySecret = String(cfg?.relaySecret || '').trim();
+    const nextRelayUrl = String(cfg?.relayUrl || '').trim() || DEFAULT_RELAY_URL;
+    const nextRelaySecret = String(cfg?.relaySecret || '').trim();
     if (!agent && reusedHostStatus) {
-      await callReusedHost('relay', {
-        relayUrl: desktopSettings.relayUrl,
-        relaySecret: desktopSettings.relaySecret,
+      const res = await callReusedHost('relay', {
+        relayUrl: nextRelayUrl,
+        relaySecret: nextRelaySecret,
       });
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.relayUrl = nextRelayUrl;
+      desktopSettings.relaySecret = nextRelaySecret;
     } else {
+      desktopSettings.relayUrl = nextRelayUrl;
+      desktopSettings.relaySecret = nextRelaySecret;
       agent?.setRelayConfig({
         relayUrl: desktopSettings.relayUrl,
         relaySecret: desktopSettings.relaySecret,
@@ -1371,18 +1436,19 @@ function registerIpc() {
     relaySecret: desktopSettings.relaySecret || '',
   }));
   ipcMain.handle('rd:set-tsnet-config', async (_ev, cfg) => {
-    if (typeof cfg?.enabled === 'boolean') {
-      desktopSettings.tsnetEnabled = cfg.enabled;
-    }
-    if (typeof cfg?.authKey === 'string') {
-      desktopSettings.tsnetAuthKey = cfg.authKey.trim();
-    }
+    const nextEnabled = typeof cfg?.enabled === 'boolean' ? cfg.enabled : desktopSettings.tsnetEnabled;
+    const nextAuthKey = typeof cfg?.authKey === 'string' ? cfg.authKey.trim() : desktopSettings.tsnetAuthKey;
     if (!agent && reusedHostStatus) {
-      await callReusedHost('tsnet', {
-        enabled: desktopSettings.tsnetEnabled,
-        authKey: desktopSettings.tsnetAuthKey,
+      const res = await callReusedHost('tsnet', {
+        enabled: nextEnabled,
+        authKey: nextAuthKey,
       });
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.tsnetEnabled = nextEnabled;
+      desktopSettings.tsnetAuthKey = nextAuthKey;
     } else {
+      desktopSettings.tsnetEnabled = nextEnabled;
+      desktopSettings.tsnetAuthKey = nextAuthKey;
       agent?.setTsnetConfig({
         enabled: desktopSettings.tsnetEnabled,
         authKey: desktopSettings.tsnetAuthKey,
@@ -1392,11 +1458,14 @@ function registerIpc() {
     return currentStatus();
   });
   ipcMain.handle('rd:logout-tsnet', async () => {
-    desktopSettings.tsnetEnabled = false;
-    desktopSettings.tsnetAuthKey = '';
     if (!agent && reusedHostStatus) {
-      await callReusedHost('tsnet-logout', {});
+      const res = await callReusedHost('tsnet-logout', {});
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.tsnetEnabled = false;
+      desktopSettings.tsnetAuthKey = '';
     } else {
+      desktopSettings.tsnetEnabled = false;
+      desktopSettings.tsnetAuthKey = '';
       agent?.logoutTsnet();
     }
     await saveSettings();
@@ -1404,7 +1473,8 @@ function registerIpc() {
   });
   ipcMain.handle('rd:set-security', async (_ev, sec) => {
     if (!agent && reusedHostStatus) {
-      await callReusedHost('security', sec || {});
+      const res = await callReusedHost('security', sec || {});
+      if (res?.ok === false) return currentStatus();
       if (typeof sec?.requireApproval === 'boolean') desktopSettings.requireApproval = sec.requireApproval;
       if (typeof sec?.autoRotatePin === 'boolean') desktopSettings.autoRotatePin = sec.autoRotatePin;
       await saveSettings();
@@ -1417,23 +1487,24 @@ function registerIpc() {
     return currentStatus();
   });
   ipcMain.handle('rd:set-permanent-password', async (_ev, payload) => {
-    const nextPw = payload?.password;
-    const nextMode = payload?.mode;
-    if (nextPw !== undefined) {
-      desktopSettings.permanentPin = String(nextPw || '').trim();
-    }
-    if (nextMode && ['both', 'temp', 'permanent'].includes(nextMode)) {
-      desktopSettings.passwordMode = nextMode;
-    }
-    if (desktopSettings.passwordMode === 'permanent' && !desktopSettings.permanentPin) {
-      desktopSettings.passwordMode = 'both';
+    const nextPw = payload?.password !== undefined ? String(payload.password || '').trim() : desktopSettings.permanentPin;
+    let nextMode = payload?.mode && ['both', 'temp', 'permanent'].includes(payload.mode)
+      ? payload.mode
+      : desktopSettings.passwordMode;
+    if (nextMode === 'permanent' && !nextPw) {
+      nextMode = 'both';
     }
     if (!agent && reusedHostStatus) {
-      await callReusedHost('security', {
-        permanentPassword: desktopSettings.permanentPin,
-        passwordMode: desktopSettings.passwordMode,
+      const res = await callReusedHost('security', {
+        permanentPassword: nextPw,
+        passwordMode: nextMode,
       });
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.permanentPin = nextPw;
+      desktopSettings.passwordMode = nextMode;
     } else {
+      desktopSettings.permanentPin = nextPw;
+      desktopSettings.passwordMode = nextMode;
       await agent?.setPermanentPassword(desktopSettings.permanentPin, desktopSettings.passwordMode);
     }
     await saveSettings();
@@ -1442,10 +1513,12 @@ function registerIpc() {
   ipcMain.handle('rd:set-device-name', async (_ev, name) => {
     const clean = String(name || '').trim().slice(0, 64);
     if (!clean) return currentStatus();
-    desktopSettings.deviceName = clean;
     if (!agent && reusedHostStatus) {
-      await callReusedHost('security', { deviceName: clean });
+      const res = await callReusedHost('security', { deviceName: clean });
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.deviceName = clean;
     } else {
+      desktopSettings.deviceName = clean;
       await agent?.setDeviceName(clean);
     }
     await saveSettings();
@@ -1649,33 +1722,48 @@ function registerIpc() {
   });
   ipcMain.handle('rd:relaunch-admin', async () => {
     if (process.platform !== 'win32') return false;
+    const exe = process.execPath.replace(/'/g, "''");
+    const extraArgv = app.isPackaged ? [] : process.argv.slice(1);
+    const args = extraArgv.length > 0
+      ? ` -ArgumentList '${extraArgv.map((a) => a.replace(/'/g, "''")).join("','")}'`
+      : '';
+    // Release single-instance lock before prompting UAC so the elevated child can take over,
+    // while keeping our current agent alive until UAC actually succeeds.
+    app.releaseSingleInstanceLock();
     try {
-      const exe = process.execPath.replace(/'/g, "''");
-      const args = app.isPackaged
-        ? ''
-        : ` -ArgumentList '${process.argv.slice(1).map((a) => a.replace(/'/g, "''")).join("','")}'`;
-      isQuitting = true;
-      await agent?.stop().catch(() => {});
-      spawn(
+      await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', `Start-Process -FilePath '${exe}'${args} -Verb RunAs`],
-        { detached: true, stdio: 'ignore', windowsHide: true },
-      ).unref();
-      app.quit();
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          `$p = Start-Process -FilePath '${exe}'${args} -Verb RunAs -PassThru; if ($null -eq $p) { exit 1 }`,
+        ],
+        { windowsHide: true, timeout: 60_000 },
+      );
+      await stopOwnedAgentAndQuit(true);
       return true;
     } catch {
+      app.requestSingleInstanceLock();
       return false;
     }
   });
   ipcMain.handle('rd:set-tunnel-config', async (_ev, cfg) => {
-    desktopSettings.tunnelToken = String(cfg?.token || '').trim();
-    desktopSettings.tunnelHostname = String(cfg?.hostname || '').trim();
+    const nextToken = String(cfg?.token || '').trim();
+    const nextHostname = String(cfg?.hostname || '').trim();
     if (!agent && reusedHostStatus) {
-      await callReusedHost('tunnel-config', {
-        token: desktopSettings.tunnelToken,
-        hostname: desktopSettings.tunnelHostname,
+      const res = await callReusedHost('tunnel-config', {
+        token: nextToken,
+        hostname: nextHostname,
       });
+      if (res?.ok === false) return currentStatus();
+      desktopSettings.tunnelToken = nextToken;
+      desktopSettings.tunnelHostname = nextHostname;
     } else {
+      desktopSettings.tunnelToken = nextToken;
+      desktopSettings.tunnelHostname = nextHostname;
       agent?.setTunnelConfig({
         token: desktopSettings.tunnelToken,
         hostname: desktopSettings.tunnelHostname,
@@ -1689,9 +1777,9 @@ function registerIpc() {
     hostname: desktopSettings.tunnelHostname || '',
     named: Boolean(desktopSettings.tunnelToken),
   }));
-  ipcMain.handle('rd:get-admin-autostart', () => {
+  ipcMain.handle('rd:get-admin-autostart', async () => {
     if (process.platform !== 'win32') return false;
-    return taskExists(AUTOSTART_TASK);
+    return await taskExists(AUTOSTART_TASK);
   });
   ipcMain.handle('rd:set-admin-autostart', async (_ev, enabled) => {
     if (process.platform !== 'win32') return false;
@@ -1702,9 +1790,9 @@ function registerIpc() {
         const xmlPath = await writeAutostartTaskXml(process.execPath);
         try {
           try {
-            execFileSync('schtasks', ['/Create', '/TN', AUTOSTART_TASK, '/XML', xmlPath, '/F'], {
-              stdio: 'ignore',
+            await execFileAsync('schtasks', ['/Create', '/TN', AUTOSTART_TASK, '/XML', xmlPath, '/F'], {
               windowsHide: true,
+              timeout: 15_000,
             });
           } catch {
             await runElevatedBat([
@@ -1716,14 +1804,17 @@ function registerIpc() {
         }
       } else {
         try {
-          execFileSync('schtasks', ['/Delete', '/TN', AUTOSTART_TASK, '/F'], { stdio: 'ignore', windowsHide: true });
+          await execFileAsync('schtasks', ['/Delete', '/TN', AUTOSTART_TASK, '/F'], {
+            windowsHide: true,
+            timeout: 15_000,
+          });
         } catch {
           await runElevatedBat([
             `schtasks /Delete /TN "${AUTOSTART_TASK}" /F`,
           ]);
         }
       }
-      return taskExists(AUTOSTART_TASK);
+      return await taskExists(AUTOSTART_TASK);
     } catch {
       return false;
     }
@@ -1739,10 +1830,10 @@ function registerIpc() {
         break;
       } catch {}
     }
-    const running = svcProcessRunning();
+    const [running, hasBootTask] = await Promise.all([svcProcessRunning(), taskExists(BOOT_TASK)]);
     return {
       supported: true,
-      installed: taskExists(BOOT_TASK) || running,
+      installed: hasBootTask || running,
       running,
       mode,
       elevated: Boolean(currentStatus()?.elevated),
@@ -1848,7 +1939,7 @@ function registerIpc() {
           }
           await fs.writeFile(batPath, `${lines.join('\r\n')}\r\n`, 'utf8');
           try {
-            execFileSync('cmd.exe', ['/c', batPath], { encoding: 'utf8', windowsHide: true });
+            await execFileAsync('cmd.exe', ['/c', batPath], { encoding: 'utf8', windowsHide: true, timeout: 180_000 });
           } finally {
             await fs.rm(batPath, { force: true }).catch(() => {});
           }
@@ -1859,7 +1950,7 @@ function registerIpc() {
         await fs.rm(xmlPath, { force: true }).catch(() => {});
         await fs.rm(tempCfgPath, { force: true }).catch(() => {});
       }
-      if (!taskExists(BOOT_TASK)) {
+      if (!(await taskExists(BOOT_TASK))) {
         return { ok: false, error: '计划任务未创建（可能未授予管理员权限）' };
       }
       // The boot service is now the single owner of the host; remove the logon
@@ -1888,7 +1979,7 @@ function registerIpc() {
       ];
       if (isProcessElevated()) {
         for (const c of restoreCmds) {
-          try { execFileSync('cmd.exe', ['/c', c], { stdio: 'ignore', windowsHide: true }); } catch {}
+          try { await execFileAsync('cmd.exe', ['/c', c], { windowsHide: true, timeout: 30_000 }); } catch {}
         }
       } else {
         await runElevatedBat(restoreCmds);
@@ -1960,13 +2051,20 @@ if (gotLock) {
       if (!r) return DEFAULT_RELAY_URL;
       return r.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws$/i, '');
     },
+    canHotUpdate: () => Boolean(agent) || !reusedHostStatus,
     onStateChange: (st) => broadcastUpdateState(st),
     onHotWebApplied: async ({ dir }) => {
-      webDistDir = dir;
       if (agent) {
         agent.setWebDistDir(dir);
+        webDistDir = dir;
       } else if (reusedHostStatus) {
-        await callReusedHost('hot-web', { dir });
+        const res = await callReusedHost('hot-web', { dir });
+        if (!res?.ok) {
+          throw new Error(res?.error || '热更新未能应用到宿主进程');
+        }
+        webDistDir = dir;
+      } else {
+        webDistDir = dir;
       }
     },
     onReloadForHotUpdate: () => {
@@ -2178,6 +2276,11 @@ if (gotLock) {
   });
 
   mainWindow.webContents.on('did-finish-load', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.setZoomFactor(1);
+      } catch {}
+    }
     if (isSmokeTest || isHeadlessInstance || !mainWindow || mainWindow.isDestroyed()) return;
     const loadedUrl = mainWindow.webContents.getURL();
     if (!loadedUrl.startsWith(`http://127.0.0.1:${status.lanPort}`)) return;

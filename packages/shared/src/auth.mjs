@@ -94,8 +94,10 @@ export function signSessionToken(payload, signingKey, ttlMs = 3600_000) {
 }
 
 export function verifySessionToken(token, signingKey) {
-  if (typeof token !== 'string' || !token.includes('.')) return null;
-  const [encoded, sig] = token.split('.', 2);
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
   if (!encoded || !sig) return null;
   const expected = crypto
     .createHmac('sha256', String(signingKey))

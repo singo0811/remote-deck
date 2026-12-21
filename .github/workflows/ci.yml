@@ -37,16 +37,25 @@ jobs:
       - name: Run cross-platform headless tests
         run: >
           node --test
+          tests/batch1-audit-fixes.test.mjs
+          tests/batch2-audit-fixes.test.mjs
+          tests/keymap.test.mjs
           tests/rtc-video.test.mjs
           tests/screen-delivery.test.mjs
           tests/shared.test.mjs
           tests/stream-params.test.mjs
           tests/v1214-fixes.test.mjs
+          tests/v1220-audit-fixes.test.mjs
           tests/v2-features.test.mjs
           tests/web-responsive.test.mjs
 
-      - name: Verify Cloud Run Relay Docker image build
-        run: docker build -t remote-deck:ci .
+      - name: Run Rust protocol & STUN unit tests
+        run: cargo test -p remotedeck-protocol -p remotedeck-stun
+
+      - name: Verify Cloud Run & Self-Hosted Relay Docker image builds
+        run: |
+          docker build -t remote-deck:ci .
+          docker build -f Dockerfile.relay -t remote-deck-relay:ci .
 
   windows-updater:
     name: Windows Desktop Updater Tests

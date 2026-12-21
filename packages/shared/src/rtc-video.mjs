@@ -27,7 +27,7 @@ export class RtcVideoAssembler {
   }
 
   push(raw, now = performance.now()) {
-    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    const bytes = toChunkBytes(raw);
     if (bytes.byteLength <= HEADER_BYTES || bytes.byteLength > HEADER_BYTES + CHUNK_BYTES) return null;
     const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const seq = header.getUint32(0);

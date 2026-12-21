@@ -34,6 +34,19 @@ const SIGNALING_TYPES = new Set([MSG.RTC_OFFER, MSG.RTC_ANSWER, MSG.RTC_ICE]);
 const DEVICE_ID_RE = /^[A-Z0-9][A-Z0-9_-]{2,47}$/;
 const MAX_SESSIONS = 4096;
 const MAX_SESSIONS_PER_IP = 32;
+const MAX_WS_CLIENTS = 4096;
+const MAX_WS_PER_IP = 64;
+const WS_REGISTER_TIMEOUT_MS = 15_000;
+const AGENT_SESSION_ATTACH_TIMEOUT_MS = 15_000;
+const MAX_UNAUTH_WS_FRAME_BYTES = 64 * 1024;
+const MAX_CONCURRENT_UPSTREAM_DOWNLOADS = 8;
+
+function filterStunOnly(iceList) {
+  return (Array.isArray(iceList) ? iceList : []).filter((s) => {
+    const urls = Array.isArray(s?.urls) ? s.urls : [s?.urls];
+    return urls.length > 0 && urls.every((u) => typeof u === 'string' && /^stun:/i.test(u));
+  });
+}
 
 function timingSafeStrEqual(a, b) {
   const sA = String(a || '');
@@ -103,7 +116,7 @@ export function parseTrustedProxies(spec = 'loopback') {
       const r = parseCidrRule(cidr);
       if (r) rules.push(r);
     }
-    rules.push((ip) => ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:'));
+    rules.push((ip) => ip.includes(':') && (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')));
   };
   for (const token of raw.split(',').map((t) => t.trim()).filter(Boolean)) {
     if (token === 'loopback') {
@@ -291,7 +304,7 @@ export function createRelayServer(options = {}) {
   const hasCustomIce = Array.isArray(options.iceServers) && options.iceServers.length > 0;
   let cachedIceServers = buildIceServers(hasCustomIce ? options.iceServers : []);
   let cachedIceAt = Date.now();
-  const hasDynamicTurn = !hasCustomIce && Boolean(process.env.TURN_SECRET);
+  const hasDynamicTurn = Boolean(process.env.TURN_SECRET && process.env.TURN_URLS);
   const rawTurnTtl = Number(process.env.TURN_TTL || 86400);
   const safeTurnTtl = Number.isFinite(rawTurnTtl) && rawTurnTtl > 0 ? rawTurnTtl : 86400;
   const iceRefreshMs = Math.min(12 * 3600 * 1000, Math.max(60_000, safeTurnTtl * 500));
@@ -376,6 +389,21 @@ export function createRelayServer(options = {}) {
     };
   }
 
+  async function shouldCacheReleaseTag(dir, tag, keepCount = 3) {
+    if (!dir || !isSafeReleaseTag(tag)) return false;
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const tags = entries
+        .filter((e) => e.isDirectory() && isSafeReleaseTag(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => compareSemver(b, a));
+      if (tags.includes(tag) || tags.length < keepCount) return true;
+      return compareSemver(tag, tags[keepCount - 1]) > 0;
+    } catch {
+      return true;
+    }
+  }
+
   async function pruneOldReleaseTags(dir, keepCount = 3) {
     if (!dir) return;
     try {
@@ -433,7 +461,7 @@ export function createRelayServer(options = {}) {
     }
   }
 
-  function fetchWithAbort(url, init, timeoutMs, extraSignal = null) {
+  async function fetchWithAbort(url, init, timeoutMs, extraSignal = null) {
     const ac = new AbortController();
     const onServerAbort = () => ac.abort(serverAbort.signal.reason || new Error('server stopped'));
     if (serverAbort.signal.aborted) {
@@ -451,31 +479,45 @@ export function createRelayServer(options = {}) {
     }
     const timer = setTimeout(() => ac.abort(new Error('upstream timeout')), timeoutMs);
     timer.unref?.();
-    return updatesFetchImpl(url, { ...init, signal: ac.signal }).finally(() => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearTimeout(timer);
       serverAbort.signal.removeEventListener('abort', onServerAbort);
       if (extraSignal) extraSignal.removeEventListener('abort', onExtraAbort);
-    });
+    };
+    try {
+      const res = await updatesFetchImpl(url, { ...init, signal: ac.signal });
+      return { res, cleanup };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
 
   async function loadViaReleaseCdn() {
-    const res = await fetchWithAbort(
+    const { res, cleanup } = await fetchWithAbort(
       `${githubReleaseBase}/${githubRepo}/releases/latest/download/hot-manifest.json`,
       { headers: { 'user-agent': 'RemoteDeck-Relay' } },
       8000,
     );
-    if (!res.ok) {
-      throw new Error(`GitHub Release CDN HTTP ${res.status}`);
+    try {
+      if (!res.ok) {
+        throw new Error(`GitHub Release CDN HTTP ${res.status}`);
+      }
+      const picked = pickReleaseFromHotManifest(await res.json(), {}, githubRepo, githubReleaseBase);
+      if (!picked || !picked.version) {
+        throw new Error('GitHub release hot-manifest missing version');
+      }
+      return picked;
+    } finally {
+      cleanup();
     }
-    const picked = pickReleaseFromHotManifest(await res.json(), {}, githubRepo, githubReleaseBase);
-    if (!picked || !picked.version) {
-      throw new Error('GitHub release hot-manifest missing version');
-    }
-    return picked;
   }
 
   async function loadViaGitHubApi() {
-    const res = await fetchWithAbort(
+    const { res, cleanup } = await fetchWithAbort(
       `${githubApiBase}/repos/${githubRepo}/releases/latest`,
       {
         headers: {
@@ -485,14 +527,18 @@ export function createRelayServer(options = {}) {
       },
       8000,
     );
-    if (!res.ok) {
-      throw new Error(`GitHub HTTP ${res.status}`);
+    try {
+      if (!res.ok) {
+        throw new Error(`GitHub HTTP ${res.status}`);
+      }
+      const picked = pickReleaseAssets(await res.json(), githubRepo);
+      if (!picked || !picked.version) {
+        throw new Error('GitHub release metadata missing version');
+      }
+      return picked;
+    } finally {
+      cleanup();
     }
-    const picked = pickReleaseAssets(await res.json(), githubRepo);
-    if (!picked || !picked.version) {
-      throw new Error('GitHub release metadata missing version');
-    }
-    return picked;
   }
 
   async function refreshUpstreamMeta() {
@@ -530,34 +576,42 @@ export function createRelayServer(options = {}) {
         );
         if (needChecksums && !serverAbort.signal.aborted) {
           try {
-            const sumRes = await fetchWithAbort(
+            const { res: sumRes, cleanup: cleanupSum } = await fetchWithAbort(
               picked.checksumsUrl,
               { headers: { 'user-agent': 'RemoteDeck-Relay' } },
               8000,
             );
-            if (sumRes.ok) {
-              const sums = parseSha256Sums(await sumRes.text());
-              if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
-                picked.windows.sha256 = sums[picked.windows.name];
+            try {
+              if (sumRes.ok) {
+                const sums = parseSha256Sums(await sumRes.text());
+                if (picked.windows?.name && !picked.windows.sha256 && sums[picked.windows.name]) {
+                  picked.windows.sha256 = sums[picked.windows.name];
+                }
+                if (picked.webHot?.name && !picked.webHot.sha256 && sums[picked.webHot.name]) {
+                  picked.webHot.sha256 = sums[picked.webHot.name];
+                }
+                if (picked.harmony?.name && !picked.harmony.sha256 && sums[picked.harmony.name]) {
+                  picked.harmony.sha256 = sums[picked.harmony.name];
+                }
               }
-              if (picked.webHot?.name && !picked.webHot.sha256 && sums[picked.webHot.name]) {
-                picked.webHot.sha256 = sums[picked.webHot.name];
-              }
-              if (picked.harmony?.name && !picked.harmony.sha256 && sums[picked.harmony.name]) {
-                picked.harmony.sha256 = sums[picked.harmony.name];
-              }
+            } finally {
+              cleanupSum();
             }
           } catch {}
         }
         if (picked.hotManifestUrl && !picked.hotManifest && !serverAbort.signal.aborted) {
           try {
-            const hmRes = await fetchWithAbort(
+            const { res: hmRes, cleanup: cleanupHm } = await fetchWithAbort(
               picked.hotManifestUrl,
               { headers: { 'user-agent': 'RemoteDeck-Relay' } },
               8000,
             );
-            if (hmRes.ok) {
-              picked.hotManifest = await hmRes.json();
+            try {
+              if (hmRes.ok) {
+                picked.hotManifest = await hmRes.json();
+              }
+            } finally {
+              cleanupHm();
             }
           } catch {}
         }
@@ -663,7 +717,10 @@ export function createRelayServer(options = {}) {
     return 'application/octet-stream';
   }
 
-  async function handleUpdateDownload(req, res, url) {
+  let activeUpstreamDownloads = 0;
+  const cachingReleaseKeys = new Set();
+
+  async function handleUpdateDownload(req, res, url, clientIp) {
     req.setTimeout?.(0);
     res.setTimeout?.(0);
 
@@ -769,6 +826,17 @@ export function createRelayServer(options = {}) {
       } catch {}
     }
 
+    if (!checkRateLimit(rateLimits.updateDownload, clientIp || 'unknown', 30)) {
+      res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '下载请求过于频繁，请稍后再试' }));
+      return;
+    }
+    if (activeUpstreamDownloads >= MAX_CONCURRENT_UPSTREAM_DOWNLOADS) {
+      res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '上游下载并发已满，请稍后再试' }));
+      return;
+    }
+
     const upstreamUrl = `${githubReleaseBase}/${githubRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
     const dlAbort = new AbortController();
     let clientAborted = false;
@@ -779,122 +847,141 @@ export function createRelayServer(options = {}) {
       }
     });
 
+    activeUpstreamDownloads += 1;
     let upRes;
-    try {
-      upRes = await fetchWithAbort(
-        upstreamUrl,
-        {
-          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-          headers: { 'user-agent': 'RemoteDeck-Relay' },
-          redirect: 'follow',
-        },
-        1800000,
-        dlAbort.signal,
-      );
-    } catch (err) {
-      if (!res.headersSent) {
-        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: `上游下载失败: ${err?.message || 'network error'}` }));
-      }
-      return;
-    }
-
-    if (!upRes.ok) {
-      await upRes.body?.cancel?.().catch(() => {});
-      const code = upRes.status === 404 ? 404 : 502;
-      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: `上游返回 HTTP ${upRes.status}` }));
-      return;
-    }
-    const upCt = String(upRes.headers?.get?.('content-type') || '');
-    if (/^text\/html/i.test(upCt)) {
-      await upRes.body?.cancel?.().catch(() => {});
-      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: '上游返回了非预期 HTML 响应' }));
-      return;
-    }
-
-    const upLen = Number(upRes.headers?.get?.('content-length') || 0);
-    const outHeaders = {
-      'content-type': contentType,
-      'cache-control': 'public, max-age=86400',
-      'x-accel-buffering': 'no',
-      ...(isBinaryAsset ? { 'content-disposition': `attachment; filename="${asset}"` } : {}),
-      ...(Number.isFinite(upLen) && upLen > 0 ? { 'content-length': upLen } : {}),
-    };
-    res.writeHead(200, outHeaders);
-    if (req.method === 'HEAD' || !upRes.body) {
-      res.end();
-      return;
-    }
-
+    let cleanupUpFetch = () => {};
+    const cacheKey = `${tag}/${asset}`;
+    let ownsCacheSlot = false;
     let fh = null;
     let tmpPath = '';
-    if (localPath) {
-      try {
-        await fs.mkdir(path.dirname(localPath), { recursive: true });
-        tmpPath = `${localPath}.part-${crypto.randomBytes(4).toString('hex')}`;
-        fh = await fs.open(tmpPath, 'w');
-      } catch {
-        fh = null;
-        tmpPath = '';
-      }
-    }
-
-    let written = 0;
-    const commitCacheFile = async () => {
-      if (!fh) return;
-      try {
-        await fh.close();
-        fh = null;
-        if (!clientAborted && (!upLen || written === upLen)) {
-          await fs.rename(tmpPath, localPath);
-          void pruneOldReleaseTags(releasesDir, 3);
-          tmpPath = '';
-        }
-      } catch {}
-    };
 
     try {
-      for await (const rawChunk of upRes.body) {
-        if (clientAborted || res.destroyed) {
-          await upRes.body?.cancel?.().catch(() => {});
-          break;
+      try {
+        const fetched = await fetchWithAbort(
+          upstreamUrl,
+          {
+            method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+            headers: { 'user-agent': 'RemoteDeck-Relay' },
+            redirect: 'follow',
+          },
+          1800000,
+          dlAbort.signal,
+        );
+        upRes = fetched.res;
+        cleanupUpFetch = fetched.cleanup;
+      } catch (err) {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: `上游下载失败: ${err?.message || 'network error'}` }));
         }
-        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-        written += buf.length;
-        if (fh) {
-          try {
-            await fh.write(buf);
-            // Commit cache file before flushing the final Content-Length byte to the client.
-            if (upLen > 0 && written === upLen) {
-              await commitCacheFile();
-            }
-          } catch {
-            const deadFh = fh;
-            const deadTmp = tmpPath;
-            fh = null;
+        return;
+      }
+
+      if (!upRes.ok) {
+        await upRes.body?.cancel?.().catch(() => {});
+        const code = upRes.status === 404 ? 404 : 502;
+        res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: `上游返回 HTTP ${upRes.status}` }));
+        return;
+      }
+      const upCt = String(upRes.headers?.get?.('content-type') || '');
+      if (/^text\/html/i.test(upCt)) {
+        await upRes.body?.cancel?.().catch(() => {});
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: '上游返回了非预期 HTML 响应' }));
+        return;
+      }
+
+      const upLen = Number(upRes.headers?.get?.('content-length') || 0);
+      const outHeaders = {
+        'content-type': contentType,
+        'cache-control': 'public, max-age=86400',
+        'x-accel-buffering': 'no',
+        ...(isBinaryAsset ? { 'content-disposition': `attachment; filename="${asset}"` } : {}),
+        ...(Number.isFinite(upLen) && upLen > 0 ? { 'content-length': upLen } : {}),
+      };
+      res.writeHead(200, outHeaders);
+      if (req.method === 'HEAD' || !upRes.body) {
+        res.end();
+        return;
+      }
+
+      const allowDiskCache = Boolean(
+        localPath &&
+        !cachingReleaseKeys.has(cacheKey) &&
+        (await shouldCacheReleaseTag(releasesDir, tag, 3)),
+      );
+      if (allowDiskCache) {
+        cachingReleaseKeys.add(cacheKey);
+        ownsCacheSlot = true;
+        try {
+          await fs.mkdir(path.dirname(localPath), { recursive: true });
+          tmpPath = `${localPath}.part-${crypto.randomBytes(4).toString('hex')}`;
+          fh = await fs.open(tmpPath, 'w');
+        } catch {
+          fh = null;
+          tmpPath = '';
+        }
+      }
+
+      let written = 0;
+      const commitCacheFile = async () => {
+        if (!fh) return;
+        try {
+          await fh.close();
+          fh = null;
+          if (!clientAborted && written > 0 && (!upLen || written === upLen)) {
+            await fs.rename(tmpPath, localPath);
+            void pruneOldReleaseTags(releasesDir, 3);
             tmpPath = '';
-            await deadFh.close().catch(() => {});
-            if (deadTmp) await fs.rm(deadTmp, { force: true }).catch(() => {});
           }
-        }
-        if (!res.write(buf)) {
-          const drained = await waitDrainOrClose(res);
-          if (!drained) {
-            clientAborted = true;
-            dlAbort.abort(new Error('client closed during drain'));
+        } catch {}
+      };
+
+      try {
+        for await (const rawChunk of upRes.body) {
+          if (clientAborted || res.destroyed) {
             await upRes.body?.cancel?.().catch(() => {});
             break;
           }
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+          written += buf.length;
+          if (fh) {
+            try {
+              await fh.write(buf);
+              // Commit cache file before flushing the final Content-Length byte to the client.
+              if (upLen > 0 && written === upLen) {
+                await commitCacheFile();
+              }
+            } catch {
+              const deadFh = fh;
+              const deadTmp = tmpPath;
+              fh = null;
+              tmpPath = '';
+              await deadFh.close().catch(() => {});
+              if (deadTmp) await fs.rm(deadTmp, { force: true }).catch(() => {});
+            }
+          }
+          if (!res.write(buf)) {
+            const drained = await waitDrainOrClose(res);
+            if (!drained) {
+              clientAborted = true;
+              dlAbort.abort(new Error('client closed during drain'));
+              await upRes.body?.cancel?.().catch(() => {});
+              break;
+            }
+          }
         }
+        await commitCacheFile();
+        if (!res.writableEnded) res.end();
+      } catch {
+        await upRes.body?.cancel?.().catch(() => {});
+        if (!res.writableEnded) res.destroy();
       }
-      await commitCacheFile();
-      if (!res.writableEnded) res.end();
-    } catch {
-      await upRes.body?.cancel?.().catch(() => {});
-      if (!res.writableEnded) res.destroy();
     } finally {
+      cleanupUpFetch();
+      activeUpstreamDownloads = Math.max(0, activeUpstreamDownloads - 1);
+      if (ownsCacheSlot) cachingReleaseKeys.delete(cacheKey);
       if (fh) {
         await fh.close().catch(() => {});
       }
@@ -966,6 +1053,7 @@ export function createRelayServer(options = {}) {
   /** @type {Map<string, string>} */
   const deviceOwners = new Map();
   let ownersLoaded = false;
+  let ownersLoadFailed = false;
   let ownersSaveInFlight = null;
   let ownersSavePending = false;
   async function loadDeviceOwners() {
@@ -973,29 +1061,46 @@ export function createRelayServer(options = {}) {
     ownersLoaded = true;
     try {
       const parsed = JSON.parse(await fs.readFile(ownerFile, 'utf8'));
-      if (parsed && typeof parsed === 'object') {
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed)) {
           if (typeof v === 'string' && v) deviceOwners.set(k.toUpperCase(), v);
         }
+      } else {
+        throw new Error('Invalid device-owners schema');
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        ownersLoadFailed = true;
+        console.error(`[relay] failed to load ${ownerFile}: ${err?.message || err}`);
+      }
+    }
   }
   function saveDeviceOwners() {
     if (!ownerFile) return Promise.resolve();
+    if (ownersLoadFailed) {
+      console.error('[relay] refusing to overwrite device-owners.json after load failure');
+      return Promise.resolve();
+    }
     ownersSavePending = true;
     if (ownersSaveInFlight) return ownersSaveInFlight;
     ownersSaveInFlight = (async () => {
+      let tmp = '';
       try {
         while (ownersSavePending) {
           ownersSavePending = false;
           const obj = Object.fromEntries(deviceOwners.entries());
           const dir = path.dirname(ownerFile);
           await fs.mkdir(dir, { recursive: true });
-          const tmp = `${ownerFile}.tmp.${process.pid}.${Date.now()}`;
+          tmp = `${ownerFile}.tmp.${process.pid}.${Date.now()}`;
           await fs.writeFile(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
           await fs.rename(tmp, ownerFile);
+          tmp = '';
         }
-      } catch {} finally {
+      } catch (err) {
+        ownersSavePending = true;
+        if (tmp) await fs.rm(tmp, { force: true }).catch(() => {});
+        console.error(`[relay] failed to persist device-owners.json: ${err?.message || err}`);
+      } finally {
         ownersSaveInFlight = null;
       }
     })();
@@ -1025,7 +1130,7 @@ export function createRelayServer(options = {}) {
 <body>
   <main class="doc">
     <h1>${escapeHtml(title)}</h1>
-    <div class="meta">更新日期：2026-12-04 | 适用产品：RemoteDeck 桌面端、网页端与鸿蒙客户端</div>
+    <div class="meta">更新日期：2026-12-20 | 适用产品：RemoteDeck 桌面端、网页端、鸿蒙、Android 与 iOS 客户端</div>
     ${bodyHtml}
   </main>
 </body>
@@ -1082,6 +1187,7 @@ export function createRelayServer(options = {}) {
     deleteAccount: new Map(),
     devicesList: new Map(),
     iceServers: new Map(),
+    updateDownload: new Map(),
     wsConnect: new Map(),
     agentRegister: new Map(),
   };
@@ -1191,24 +1297,40 @@ export function createRelayServer(options = {}) {
       if (url.pathname.startsWith('/api/auth/')) {
         const action = url.pathname.slice('/api/auth/'.length);
         const readBody = () => new Promise((resolve) => {
-          let raw = '';
+          const chunks = [];
+          let totalBytes = 0;
           let settled = false;
+          const timer = setTimeout(() => {
+            finish({});
+            try { req.destroy(); } catch {}
+          }, 10_000);
+          timer.unref?.();
           const finish = (val) => {
             if (settled) return;
             settled = true;
+            clearTimeout(timer);
             resolve(val);
           };
           req.on('data', (chunk) => {
             if (settled) return;
-            raw += chunk;
-            if (raw.length > 8192) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            totalBytes += buf.length;
+            if (totalBytes > 8192) {
               finish({ __tooLarge: true });
-              req.resume();
+              try { req.destroy(); } catch {}
+              return;
             }
+            chunks.push(buf);
           });
           req.on('end', () => {
             if (settled) return;
-            try { finish(JSON.parse(raw || '{}')); } catch { finish({}); }
+            try {
+              const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
+              const parsed = JSON.parse(raw || '{}');
+              finish(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+            } catch {
+              finish({});
+            }
           });
           req.on('close', () => finish({}));
           req.on('error', () => finish({}));
@@ -1382,6 +1504,14 @@ export function createRelayServer(options = {}) {
               return;
             }
             verifiedOwner = Boolean(knownOwnerHash && timingSafeStrEqual(providedHash, knownOwnerHash));
+          } else if (knownOwnerHash) {
+            const liveDev = devices.get(reqDeviceId);
+            const alreadyOwns = accounts.ownsSignedInDevice(token, reqDeviceId);
+            const sameHostIp = Boolean(liveDev && liveDev.clientIp && clientIp && liveDev.clientIp === clientIp);
+            if (!alreadyOwns && !sameHostIp) {
+              json(403, { ok: false, error: '设备密钥校验失败' });
+              return;
+            }
           }
           const result = accounts.upsertDevice(token, body, { verifiedOwner });
           json(result.ok ? 200 : (result.status || (result.error === '未登录' ? 401 : 400)), result);
@@ -1462,12 +1592,7 @@ export function createRelayServer(options = {}) {
         const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
         const hasUserAccess = Boolean(token && accounts.auth(token));
         const allIce = getIceServers();
-        const iceOut = (hasSecretAccess || hasUserAccess)
-          ? allIce
-          : allIce.filter((s) => {
-              const urls = Array.isArray(s?.urls) ? s.urls : [s?.urls];
-              return urls.every((u) => typeof u === 'string' && /^stun:/i.test(u));
-            });
+        const iceOut = (hasSecretAccess || hasUserAccess) ? allIce : filterStunOnly(allIce);
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ iceServers: iceOut }));
         return;
@@ -1500,7 +1625,7 @@ export function createRelayServer(options = {}) {
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/api/updates/download/')) {
-        await handleUpdateDownload(req, res, url);
+        await handleUpdateDownload(req, res, url, clientIp);
         return;
       }
 
@@ -1571,6 +1696,7 @@ export function createRelayServer(options = {}) {
   httpServer.keepAliveTimeout = 65000;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+  const wsIpCounts = new Map();
 
   httpServer.on('upgrade', (req, socket, head) => {
     let url;
@@ -1584,6 +1710,15 @@ export function createRelayServer(options = {}) {
       socket.destroy();
       return;
     }
+    const upgradeIp = resolveClientIp(req, trustedProxyRules);
+    const ipCount = wsIpCounts.get(upgradeIp) || 0;
+    if (wss.clients.size >= MAX_WS_CLIENTS || ipCount >= MAX_WS_PER_IP) {
+      try {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      } catch {}
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req, url);
     });
@@ -1593,6 +1728,10 @@ export function createRelayServer(options = {}) {
     const sess = sessions.get(sessionId);
     if (!sess) return;
     sessions.delete(sessionId);
+    if (sess.attachTimer) {
+      clearTimeout(sess.attachTimer);
+      sess.attachTimer = null;
+    }
     if (leaverRole === 'controller') {
       if (sess.agentSessionWs) {
         if (sess.agentSessionWs.readyState === WebSocket.OPEN) {
@@ -1607,6 +1746,13 @@ export function createRelayServer(options = {}) {
         sendJson(dev.controlWs, { type: MSG.PEER_LEFT, sessionId, role: 'controller' });
       }
     } else if (leaverRole === 'agent') {
+      if (sess.agentSessionWs) {
+        if (sess.agentSessionWs.readyState === WebSocket.OPEN) {
+          try { sess.agentSessionWs.close(1000, 'agent left'); } catch {}
+        } else if (sess.agentSessionWs.readyState === WebSocket.CONNECTING) {
+          try { sess.agentSessionWs.terminate(); } catch {}
+        }
+      }
       if (sess.controllerWs && sess.controllerWs.readyState === WebSocket.OPEN) {
         sendJson(sess.controllerWs, { type: MSG.PEER_LEFT, sessionId, role: 'agent' });
       }
@@ -1616,7 +1762,18 @@ export function createRelayServer(options = {}) {
   wss.on('connection', (ws, req, url) => {
     ws.on('error', () => {});
     const clientIp = resolveClientIp(req, trustedProxyRules);
+    wsIpCounts.set(clientIp, (wsIpCounts.get(clientIp) || 0) + 1);
+    let ipReleased = false;
+    const releaseIpCount = () => {
+      if (ipReleased) return;
+      ipReleased = true;
+      const cur = wsIpCounts.get(clientIp) || 0;
+      if (cur <= 1) wsIpCounts.delete(clientIp);
+      else wsIpCounts.set(clientIp, cur - 1);
+    };
+    ws.once('close', releaseIpCount);
     const wsRelaySecret = String(req.headers['x-relay-secret'] || url.searchParams.get('secret') || '');
+    const wsAccountToken = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     ws.missedPongs = 0;
     ws.on('pong', () => {
       ws.missedPongs = 0;
@@ -1631,11 +1788,15 @@ export function createRelayServer(options = {}) {
     if (roleParam === 'agent-session' && sessionParam && deviceParam) {
       const dev = devices.get(deviceParam);
       const sess = sessions.get(sessionParam);
-      if (!dev || !sess || dev.sessionBindSecret !== tokenParam || sess.deviceId !== deviceParam) {
+      if (!dev || !sess || !timingSafeStrEqual(dev.sessionBindSecret, tokenParam) || sess.deviceId !== deviceParam) {
         ws.close(4003, 'invalid agent session binding');
         return;
       }
 
+      if (sess.attachTimer) {
+        clearTimeout(sess.attachTimer);
+        sess.attachTimer = null;
+      }
       if (sess.agentSessionWs && sess.agentSessionWs !== ws) {
         try { sess.agentSessionWs.close(4009, 'replaced by new agent session socket'); } catch {}
       }
@@ -1655,6 +1816,7 @@ export function createRelayServer(options = {}) {
 
       ws.on('message', (data, isBinary) => {
         ws.missedPongs = 0;
+        if (sessions.get(sessionParam) !== sess || sess.agentSessionWs !== ws) return;
         if (sess.controllerWs && sess.controllerWs.readyState === WebSocket.OPEN) {
           if (sess.controllerWs.bufferedAmount > 16 * 1024 * 1024) {
             try { sess.controllerWs.close(1013, 'backpressure'); } catch {}
@@ -1675,6 +1837,18 @@ export function createRelayServer(options = {}) {
     // Control / Signaling / Controller connection
     let boundDeviceId = null;
     let boundControllerSessionId = null;
+    let regTimer = setTimeout(() => {
+      if (!boundDeviceId && !boundControllerSessionId && ws.readyState === WebSocket.OPEN) {
+        try { ws.close(4000, 'registration timeout'); } catch {}
+      }
+    }, WS_REGISTER_TIMEOUT_MS);
+    regTimer.unref?.();
+    const clearRegTimer = () => {
+      if (regTimer) {
+        clearTimeout(regTimer);
+        regTimer = null;
+      }
+    };
 
     ws.on('message', (data, isBinary) => {
       ws.missedPongs = 0;
@@ -1716,6 +1890,11 @@ export function createRelayServer(options = {}) {
       }
 
       if (isBinary) return;
+      const rawByteLen = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data || ''), 'utf8');
+      if (!boundDeviceId && rawByteLen > MAX_UNAUTH_WS_FRAME_BYTES) {
+        try { ws.close(1009, 'message too large'); } catch {}
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(data.toString('utf8'));
@@ -1726,7 +1905,9 @@ export function createRelayServer(options = {}) {
 
       // Host Agent registers on Relay
       if (msg.type === MSG.AGENT_REGISTER) {
-        if (relaySecret && !timingSafeStrEqual(msg.relaySecret, relaySecret)) {
+        const providedSecret = String(msg.relaySecret || wsRelaySecret || '');
+        const hasSecretAccess = Boolean(relaySecret && timingSafeStrEqual(providedSecret, relaySecret));
+        if (relaySecret && !hasSecretAccess) {
           sendJson(ws, { type: MSG.ERROR, code: 'invalid_relay_secret', error: 'Invalid relay secret' });
           ws.close(4001, 'invalid relay secret');
           return;
@@ -1779,14 +1960,21 @@ export function createRelayServer(options = {}) {
           }
           existing.controlWs.close(4009, 'replaced by new agent connection');
         }
-        if (agentKeyHash && !knownOwnerHash) {
-          deviceOwners.set(deviceId, agentKeyHash);
-          saveDeviceOwners();
+        if (agentKeyHash) {
+          if (knownOwnerHash) {
+            // Refresh LRU recency so active machines are never evicted ahead of stale ones.
+            deviceOwners.delete(deviceId);
+            deviceOwners.set(deviceId, agentKeyHash);
+          } else {
+            deviceOwners.set(deviceId, agentKeyHash);
+            saveDeviceOwners();
+          }
         }
         if (boundDeviceId && boundDeviceId !== deviceId && devices.get(boundDeviceId)?.controlWs === ws) {
           devices.delete(boundDeviceId);
         }
 
+        clearRegTimer();
         const sessionBindSecret = crypto.randomBytes(24).toString('hex');
         boundDeviceId = deviceId;
         devices.set(deviceId, {
@@ -1804,7 +1992,10 @@ export function createRelayServer(options = {}) {
           lastSeenAt: Date.now(),
         });
 
-        const currentIceServers = getIceServers();
+        const providedAcctTok = String(msg.accountToken || wsAccountToken || '').trim();
+        const hasUserAccess = Boolean(providedAcctTok && accounts.auth(providedAcctTok));
+        const allIce = getIceServers();
+        const currentIceServers = (hasSecretAccess || hasUserAccess) ? allIce : filterStunOnly(allIce);
         sendJson(ws, {
           type: MSG.AGENT_REGISTERED,
           deviceId,
@@ -1841,7 +2032,13 @@ export function createRelayServer(options = {}) {
 
       // Controller initiates connection to a target deviceId
       if (msg.type === MSG.CONTROLLER_CONNECT) {
-        if (relaySecret && !timingSafeStrEqual(msg.relaySecret || wsRelaySecret, relaySecret)) {
+        if (boundDeviceId) {
+          sendJson(ws, { type: MSG.ERROR, code: 'invalid_role', error: 'Agent control socket cannot initiate controller session' });
+          return;
+        }
+        const providedSecret = String(msg.relaySecret || wsRelaySecret || '');
+        const hasSecretAccess = Boolean(relaySecret && timingSafeStrEqual(providedSecret, relaySecret));
+        if (relaySecret && !hasSecretAccess) {
           sendJson(ws, { type: MSG.ERROR, code: 'invalid_relay_secret', error: 'Invalid relay secret' });
           ws.close(4001, 'invalid relay secret');
           return;
@@ -1896,8 +2093,16 @@ export function createRelayServer(options = {}) {
           return;
         }
 
+        clearRegTimer();
         const sessionId = crypto.randomUUID();
         boundControllerSessionId = sessionId;
+        const attachTimer = setTimeout(() => {
+          const activeSess = sessions.get(sessionId);
+          if (activeSess && !activeSess.relayReady) {
+            cleanupSession(sessionId, 'agent');
+          }
+        }, AGENT_SESSION_ATTACH_TIMEOUT_MS);
+        attachTimer.unref?.();
         sessions.set(sessionId, {
           sessionId,
           deviceId: targetId,
@@ -1907,18 +2112,24 @@ export function createRelayServer(options = {}) {
           relayReady: false,
           pendingFrames: [],
           pendingBytes: 0,
+          attachTimer,
         });
 
-        const currentIceServers = getIceServers();
+        const providedAcctTok = String(msg.accountToken || wsAccountToken || '').trim();
+        const hasUserAccess = Boolean(providedAcctTok && accounts.auth(providedAcctTok));
+        const ownsTarget = Boolean(providedAcctTok && accounts.ownsSignedInDevice(providedAcctTok, targetId));
+        const canSeePrivateRoutes = Boolean(hasSecretAccess || publicDevices || ownsTarget);
+        const allIce = getIceServers();
+        const currentIceServers = (hasSecretAccess || hasUserAccess) ? allIce : filterStunOnly(allIce);
         sendJson(ws, {
           type: MSG.ROUTE_CANDIDATES,
           sessionId,
           deviceId: dev.deviceId,
-          deviceName: dev.deviceName,
+          deviceName: canSeePrivateRoutes ? dev.deviceName : dev.deviceId,
           platform: dev.platform,
-          displays: dev.displays,
-          lanEndpoints: dev.lanEndpoints,
-          tunnelUrl: dev.tunnelUrl || null,
+          displays: canSeePrivateRoutes ? dev.displays : [],
+          lanEndpoints: canSeePrivateRoutes ? dev.lanEndpoints : [],
+          tunnelUrl: canSeePrivateRoutes ? (dev.tunnelUrl || null) : null,
           iceServers: currentIceServers,
           relayAvailable: true,
         });
@@ -1933,6 +2144,7 @@ export function createRelayServer(options = {}) {
     });
 
     ws.on('close', () => {
+      clearRegTimer();
       if (boundDeviceId) {
         const dev = devices.get(boundDeviceId);
         if (dev && dev.controlWs === ws) {

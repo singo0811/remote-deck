@@ -120,7 +120,9 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
   }
 
   function verifyToken(token) {
-    const [body, mac] = String(token || '').trim().split('.');
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 2) return null;
+    const [body, mac] = parts;
     if (!body || !mac) return null;
     const expected = sign(body);
     if (mac.length !== expected.length) return null;
@@ -223,6 +225,14 @@ export function createAccountStore({ dataDir, secret, tokenTtlSec = 30 * 24 * 36
       const username = verifyToken(token);
       if (!username) return null;
       return publicUser(state.users[username]);
+    },
+
+    ownsSignedInDevice(token, deviceId) {
+      const username = verifyToken(token);
+      if (!username || !state.users[username]) return false;
+      const id = String(deviceId || '').trim().toUpperCase();
+      if (!id) return false;
+      return state.users[username]?.deviceMeta?.[id]?.signedIn === true;
     },
 
     /** Create a 6-digit code. The caller is responsible for delivering it. */

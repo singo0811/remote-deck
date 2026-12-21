@@ -47,9 +47,12 @@ echo   ----------------------------------------
 echo   安装目录: %DEST%
 echo.
 
+schtasks /End /TN "RemoteDeckBoot" >nul 2>&1
+taskkill /IM remote-deck-svc.exe /T /F >nul 2>&1
 taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
 taskkill /IM remote-native.exe /T /F >nul 2>&1
 taskkill /IM remote-native-rs.exe /T /F >nul 2>&1
+taskkill /IM remotedeck-stun.exe /T /F >nul 2>&1
 
 rem A previous install can leave file handles/ACLs behind (the SYSTEM watchdog
 rem may still hold the old copy). Move it aside instead of deleting in place so
@@ -72,27 +75,11 @@ rem Make sure the current user really owns every installed file.
 icacls "%DEST%" /grant "%USERNAME%:(OI)(CI)F" /T /C /Q >nul 2>&1
 
 echo   更新看护服务启动路径...
-powershell -NoProfile -Command "$prog = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }; foreach ($p in @((Join-Path $prog 'RemoteDeck\service\svc-config.json'), (Join-Path $prog 'RemoteDeck\svc-config.json'))) { if (Test-Path $p) { try { $j = Get-Content $p -Raw | ConvertFrom-Json; $isPF = $j.appPath -like '*\Program Files\*'; $isUserCopy = $j.appPath -like '*\AppData\Local\Programs\RemoteDeck*'; if (-not $isPF -and ($isUserCopy -or -not (($j.systemSession -eq $true) -or (($j.args -join ' ') -match '--secure-desktop')))) { $j.appPath = '%EXE%'; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false))) } } catch {} } }" >nul 2>&1
+powershell -NoProfile -Command "$prog = if ($env:ProgramData) { $env:ProgramData } else { 'C:\\ProgramData' }; foreach ($p in @((Join-Path $prog 'RemoteDeck\\service\\svc-config.json'), (Join-Path $prog 'RemoteDeck\\svc-config.json'))) { if (Test-Path $p) { try { $j = Get-Content $p -Raw | ConvertFrom-Json; $isPF = $j.appPath -like '*\\Program Files\\*'; $isUserCopy = $j.appPath -like '*\\AppData\\Local\\Programs\\RemoteDeck*'; if (-not $isPF -and ($isUserCopy -or -not (($j.systemSession -eq $true) -or (($j.args -join ' ') -match '--secure-desktop')))) { $j.appPath = '%EXE%'; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false))) } } catch {} } }" >nul 2>&1
+schtasks /Run /TN "RemoteDeckBoot" >nul 2>&1
 
 echo   创建快捷方式...
-set "PS=%TEMP%\\rd-shortcuts.ps1"
-> "%PS%" echo $ws = New-Object -ComObject WScript.Shell
->>"%PS%" echo $desktop = [Environment]::GetFolderPath('Desktop')
->>"%PS%" echo $s = $ws.CreateShortcut("$desktop\\RemoteDeck.lnk")
->>"%PS%" echo $s.TargetPath = '%EXE%'
->>"%PS%" echo $s.WorkingDirectory = '%DEST%'
->>"%PS%" echo $s.IconLocation = '%ICON%,0'
->>"%PS%" echo $s.Description = 'RemoteDeck 远程桌面'
->>"%PS%" echo $s.Save()
->>"%PS%" echo $start = [Environment]::GetFolderPath('Programs')
->>"%PS%" echo $s2 = $ws.CreateShortcut("$start\\RemoteDeck.lnk")
->>"%PS%" echo $s2.TargetPath = '%EXE%'
->>"%PS%" echo $s2.WorkingDirectory = '%DEST%'
->>"%PS%" echo $s2.IconLocation = '%ICON%,0'
->>"%PS%" echo $s2.Description = 'RemoteDeck 远程桌面'
->>"%PS%" echo $s2.Save()
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PS%" >nul 2>&1
-del "%PS%" >nul 2>&1
+powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $desc = 'RemoteDeck ' + [char]0x8FDC + [char]0x7A0B + [char]0x684C + [char]0x9762; foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Desktop')) 'RemoteDeck.lnk'), (Join-Path ([Environment]::GetFolderPath('Programs')) 'RemoteDeck.lnk'))) { $s = $ws.CreateShortcut($lnk); $s.TargetPath = $env:EXE; $s.WorkingDirectory = $env:DEST; $s.IconLocation = ($env:ICON + ',0'); $s.Description = $desc; $s.Save() }" >nul 2>&1
 
 echo   注册卸载项...
 reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RemoteDeck" /v DisplayName /d "RemoteDeck" /f >nul
@@ -148,6 +135,7 @@ taskkill /IM remote-deck-svc.exe /T /F >nul 2>&1
 taskkill /IM RemoteDeck.exe /T /F >nul 2>&1
 taskkill /IM remote-native.exe /T /F >nul 2>&1
 taskkill /IM remote-native-rs.exe /T /F >nul 2>&1
+taskkill /IM remotedeck-stun.exe /T /F >nul 2>&1
 taskkill /IM remote-tsnet.exe /T /F >nul 2>&1
 taskkill /IM cloudflared.exe /T /F >nul 2>&1
 

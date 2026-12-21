@@ -398,8 +398,9 @@
       btnPause.addEventListener('click', async () => {
         const paused = currentStatus?.permissions?.control === false;
         const res = await api?.setPermissions?.({ control: paused });
-        if (res?.permissions) {
-          renderStatus({ ...(currentStatus || {}), permissions: res.permissions });
+        const nextPerms = res?.permissions || (res && typeof res.control === 'boolean' ? res : null);
+        if (nextPerms) {
+          renderStatus({ ...(currentStatus || {}), permissions: nextPerms });
         }
       });
 

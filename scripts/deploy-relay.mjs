@@ -221,9 +221,11 @@ async function main() {
       );
     }
     if (!opts.skipAssets) {
+      const hotManifestDest = `${appDir}/data/releases/hot-manifest.json`;
+      const hotManifestTmp = `${hotManifestDest}.tmp`;
       finalCmds.push(
-        `cp -f ${shQuote(`${remoteReleaseDir}/hot-manifest.json`)} ${shQuote(`${appDir}/data/releases/hot-manifest.json`)}`,
-        `chmod 644 ${qRelDir}/* ${shQuote(`${appDir}/data/releases/hot-manifest.json`)}`,
+        `cp -f ${shQuote(`${remoteReleaseDir}/hot-manifest.json`)} ${shQuote(hotManifestTmp)} && chmod 644 ${shQuote(hotManifestTmp)} && mv -f ${shQuote(hotManifestTmp)} ${shQuote(hotManifestDest)}`,
+        `chmod 644 ${qRelDir}/*`,
         `curl -fsS ${shQuote(`http://127.0.0.1:${healthPort}/api/updates/latest`)} -o /tmp/rd-upd-check && head -c 500 /tmp/rd-upd-check && rm -f /tmp/rd-upd-check`,
       );
     }
