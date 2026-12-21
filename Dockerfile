@@ -18,8 +18,9 @@ RUN npm install --omit=dev --workspace @remote-deck/shared --workspace @remote-d
 COPY packages/shared packages/shared
 COPY packages/relay-server packages/relay-server
 COPY --from=web-builder /src/apps/web/dist apps/web/dist
-RUN mkdir -p /tmp/remote-deck-data && chown -R node:node /app /tmp/remote-deck-data
+RUN mkdir -p /data && chown -R node:node /app /data
 USER node
-ENV PORT=8080 RELAY_HOST=0.0.0.0 RELAY_DATA_DIR=/tmp/remote-deck-data
+ENV NODE_ENV=production PORT=8080 RELAY_HOST=0.0.0.0 RELAY_DATA_DIR=/data
 EXPOSE 8080
-CMD ["sh", "-c", "RELAY_PORT=${PORT:-8080} RELAY_HOST=0.0.0.0 exec node packages/relay-server/src/cli.mjs"]
+VOLUME ["/data"]
+CMD ["sh", "-c", "RELAY_PORT=${PORT:-8080} exec node packages/relay-server/src/cli.mjs"]

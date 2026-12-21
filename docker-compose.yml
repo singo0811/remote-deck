@@ -8,11 +8,12 @@ services:
     ports:
       - "9600:9600"
     environment:
+      NODE_ENV: "production"
       RELAY_PORT: "9600"
       RELAY_HOST: "0.0.0.0"
       RELAY_DATA_DIR: "/data"
-      # Optional shared secret for private relay deployments:
-      # RELAY_SECRET: "change-me"
+      # Required for production. Use at least 32 random bytes.
+      # RELAY_SECRET: "replace-with-a-32-byte-random-secret"
     volumes:
       - relay_data:/data
 

@@ -74,7 +74,9 @@ npm run start:agent -- --relay wss://<你的中继地址>/ws --relay-secret <同
 
 控制端打开中继地址，登录账号后选择在线设备连接；同局域网时会自动优先切回内网直连。
 
-> 中继地址由使用者在客户端里填写，代码不内置任何服务器地址。
+生产环境必须设置至少 32 字节的 `RELAY_SECRET`，缺失或过短会拒绝启动。开发和测试环境可以不设置，但启动时会警告。数据默认保存到工作目录下的 `data/`，可用 `RELAY_DATA_DIR` 覆盖，Docker 镜像使用 `/data` 持久卷。为兼容已发布的 Capacitor 和跨域网页客户端，CORS 默认保持 `*`，可用 `CORS_ORIGIN` 显式收紧。
+
+默认中继地址集中在 `packages/shared/src/relay-config.mjs`。Node 发布或部署时可设置 `REMOTEDECK_RELAY_URL`，浏览器构建前可注入 `globalThis.__REMOTEDECK_RELAY_URL__`。鸿蒙客户端的构建时默认值集中在 `apps/harmony/entry/src/main/ets/protocol/Protocol.ets`，更新信任校验会跟随该值。移动端允许导航和 Android 网络安全域名属于原生构建配置，改中继域名时一并更新对应配置文件。
 
 ## 端口
 

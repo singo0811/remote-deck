@@ -23,6 +23,9 @@ await esbuild.build({
   format: 'esm',
   target: ['es2020'],
   jsx: 'automatic',
+  define: {
+    'globalThis.__REMOTEDECK_RELAY_URL__': JSON.stringify(process.env.REMOTEDECK_RELAY_URL || ''),
+  },
   outfile: path.join(distDir, 'app.js'),
   loader: {
     '.js': 'jsx',

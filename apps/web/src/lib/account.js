@@ -1,8 +1,10 @@
+import { DEFAULT_RELAY_URL } from '@remote-deck/shared/relay-config';
+export { DEFAULT_RELAY_URL };
+
 const TOKEN_KEY = 'rd_account_token';
 const PROFILE_KEY = 'rd_account_profile';
 const BASE_KEY = 'rd_account_base';
 
-export const DEFAULT_RELAY_URL = 'https://miaosizhineng.online';
 export const MOBILE_RELAY_URL = DEFAULT_RELAY_URL;
 
 export function isCapacitorNative() {
