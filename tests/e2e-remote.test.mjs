@@ -290,6 +290,15 @@ test('E2E WAN Relay + Signaling + WebRTC DataChannel P2P upgrade', async () => {
   try {
     await agent.start();
 
+    // v1.2.20 Harmony/web discovery called /api/devices without credentials.
+    // The relay must keep that call harmless while the authenticated WebSocket
+    // path below remains usable with the same deviceId and PIN.
+    const legacyDevicesRes = await fetch(`${relayHttp}/api/devices`);
+    const legacyDevices = await legacyDevicesRes.json();
+    assert.equal(legacyDevicesRes.status, 200);
+    assert.deepEqual(legacyDevices.devices, []);
+    assert.doesNotMatch(JSON.stringify(legacyDevices), /RD-8002-0002|192\.168\.|tunnel/i);
+
     // Wait for agent registration on relay
     let registered = false;
     for (let i = 0; i < 30; i++) {

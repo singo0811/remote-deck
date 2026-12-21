@@ -24,7 +24,7 @@ class MockNativeBridge extends EventEmitter {
   setClipboardWatch() {}
 }
 
-test('host info and devices require the existing PIN or control token, health stays minimal', async () => {
+test('legacy info probing stays minimal while devices still require credentials', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rd-http-auth-'));
   const agent = new HostAgent({
     lanPort: 0,
@@ -42,12 +42,16 @@ test('host info and devices require the existing PIN or control token, health st
   try {
     const status = await agent.start();
     const base = `http://127.0.0.1:${status.lanPort}`;
-    for (const endpoint of ['/api/info', '/api/devices']) {
-      const response = await fetch(`${base}${endpoint}`);
-      const body = await response.text();
-      assert.equal(response.status, 401);
-      assert.doesNotMatch(body, /aa:bb:cc:dd:ee:ff|192\.168\.|tunnel\.example/i);
-    }
+    const legacyInfoResponse = await fetch(`${base}/api/info`);
+    const legacyInfo = await legacyInfoResponse.json();
+    assert.equal(legacyInfoResponse.status, 200);
+    assert.deepEqual(Object.keys(legacyInfo).sort(), ['hostVersion', 'ok', 'service']);
+    assert.doesNotMatch(JSON.stringify(legacyInfo), /RD-AUTH-0001|aa:bb:cc:dd:ee:ff|192\.168\.|tunnel\.example/i);
+
+    const devicesResponseUnauthenticated = await fetch(`${base}/api/devices`);
+    const devicesBodyUnauthenticated = await devicesResponseUnauthenticated.text();
+    assert.equal(devicesResponseUnauthenticated.status, 401);
+    assert.doesNotMatch(devicesBodyUnauthenticated, /RD-AUTH-0001|aa:bb:cc:dd:ee:ff|192\.168\.|tunnel\.example/i);
 
     const healthResponse = await fetch(`${base}/api/health`);
     const health = await healthResponse.json();
