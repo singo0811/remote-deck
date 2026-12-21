@@ -1208,7 +1208,7 @@ struct Index {
 
       const lanTask = c.discoverLanHosts(1200);
       const tsTask = c.discoverTsnetHosts();
-      const httpTasks = urlsToProbe.map((u) => c.fetchDevices(u));
+      const httpTasks = urlsToProbe.map((u) => c.fetchDevices(u, this.pin));
       const lanFound = await lanTask;
       const tsFound = await tsTask;
       const httpResults = await Promise.all(httpTasks);
@@ -1276,7 +1276,7 @@ struct Index {
       this.showToast('请先填写服务器或主机地址');
       return;
     }
-    const list = await this.ensureClient().fetchDevices(this.serverUrl);
+    const list = await this.ensureClient().fetchDevices(this.serverUrl, this.pin);
     this.onlineDevices = list;
 
   }

@@ -1581,7 +1581,45 @@ export class HostAgent {
           res.end(JSON.stringify({ ok: false, error: check?.error || 'Forbidden' }));
         };
         const forbid = () => forbidOrLocked({ locked: false });
-        if (url.pathname === '/api/info' || url.pathname === '/api/health') {
+        const requireInfoAuth = () => {
+          const controlToken = String(req.headers['x-remotedeck-control-token'] || '').trim();
+          const pin = String(req.headers['x-remotedeck-pin'] || '').trim();
+          if (!controlToken && !pin) {
+            return { ok: false, status: 401, error: 'Authentication required' };
+          }
+          if (directLoopback && sameOrigin && this.controlToken && hasValidControlToken(req)) {
+            return { ok: true, viaControlToken: true };
+          }
+          const pinCheck = checkHttpPinAttempt(req, pin);
+          if (pinCheck.ok) {
+            return {
+              ok: true,
+              viaControlToken: false,
+              viaLocalPin: Boolean(directLoopback && sameOrigin),
+            };
+          }
+          if (pinCheck.locked) return { ...pinCheck, ok: false, status: 429 };
+          return { ...pinCheck, ok: false, status: 403, error: 'Invalid credentials' };
+        };
+        const rejectInfoAuth = (auth) => {
+          res.writeHead(auth?.status || 403, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: auth?.error || 'Forbidden' }));
+        };
+        if (url.pathname === '/api/health') {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({
+            ok: true,
+            service: 'remote-deck-host',
+            hostVersion: HOST_AGENT_VERSION,
+          }));
+          return;
+        }
+        if (url.pathname === '/api/info') {
+          const infoAuth = requireInfoAuth();
+          if (!infoAuth.ok) {
+            rejectInfoAuth(infoAuth);
+            return;
+          }
           const proxied = hasProxyHeaders(req);
           const baseInfo = {
             ok: true,
@@ -1605,8 +1643,10 @@ export class HostAgent {
             passwordMode: this.passwordMode,
             hasPermanentPin: Boolean(this.permanentPin),
           };
-          const payload = directLoopback && sameOrigin && hasValidControlToken(req)
-            ? { ...this.getHostStatus(), ...baseInfo, pin: this.pin }
+          const localStatus = this.getHostStatus();
+          if (!infoAuth.viaControlToken) delete localStatus.pin;
+          const payload = infoAuth.viaControlToken || infoAuth.viaLocalPin
+            ? { ...localStatus, ...baseInfo, ...(infoAuth.viaControlToken ? { pin: this.pin } : {}) }
             : baseInfo;
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(payload));
@@ -1795,6 +1835,11 @@ export class HostAgent {
           return;
         }
         if (url.pathname === '/api/devices') {
+          const devicesAuth = requireInfoAuth();
+          if (!devicesAuth.ok) {
+            rejectInfoAuth(devicesAuth);
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({
             service: 'remote-deck-host',

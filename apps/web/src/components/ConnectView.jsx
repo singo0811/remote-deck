@@ -278,11 +278,24 @@ export function ConnectView({
         } catch {}
       }
       const base = typeof window !== 'undefined' ? window.location.origin : '';
+      let hostOrigin = Boolean(desktopApi);
+      if (!desktopApi) {
+        const health = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+        const healthData = health?.ok ? await health.json().catch(() => null) : null;
+        hostOrigin = healthData?.service === 'remote-deck-host';
+        if (hostOrigin) {
+          // Host details require the pairing PIN. Discovery before pairing is
+          // intentionally limited to the public health result.
+          setIsHostOrigin(true);
+          setLanDevices([]);
+          return;
+        }
+      }
       const endpoint = desktopApi ? `${base}/api/lan-devices` : `${base}/api/devices`;
       const res = await fetch(endpoint, { signal: AbortSignal.timeout(3000) });
       if (res.ok) {
         const data = await res.json();
-        const hostOrigin = Boolean(desktopApi || data?.service === 'remote-deck-host');
+        hostOrigin = Boolean(desktopApi || data?.service === 'remote-deck-host');
         setIsHostOrigin(hostOrigin);
         if (!hostOrigin) {
           setLanDevices([]);

@@ -510,15 +510,17 @@ export class RemoteClient {
     return merged;
   }
 
-  async probeHostInfo(serverUrl: string, timeoutMs: number = 1200): Promise<RemoteDeviceInfo | null> {
+  async probeHostInfo(serverUrl: string, timeoutMs: number = 1200, pin: string = ''): Promise<RemoteDeviceInfo | null> {
     const base = toHttpBase(serverUrl);
     if (!base) return null;
     const effectiveBase = TsnetClient.rewriteUrlThroughTunnel(base);
     const effectiveTimeout = effectiveBase !== base ? Math.max(timeoutMs, 4500) : timeoutMs;
     const req = http.createHttp();
     try {
-      const resp = await req.request(`${effectiveBase}/api/info`, {
+      const endpoint = pin.trim().length > 0 ? '/api/info' : '/api/health';
+      const resp = await req.request(`${effectiveBase}${endpoint}`, {
         method: http.RequestMethod.GET,
+        header: pin.trim().length > 0 ? { 'X-RemoteDeck-Pin': pin.trim() } : undefined,
         connectTimeout: effectiveTimeout,
         readTimeout: effectiveTimeout,
       });
@@ -621,7 +623,7 @@ export class RemoteClient {
       }
     }
 
-    // Fallback: if router/firewall drops UDP broadcast, probe local /24 HTTP :9601/api/info
+    // Fallback: if router/firewall drops UDP broadcast, probe local /24 HTTP :9601/api/health.
     if (found.length === 0 && subnets.length > 0) {
       const maxSubnets = Math.min(subnets.length, 3);
       for (let s = 0; s < maxSubnets; s++) {
@@ -673,7 +675,7 @@ export class RemoteClient {
     return found;
   }
 
-  async fetchDevices(serverUrl: string): Promise<RemoteDeviceInfo[]> {
+  async fetchDevices(serverUrl: string, pin: string = ''): Promise<RemoteDeviceInfo[]> {
     const base = toHttpBase(serverUrl);
     if (!base) return [];
     const effectiveBase = TsnetClient.rewriteUrlThroughTunnel(base);
@@ -682,6 +684,7 @@ export class RemoteClient {
     try {
       const resp = await req.request(`${effectiveBase}/api/devices`, {
         method: http.RequestMethod.GET,
+        header: pin.trim().length > 0 ? { 'X-RemoteDeck-Pin': pin.trim() } : undefined,
         connectTimeout: effectiveTimeout,
         readTimeout: effectiveTimeout,
       });
@@ -710,11 +713,11 @@ export class RemoteClient {
         }
       }
     } catch {
-      // Fallback to /api/info below
+      // Fallback to the authenticated single-host probe below
     } finally {
       req.destroy();
     }
-    const single = await this.probeHostInfo(base, 2000);
+    const single = await this.probeHostInfo(base, 2000, pin);
     return single ? [single] : [];
   }
 

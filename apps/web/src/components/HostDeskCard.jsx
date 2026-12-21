@@ -180,15 +180,13 @@ export function useHostDesk(desktopApi) {
         /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname)
       ) {
         try {
-          const r = await fetch('/api/info');
+          // The public health probe only establishes that a host is present.
+          // Detailed host status is available through the desktop IPC channel,
+          // which already carries the local control token.
+          const r = await fetch('/api/health');
           if (r.ok) {
             const info = await r.json();
-            if (info && info.deviceId) {
-              applyHostStatus({ ...info, reusedHost: true });
-              if (!desktopApi || info.pin !== undefined || info.permissions !== undefined) {
-                return true;
-              }
-            }
+            if (info?.service === 'remote-deck-host') return false;
           }
         } catch {}
       }
