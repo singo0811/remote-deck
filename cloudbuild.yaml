@@ -17,7 +17,8 @@ steps:
       - -ceu
       - |
         mkdir -p packages/host-agent/bin
-        CGO_ENABLED=0 go build -o packages/host-agent/bin/remote-native ./packages/host-agent/native
+        cd packages/host-agent/native
+        CGO_ENABLED=0 go build -o ../bin/remote-native .
 
   # Build the Rust native engine and STUN helper used by the integration tests.
   - name: 'rust:1.85-bookworm'
