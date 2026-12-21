@@ -37,24 +37,33 @@ fn now_unix_ms() -> u64 {
 }
 
 fn find_ffmpeg() -> Option<String> {
-    if let Ok(explicit) = std::env::var("REMOTEDECK_FFMPEG_PATH") {
-        let p = explicit.trim();
-        if !p.is_empty() && std::path::Path::new(p).exists() {
-            return Some(p.to_string());
-        }
-    }
-    for cand in ["ffmpeg", "C:\\ffmpeg\\bin\\ffmpeg.exe", "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe"] {
-        let mut cmd = Command::new(cand);
-        cmd.arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_hidden(&mut cmd);
-        if cmd.status().map(|s| s.success()).unwrap_or(false) {
-            return Some(cand.to_string());
-        }
-    }
-    None
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            if let Ok(explicit) = std::env::var("REMOTEDECK_FFMPEG_PATH") {
+                let p = explicit.trim();
+                if !p.is_empty() && std::path::Path::new(p).exists() {
+                    return Some(p.to_string());
+                }
+            }
+            for cand in [
+                "ffmpeg",
+                "C:\\ffmpeg\\bin\\ffmpeg.exe",
+                "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
+            ] {
+                let mut cmd = Command::new(cand);
+                cmd.arg("-version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                configure_hidden(&mut cmd);
+                if cmd.status().map(|s| s.success()).unwrap_or(false) {
+                    return Some(cand.to_string());
+                }
+            }
+            None
+        })
+        .clone()
 }
 
 fn encoder_list() -> &'static str {
@@ -98,11 +107,53 @@ fn test_encoder(encoder: &str, muxer: &str, extra: &[&str]) -> bool {
     cmd.args(extra);
     cmd.args(["-f", muxer, "pipe:1"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     configure_hidden(&mut cmd);
-    cmd.output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let has_bytes = Arc::new(AtomicBool::new(false));
+    let has_bytes_bg = Arc::clone(&has_bytes);
+    let reader_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                has_bytes_bg.store(true, Ordering::Relaxed);
+            }
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut succeeded = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                succeeded = status.success();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    if let Some(h) = reader_handle {
+        let _ = h.join();
+    }
+    succeeded && has_bytes.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone)]
@@ -116,9 +167,8 @@ pub struct ProbedEncoders {
     pub hevc_nvenc_444: bool,
     pub hevc_qsv: bool,
     pub hevc_amf: bool,
-    pub av1_nvenc: bool,
-    pub av1_qsv: bool,
-    pub av1_amf: bool,
+    pub libx264: bool,
+    pub libx265: bool,
 }
 
 pub fn probed_encoders() -> &'static ProbedEncoders {
@@ -136,22 +186,18 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
                 hevc_nvenc_444: false,
                 hevc_qsv: false,
                 hevc_amf: false,
-                av1_nvenc: false,
-                av1_qsv: false,
-                av1_amf: false,
+                libx264: false,
+                libx265: false,
             };
         }
         let h264_nvenc = test_encoder("h264_nvenc", "h264", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-pix_fmt", "yuv420p"]);
         let h264_nvenc_444 = h264_nvenc && test_encoder("h264_nvenc", "h264", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-profile:v", "high444p", "-pix_fmt", "yuv444p"]);
         let hevc_nvenc = test_encoder("hevc_nvenc", "hevc", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-pix_fmt", "yuv420p"]);
         let hevc_nvenc_444 = hevc_nvenc && test_encoder("hevc_nvenc", "hevc", &["-preset", "p4", "-tune", "ull", "-zerolatency", "1", "-profile:v", "rext", "-pix_fmt", "yuv444p"]);
-        let av1_nvenc = test_encoder("av1_nvenc", "ivf", &["-preset", "p4", "-tune", "ull", "-pix_fmt", "yuv420p"]);
         let h264_qsv = !h264_nvenc && test_encoder("h264_qsv", "h264", &["-preset", "faster", "-look_ahead", "0"]);
         let hevc_qsv = !hevc_nvenc && test_encoder("hevc_qsv", "hevc", &["-preset", "faster", "-look_ahead", "0"]);
-        let av1_qsv = !av1_nvenc && test_encoder("av1_qsv", "ivf", &["-preset", "faster"]);
         let h264_amf = !h264_nvenc && !h264_qsv && test_encoder("h264_amf", "h264", &["-quality", "speed", "-usage", "ultralowlatency"]);
         let hevc_amf = !hevc_nvenc && !hevc_qsv && test_encoder("hevc_amf", "hevc", &["-quality", "speed", "-usage", "ultralowlatency"]);
-        let av1_amf = !av1_nvenc && !av1_qsv && test_encoder("av1_amf", "ivf", &["-quality", "speed", "-usage", "ultralowlatency"]);
         let libx264 = list.contains("libx264");
         let libx265 = list.contains("libx265");
 
@@ -159,13 +205,10 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
         for (ok, name) in [
             (h264_nvenc, "h264_nvenc"),
             (hevc_nvenc, "hevc_nvenc"),
-            (av1_nvenc, "av1_nvenc"),
             (h264_qsv, "h264_qsv"),
             (hevc_qsv, "hevc_qsv"),
-            (av1_qsv, "av1_qsv"),
             (h264_amf, "h264_amf"),
             (hevc_amf, "hevc_amf"),
-            (av1_amf, "av1_amf"),
             (libx264, "libx264"),
             (libx265, "libx265"),
         ] {
@@ -175,14 +218,13 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
         }
         let h264 = h264_nvenc || h264_qsv || h264_amf || libx264;
         let hevc = hevc_nvenc || hevc_qsv || hevc_amf || libx265;
-        let av1 = av1_nvenc || av1_qsv || av1_amf;
         let chroma444 = h264_nvenc_444 || hevc_nvenc_444 || libx264 || libx265;
 
         ProbedEncoders {
             caps: VideoCapabilities {
                 h264,
                 hevc,
-                av1,
+                av1: false,
                 chroma444,
                 encoders,
             },
@@ -194,9 +236,8 @@ pub fn probed_encoders() -> &'static ProbedEncoders {
             hevc_nvenc_444,
             hevc_qsv,
             hevc_amf,
-            av1_nvenc,
-            av1_qsv,
-            av1_amf,
+            libx264,
+            libx265,
         }
     })
 }
@@ -207,7 +248,36 @@ pub fn video_capabilities() -> VideoCapabilities {
 
 pub fn video_encoder_available() -> bool {
     let caps = &probed_encoders().caps;
-    caps.h264 || caps.hevc || caps.av1
+    caps.h264 || caps.hevc
+}
+
+#[derive(Clone)]
+pub struct VideoRoiMeta {
+    pub roi: serde_json::Value,
+    pub full_width: i32,
+    pub full_height: i32,
+}
+
+fn video_roi_slot() -> &'static Mutex<Option<VideoRoiMeta>> {
+    static ROI: OnceLock<Mutex<Option<VideoRoiMeta>>> = OnceLock::new();
+    ROI.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_video_roi(roi: Option<VideoRoiMeta>) {
+    if let Ok(mut g) = video_roi_slot().lock() {
+        *g = roi;
+    }
+}
+
+pub struct VideoStartConfig<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub fps: i32,
+    pub quality: i32,
+    pub codec: &'a str,
+    pub target_kbps: i32,
+    pub chroma444: bool,
+    pub force_key: bool,
 }
 
 struct ActiveEncoder {
@@ -219,8 +289,21 @@ struct ActiveEncoder {
     fps: i32,
     kbps: i32,
     codec: String,
-    chroma444: bool,
+    requested_chroma444: bool,
     encoder_name: String,
+}
+
+impl Drop for ActiveEncoder {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn encoder_slot() -> &'static Mutex<Option<ActiveEncoder>> {
@@ -228,10 +311,12 @@ fn encoder_slot() -> &'static Mutex<Option<ActiveEncoder>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+type StdinEntry = (Arc<AtomicBool>, ChildStdin);
+
 /// Separate write lock so `stop_video_encoder()` can kill `ffmpeg` immediately
 /// without ever deadlocking against a blocked `stdin.write_all(bgra)` call.
-fn stdin_slot() -> &'static Mutex<Option<(Arc<AtomicBool>, ChildStdin)>> {
-    static STDIN: OnceLock<Mutex<Option<(Arc<AtomicBool>, ChildStdin)>>> = OnceLock::new();
+fn stdin_slot() -> &'static Mutex<Option<StdinEntry>> {
+    static STDIN: OnceLock<Mutex<Option<StdinEntry>>> = OnceLock::new();
     STDIN.get_or_init(|| Mutex::new(None))
 }
 
@@ -279,7 +364,7 @@ fn select_encoder_args(
     crf: i32,
     kbps: i32,
     chroma444: bool,
-) -> (String, &'static str, Vec<String>) {
+) -> (String, &'static str, bool, Vec<String>) {
     let p = probed_encoders();
     let max_kbps = ((kbps as f32) * 1.5).round() as i32;
     let buf_kbps = ((kbps as f32) * 3.0).round().max(2000.0) as i32;
@@ -295,43 +380,8 @@ fn select_encoder_args(
         ]
     };
 
-    if codec == "av1" && (p.av1_nvenc || p.av1_qsv || p.av1_amf) {
-        if p.av1_nvenc {
-            let mut args = bt709_args();
-            args.extend([
-                "-c:v".into(), "av1_nvenc".into(), "-preset".into(), "p4".into(),
-                "-tune".into(), "ull".into(), "-bf".into(), "0".into(),
-                "-rc-lookahead".into(), "0".into(), "-rc".into(), "vbr".into(),
-                "-cq".into(), crf.to_string(), "-b:v".into(), format!("{kbps}k"),
-                "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
-                "-pix_fmt".into(), "yuv420p".into(), "-g".into(), gop,
-            ]);
-            return ("av1_nvenc".into(), "ivf", args);
-        }
-        if p.av1_amf {
-            return (
-                "av1_amf".into(),
-                "ivf",
-                vec![
-                    "-c:v".into(), "av1_amf".into(), "-quality".into(), "speed".into(),
-                    "-usage".into(), "ultralowlatency".into(), "-b:v".into(), format!("{kbps}k"),
-                    "-maxrate".into(), format!("{max_kbps}k"), "-g".into(), gop,
-                ],
-            );
-        }
-        return (
-            "av1_qsv".into(),
-            "ivf",
-            vec![
-                "-c:v".into(), "av1_qsv".into(), "-preset".into(), "faster".into(),
-                "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
-                "-g".into(), gop,
-            ],
-        );
-    }
-
     if codec == "hevc" {
-        if p.hevc_nvenc {
+        if p.hevc_nvenc && (!chroma444 || p.hevc_nvenc_444 || !p.libx265) {
             let use_444 = chroma444 && p.hevc_nvenc_444;
             let (profile, pix) = if use_444 { ("rext", "yuv444p") } else { ("main", "yuv420p") };
             let mut args = bt709_args();
@@ -346,48 +396,42 @@ fn select_encoder_args(
                 "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
                 "-pix_fmt".into(), pix.into(), "-g".into(), gop,
             ]);
-            return ("hevc_nvenc".into(), "hevc", args);
+            return ("hevc_nvenc".into(), "hevc", use_444, args);
         }
-        if p.hevc_qsv {
-            return (
-                "hevc_qsv".into(),
-                "hevc",
-                vec![
-                    "-c:v".into(), "hevc_qsv".into(), "-preset".into(), "faster".into(),
-                    "-global_quality".into(), crf.to_string(), "-look_ahead".into(), "0".into(),
-                    "-async_depth".into(), "1".into(), "-bf".into(), "0".into(),
-                    "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
-                    "-pix_fmt".into(), "nv12".into(), "-g".into(), gop,
-                ],
-            );
+        if p.hevc_qsv && (!chroma444 || !p.libx265) {
+            let mut args = bt709_args();
+            args.extend([
+                "-c:v".into(), "hevc_qsv".into(), "-preset".into(), "faster".into(),
+                "-global_quality".into(), crf.to_string(), "-look_ahead".into(), "0".into(),
+                "-async_depth".into(), "1".into(), "-bf".into(), "0".into(),
+                "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
+                "-pix_fmt".into(), "nv12".into(), "-g".into(), gop,
+            ]);
+            return ("hevc_qsv".into(), "hevc", false, args);
         }
-        if p.hevc_amf {
-            return (
-                "hevc_amf".into(),
-                "hevc",
-                vec![
-                    "-c:v".into(), "hevc_amf".into(), "-quality".into(), "speed".into(),
-                    "-usage".into(), "ultralowlatency".into(), "-rc".into(), "cbr".into(),
-                    "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
-                    "-g".into(), gop,
-                ],
-            );
+        if p.hevc_amf && (!chroma444 || !p.libx265) {
+            let mut args = bt709_args();
+            args.extend([
+                "-c:v".into(), "hevc_amf".into(), "-quality".into(), "speed".into(),
+                "-usage".into(), "ultralowlatency".into(), "-rc".into(), "cbr".into(),
+                "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
+                "-pix_fmt".into(), "yuv420p".into(), "-g".into(), gop,
+            ]);
+            return ("hevc_amf".into(), "hevc", false, args);
         }
-        return (
-            "libx265".into(),
-            "hevc",
-            vec![
-                "-c:v".into(), "libx265".into(), "-preset".into(), "ultrafast".into(),
-                "-tune".into(), "zerolatency".into(), "-crf".into(), (crf + 2).min(34).to_string(),
-                "-pix_fmt".into(), if chroma444 { "yuv444p" } else { "yuv420p" }.into(),
-                "-g".into(), gop,
-                "-x265-params".into(), "repeat-headers=1:bframes=0:scenecut=0:rc-lookahead=0:log-level=error".into(),
-            ],
-        );
+        let mut args = bt709_args();
+        args.extend([
+            "-c:v".into(), "libx265".into(), "-preset".into(), "ultrafast".into(),
+            "-tune".into(), "zerolatency".into(), "-crf".into(), (crf + 2).min(34).to_string(),
+            "-pix_fmt".into(), if chroma444 { "yuv444p" } else { "yuv420p" }.into(),
+            "-g".into(), gop,
+            "-x265-params".into(), "repeat-headers=1:bframes=0:scenecut=0:rc-lookahead=0:log-level=error".into(),
+        ]);
+        return ("libx265".into(), "hevc", chroma444, args);
     }
 
     // Default: H.264 ultra-low-latency
-    if p.h264_nvenc {
+    if p.h264_nvenc && (!chroma444 || p.h264_nvenc_444 || !p.libx264) {
         let use_444 = chroma444 && p.h264_nvenc_444;
         let (profile, pix) = if use_444 { ("high444p", "yuv444p") } else { ("high", "yuv420p") };
         let mut args = bt709_args();
@@ -402,51 +446,41 @@ fn select_encoder_args(
             "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
             "-pix_fmt".into(), pix.into(), "-g".into(), gop,
         ]);
-        return ("h264_nvenc".into(), "h264", args);
+        return ("h264_nvenc".into(), "h264", use_444, args);
     }
-    if p.h264_qsv {
-        return (
-            "h264_qsv".into(),
-            "h264",
-            vec![
-                "-c:v".into(), "h264_qsv".into(), "-preset".into(), "faster".into(),
-                "-global_quality".into(), crf.to_string(), "-look_ahead".into(), "0".into(),
-                "-async_depth".into(), "1".into(), "-bf".into(), "0".into(),
-                "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
-                "-pix_fmt".into(), "nv12".into(), "-g".into(), gop,
-            ],
-        );
+    if p.h264_qsv && (!chroma444 || !p.libx264) {
+        let mut args = bt709_args();
+        args.extend([
+            "-c:v".into(), "h264_qsv".into(), "-preset".into(), "faster".into(),
+            "-global_quality".into(), crf.to_string(), "-look_ahead".into(), "0".into(),
+            "-async_depth".into(), "1".into(), "-bf".into(), "0".into(),
+            "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
+            "-pix_fmt".into(), "nv12".into(), "-g".into(), gop,
+        ]);
+        return ("h264_qsv".into(), "h264", false, args);
     }
-    if p.h264_amf {
-        return (
-            "h264_amf".into(),
-            "h264",
-            vec![
-                "-c:v".into(), "h264_amf".into(), "-quality".into(), "speed".into(),
-                "-usage".into(), "ultralowlatency".into(), "-rc".into(), "cbr".into(),
-                "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
-                "-g".into(), gop,
-            ],
-        );
+    if p.h264_amf && (!chroma444 || !p.libx264) {
+        let mut args = bt709_args();
+        args.extend([
+            "-c:v".into(), "h264_amf".into(), "-quality".into(), "speed".into(),
+            "-usage".into(), "ultralowlatency".into(), "-rc".into(), "cbr".into(),
+            "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k"),
+            "-pix_fmt".into(), "yuv420p".into(), "-g".into(), gop,
+        ]);
+        return ("h264_amf".into(), "h264", false, args);
     }
-    (
-        "libx264".into(),
-        "h264",
-        {
-            let mut args = bt709_args();
-            args.extend([
-                "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(),
-                "-tune".into(), "zerolatency".into(),
-                "-profile:v".into(), if chroma444 { "high444" } else { "high" }.into(),
-                "-crf".into(), crf.to_string(),
-                "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
-                "-pix_fmt".into(), if chroma444 { "yuv444p" } else { "yuv420p" }.into(),
-                "-g".into(), gop,
-                "-x264-params".into(), "repeat-headers=1:scenecut=0:bframes=0:rc-lookahead=0:aq-mode=2:slice-max-size=65000".into(),
-            ]);
-            args
-        },
-    )
+    let mut args = bt709_args();
+    args.extend([
+        "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(),
+        "-tune".into(), "zerolatency".into(),
+        "-profile:v".into(), if chroma444 { "high444" } else { "high" }.into(),
+        "-crf".into(), crf.to_string(),
+        "-maxrate".into(), format!("{max_kbps}k"), "-bufsize".into(), format!("{buf_kbps}k"),
+        "-pix_fmt".into(), if chroma444 { "yuv444p" } else { "yuv420p" }.into(),
+        "-g".into(), gop,
+        "-x264-params".into(), "repeat-headers=1:scenecut=0:bframes=0:rc-lookahead=0:aq-mode=2:slice-max-size=65000".into(),
+    ]);
+    ("libx264".into(), "h264", chroma444, args)
 }
 
 // --- Annex-B Access Unit splitter (ported 1:1 from Go video_common.go) ---
@@ -511,173 +545,153 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     Some(((1u32 << zeros) - 1).wrapping_add(val))
 }
 
-fn pump_video_packets(
-    mut stdout: impl Read,
+struct AuBuilder<'a> {
+    is_hevc: bool,
+    codec: &'a str,
     width: usize,
     height: usize,
-    codec: &str,
     chroma444: bool,
-    encoder_name: &str,
-    run_flag: &AtomicBool,
-) {
-    let is_hevc = codec == "hevc";
-    let is_av1 = codec == "av1";
-    let mut buf = vec![0u8; 256 * 1024];
+    au: Vec<u8>,
+    has_vcl: bool,
+    has_idr: bool,
+    has_vps: bool,
+    has_sps: bool,
+    has_pps: bool,
+    vps: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+}
 
-    if is_av1 {
-        while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 || !run_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let seq = VIDEO_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-            emit_video_packet(
-                &serde_json::json!({
-                    "codec": codec,
-                    "encoder": encoder_name,
-                    "key": seq == 1,
-                    "seq": seq,
-                    "ts": now_unix_ms(),
-                    "width": width,
-                    "height": height,
-                }),
-                &buf[..n],
-            );
+impl<'a> AuBuilder<'a> {
+    fn new(codec: &'a str, width: usize, height: usize, chroma444: bool) -> Self {
+        Self {
+            is_hevc: codec == "hevc",
+            codec,
+            width,
+            height,
+            chroma444,
+            au: Vec::with_capacity(256 * 1024),
+            has_vcl: false,
+            has_idr: false,
+            has_vps: false,
+            has_sps: false,
+            has_pps: false,
+            vps: Vec::new(),
+            sps: Vec::new(),
+            pps: Vec::new(),
         }
-        return;
     }
 
-    let mut acc: Vec<u8> = Vec::with_capacity(512 * 1024);
-    let mut au: Vec<u8> = Vec::with_capacity(256 * 1024);
-    let mut au_has_vcl = false;
-    let mut au_has_idr = false;
-    let mut au_has_vps = false;
-    let mut au_has_sps = false;
-    let mut au_has_pps = false;
-    let mut vps: Vec<u8> = Vec::new();
-    let mut sps: Vec<u8> = Vec::new();
-    let mut pps: Vec<u8> = Vec::new();
+    fn clear_au(&mut self) {
+        self.au.clear();
+        self.has_vcl = false;
+        self.has_idr = false;
+        self.has_vps = false;
+        self.has_sps = false;
+        self.has_pps = false;
+    }
 
-    let flush = |au: &mut Vec<u8>,
-                 au_has_vcl: &mut bool,
-                 au_has_idr: &mut bool,
-                 au_has_vps: &mut bool,
-                 au_has_sps: &mut bool,
-                 au_has_pps: &mut bool,
-                 vps: &[u8],
-                 sps: &[u8],
-                 pps: &[u8]| {
-        if !*au_has_vcl || !run_flag.load(Ordering::Relaxed) {
-            au.clear();
-            *au_has_vcl = false;
-            *au_has_idr = false;
-            *au_has_vps = false;
-            *au_has_sps = false;
-            *au_has_pps = false;
+    fn flush(&mut self, run_flag: &AtomicBool) {
+        if !self.has_vcl || !run_flag.load(Ordering::Relaxed) {
+            self.clear_au();
             return;
         }
         let seq = VIDEO_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let mut meta = serde_json::json!({
-            "codec": codec,
-            "key": *au_has_idr,
+            "codec": self.codec,
+            "key": self.has_idr,
             "seq": seq,
             "ts": now_unix_ms(),
-            "width": width,
-            "height": height,
+            "width": self.width,
+            "height": self.height,
         });
-        if chroma444 {
+        if self.chroma444 {
             meta["chroma444"] = serde_json::Value::Bool(true);
         }
-
-        let need_hevc_hdr = is_hevc
-            && *au_has_idr
-            && (!*au_has_vps || !*au_has_sps || !*au_has_pps)
-            && !vps.is_empty()
-            && !sps.is_empty()
-            && !pps.is_empty();
-        let need_h264_hdr = !is_hevc
-            && *au_has_idr
-            && (!*au_has_sps || !*au_has_pps)
-            && !sps.is_empty()
-            && !pps.is_empty();
-
-        if need_hevc_hdr || need_h264_hdr {
-            let mut combined = Vec::with_capacity(vps.len() + sps.len() + pps.len() + au.len());
-            if need_hevc_hdr {
-                if !*au_has_vps {
-                    combined.extend_from_slice(vps);
-                }
-                if !*au_has_sps {
-                    combined.extend_from_slice(sps);
-                }
-                if !*au_has_pps {
-                    combined.extend_from_slice(pps);
-                }
-            } else {
-                combined.extend_from_slice(sps);
-                combined.extend_from_slice(pps);
+        if let Ok(rg) = video_roi_slot().lock() {
+            if let Some(ref r) = *rg {
+                meta["roi"] = r.roi.clone();
+                meta["fullWidth"] = serde_json::json!(r.full_width);
+                meta["fullHeight"] = serde_json::json!(r.full_height);
             }
-            combined.extend_from_slice(au);
-            emit_video_packet(&meta, &combined);
-        } else {
-            emit_video_packet(&meta, au);
         }
 
-        au.clear();
-        *au_has_vcl = false;
-        *au_has_idr = false;
-        *au_has_vps = false;
-        *au_has_sps = false;
-        *au_has_pps = false;
-    };
+        let need_hevc_hdr = self.is_hevc
+            && self.has_idr
+            && (!self.has_vps || !self.has_sps || !self.has_pps)
+            && !self.vps.is_empty()
+            && !self.sps.is_empty()
+            && !self.pps.is_empty();
+        let need_h264_hdr = !self.is_hevc
+            && self.has_idr
+            && (!self.has_sps || !self.has_pps)
+            && !self.sps.is_empty()
+            && !self.pps.is_empty();
 
-    let consume = |nal: &[u8],
-                   au: &mut Vec<u8>,
-                   au_has_vcl: &mut bool,
-                   au_has_idr: &mut bool,
-                   au_has_vps: &mut bool,
-                   au_has_sps: &mut bool,
-                   au_has_pps: &mut bool,
-                   vps: &mut Vec<u8>,
-                   sps: &mut Vec<u8>,
-                   pps: &mut Vec<u8>| {
+        if need_hevc_hdr || need_h264_hdr {
+            let mut combined =
+                Vec::with_capacity(self.vps.len() + self.sps.len() + self.pps.len() + self.au.len());
+            if need_hevc_hdr {
+                if !self.has_vps {
+                    combined.extend_from_slice(&self.vps);
+                }
+                if !self.has_sps {
+                    combined.extend_from_slice(&self.sps);
+                }
+                if !self.has_pps {
+                    combined.extend_from_slice(&self.pps);
+                }
+            } else {
+                combined.extend_from_slice(&self.sps);
+                combined.extend_from_slice(&self.pps);
+            }
+            combined.extend_from_slice(&self.au);
+            emit_video_packet(&meta, &combined);
+        } else {
+            emit_video_packet(&meta, &self.au);
+        }
+        self.clear_au();
+    }
+
+    fn consume(&mut self, nal: &[u8], run_flag: &AtomicBool) {
         let header = start_code_len(nal);
         if header >= nal.len() {
             return;
         }
-        if is_hevc {
+        if self.is_hevc {
             let nal_type = (nal[header] >> 1) & 0x3F;
             let is_vcl = nal_type <= 31;
             if is_vcl {
                 let first_slice = header + 2 >= nal.len() || (nal[header + 2] & 0x80) != 0;
                 if first_slice {
-                    flush(au, au_has_vcl, au_has_idr, au_has_vps, au_has_sps, au_has_pps, vps, sps, pps);
+                    self.flush(run_flag);
                 }
                 if (16..=21).contains(&nal_type) {
-                    *au_has_idr = true;
+                    self.has_idr = true;
                 }
             } else if matches!(nal_type, 32 | 33 | 34 | 35 | 39) {
-                flush(au, au_has_vcl, au_has_idr, au_has_vps, au_has_sps, au_has_pps, vps, sps, pps);
+                self.flush(run_flag);
             }
             match nal_type {
                 32 => {
-                    vps.clear();
-                    vps.extend_from_slice(nal);
-                    *au_has_vps = true;
+                    self.vps.clear();
+                    self.vps.extend_from_slice(nal);
+                    self.has_vps = true;
                 }
                 33 => {
-                    sps.clear();
-                    sps.extend_from_slice(nal);
-                    *au_has_sps = true;
+                    self.sps.clear();
+                    self.sps.extend_from_slice(nal);
+                    self.has_sps = true;
                 }
                 34 => {
-                    pps.clear();
-                    pps.extend_from_slice(nal);
-                    *au_has_pps = true;
+                    self.pps.clear();
+                    self.pps.extend_from_slice(nal);
+                    self.has_pps = true;
                 }
                 _ => {}
             }
-            au.extend_from_slice(nal);
-            *au_has_vcl = *au_has_vcl || is_vcl;
+            self.au.extend_from_slice(nal);
+            self.has_vcl = self.has_vcl || is_vcl;
             return;
         }
 
@@ -685,84 +699,68 @@ fn pump_video_packets(
         let is_vcl = (1..=5).contains(&nal_type);
         if is_vcl {
             if first_mb_in_slice(nal).unwrap_or(0) == 0 {
-                flush(au, au_has_vcl, au_has_idr, au_has_vps, au_has_sps, au_has_pps, vps, sps, pps);
+                self.flush(run_flag);
             }
         } else if (6..=9).contains(&nal_type) {
-            flush(au, au_has_vcl, au_has_idr, au_has_vps, au_has_sps, au_has_pps, vps, sps, pps);
+            self.flush(run_flag);
         }
         match nal_type {
-            5 => *au_has_idr = true,
+            5 => self.has_idr = true,
             7 => {
-                sps.clear();
-                sps.extend_from_slice(nal);
-                *au_has_sps = true;
+                self.sps.clear();
+                self.sps.extend_from_slice(nal);
+                self.has_sps = true;
             }
             8 => {
-                pps.clear();
-                pps.extend_from_slice(nal);
-                *au_has_pps = true;
+                self.pps.clear();
+                self.pps.extend_from_slice(nal);
+                self.has_pps = true;
             }
             _ => {}
         }
-        au.extend_from_slice(nal);
-        *au_has_vcl = *au_has_vcl || is_vcl;
-    };
-
-    loop {
-        match stdout.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                acc.extend_from_slice(&buf[..n]);
-                loop {
-                    let Some(start) = find_start_code(&acc, 0) else {
-                        break;
-                    };
-                    let sc_len = start_code_len(&acc[start..]);
-                    let Some(next) = find_start_code(&acc, start + sc_len) else {
-                        if start > 0 {
-                            acc.drain(0..start);
-                        }
-                        break;
-                    };
-                    let nal = acc[start..next].to_vec();
-                    acc.drain(0..next);
-                    consume(
-                        &nal,
-                        &mut au,
-                        &mut au_has_vcl,
-                        &mut au_has_idr,
-                        &mut au_has_vps,
-                        &mut au_has_sps,
-                        &mut au_has_pps,
-                        &mut vps,
-                        &mut sps,
-                        &mut pps,
-                    );
-                }
-            }
-            _ => {
-                if let Some(start) = find_start_code(&acc, 0) {
-                    let tail = acc[start..].to_vec();
-                    consume(
-                        &tail,
-                        &mut au,
-                        &mut au_has_vcl,
-                        &mut au_has_idr,
-                        &mut au_has_vps,
-                        &mut au_has_sps,
-                        &mut au_has_pps,
-                        &mut vps,
-                        &mut sps,
-                        &mut pps,
-                    );
-                }
-                flush(&mut au, &mut au_has_vcl, &mut au_has_idr, &mut au_has_vps, &mut au_has_sps, &mut au_has_pps, &vps, &sps, &pps);
-                break;
-            }
-        }
+        self.au.extend_from_slice(nal);
+        self.has_vcl = self.has_vcl || is_vcl;
     }
 }
 
-pub fn stop_video_encoder() {
+fn pump_video_packets(
+    mut stdout: impl Read,
+    width: usize,
+    height: usize,
+    codec: &str,
+    chroma444: bool,
+    run_flag: &AtomicBool,
+) {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut acc: Vec<u8> = Vec::with_capacity(512 * 1024);
+    let mut builder = AuBuilder::new(codec, width, height, chroma444);
+
+    while let Ok(n) = stdout.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        acc.extend_from_slice(&buf[..n]);
+        while let Some(start) = find_start_code(&acc, 0) {
+            let sc_len = start_code_len(&acc[start..]);
+            let Some(next) = find_start_code(&acc, start + sc_len) else {
+                if start > 0 {
+                    acc.drain(0..start);
+                }
+                break;
+            };
+            let nal = acc[start..next].to_vec();
+            acc.drain(0..next);
+            builder.consume(&nal, run_flag);
+        }
+    }
+    if let Some(start) = find_start_code(&acc, 0) {
+        let tail = acc[start..].to_vec();
+        builder.consume(&tail, run_flag);
+    }
+    builder.flush(run_flag);
+}
+
+fn stop_video_encoder_locked() {
     let old = encoder_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(mut enc) = old {
         enc.running.store(false, Ordering::SeqCst);
@@ -776,29 +774,27 @@ pub fn stop_video_encoder() {
     }
 }
 
-pub fn start_video_encoder_if_needed(
-    width: usize,
-    height: usize,
-    fps: i32,
-    quality: i32,
-    codec: &str,
-    target_kbps: i32,
-    chroma444: bool,
-    force_key: bool,
-) -> Result<String, String> {
-    let w = width & !1;
-    let h = height & !1;
+pub fn stop_video_encoder() {
+    let _life = lifecycle_lock().lock();
+    stop_video_encoder_locked();
+}
+
+pub fn start_video_encoder_if_needed(cfg: VideoStartConfig<'_>) -> Result<(String, bool), String> {
+    let _life = lifecycle_lock()
+        .lock()
+        .map_err(|_| "video lifecycle lock poisoned".to_string())?;
+    let w = cfg.width & !1;
+    let h = cfg.height & !1;
     if w < 64 || h < 64 {
         return Err("invalid video dimensions".into());
     }
-    let norm_fps = fps.clamp(10, 120);
-    let norm_codec = match codec {
+    let norm_fps = cfg.fps.clamp(10, 120);
+    let norm_codec = match cfg.codec {
         "hevc" => "hevc",
-        "av1" => "av1",
         _ => "h264",
     };
-    let kbps = resolve_target_kbps(w, h, norm_fps, quality, target_kbps);
-    let crf = encoder_sharp_crf(quality);
+    let kbps = resolve_target_kbps(w, h, norm_fps, cfg.quality, cfg.target_kbps);
+    let crf = encoder_sharp_crf(cfg.quality);
 
     let (prev_w, prev_h, prev_k) = {
         let guard = encoder_slot().lock().map_err(|_| "encoder lock poisoned".to_string())?;
@@ -808,13 +804,14 @@ pub fn start_video_encoder_if_needed(
                 && enc.height == h
                 && enc.fps == norm_fps
                 && enc.codec == norm_codec
-                && enc.chroma444 == chroma444
+                && enc.requested_chroma444 == cfg.chroma444
                 && !bitrate_changed_enough(enc.kbps, kbps);
-            // Cooldown force_key restarts so rapid keyframe requests never enter a restart freeze loop.
+            // Short cooldown on force_key restarts prevents rapid keyframe storms
+            // while keeping interactive packet-loss recovery responsive.
             let allow_reuse = params_match
-                && (!force_key || enc.started_at.elapsed() < Duration::from_millis(2000));
+                && (!cfg.force_key || enc.started_at.elapsed() < Duration::from_millis(400));
             if allow_reuse {
-                return Ok(enc.encoder_name.clone());
+                return Ok((enc.encoder_name.clone(), false));
             }
             (enc.width, enc.height, enc.kbps)
         } else {
@@ -822,13 +819,13 @@ pub fn start_video_encoder_if_needed(
         }
     };
 
-    stop_video_encoder();
+    stop_video_encoder_locked();
 
     let Some(ffmpeg) = find_ffmpeg() else {
         return Err("ffmpeg not available".into());
     };
-    let (encoder_name, mux_fmt, enc_args) =
-        select_encoder_args(norm_codec, norm_fps, crf, kbps, chroma444);
+    let (encoder_name, mux_fmt, actual_chroma444, enc_args) =
+        select_encoder_args(norm_codec, norm_fps, crf, kbps, cfg.chroma444);
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -884,15 +881,14 @@ pub fn start_video_encoder_if_needed(
     let run_flag = Arc::new(AtomicBool::new(true));
     let run_flag_reader = Arc::clone(&run_flag);
     let codec_owned = norm_codec.to_string();
-    let enc_name_clone = encoder_name.clone();
     thread::spawn(move || {
-        pump_video_packets(stdout, w, h, &codec_owned, chroma444, &enc_name_clone, &run_flag_reader);
+        pump_video_packets(stdout, w, h, &codec_owned, actual_chroma444, &run_flag_reader);
         let tail = stderr_tail.lock().map(|g| g.trim().to_string()).unwrap_or_default();
         if run_flag_reader.swap(false, Ordering::SeqCst) {
             if !tail.is_empty() {
                 emit_json(&serde_json::json!({ "op": "video_error", "error": tail }));
             } else {
-                emit_json(&serde_json::json!({ "op": "video_exit" }));
+                emit_json(&serde_json::json!({ "op": "video_exit", "code": 1 }));
             }
         }
     });
@@ -911,7 +907,7 @@ pub fn start_video_encoder_if_needed(
             fps: norm_fps,
             kbps,
             codec: norm_codec.to_string(),
-            chroma444,
+            requested_chroma444: cfg.chroma444,
             encoder_name: encoder_name.clone(),
         });
     }
@@ -926,7 +922,7 @@ pub fn start_video_encoder_if_needed(
         "kbps": kbps,
         "crf": crf,
         "codec": norm_codec,
-        "chroma444": chroma444,
+        "chroma444": actual_chroma444,
         "encoder": encoder_name,
         "prevW": prev_w,
         "prevH": prev_h,
@@ -936,7 +932,7 @@ pub fn start_video_encoder_if_needed(
         "engine": "rust",
     }));
 
-    Ok(encoder_name)
+    Ok((encoder_name, true))
 }
 
 pub fn push_video_bgra(bgra: &[u8]) -> Result<(), String> {

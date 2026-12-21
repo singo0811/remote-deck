@@ -59,7 +59,7 @@ export class FileService {
     );
     const ok = roots.some((root) => {
       const rel = path.relative(root, resolved);
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
     });
     if (!ok) {
       throw new Error(`Access denied outside allowed roots: ${resolved}`);
@@ -370,9 +370,11 @@ export class FileService {
     if (!entry) throw new Error(`Unknown upload transferId: ${transferId}`);
     if (entry.error) throw entry.error;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    await new Promise((resolve, reject) => {
-      entry.stream.write(buf, (err) => (err ? reject(err) : resolve()));
-    });
+    const needDrain = !entry.stream.write(buf);
+    if (needDrain) {
+      await once(entry.stream, 'drain');
+    }
+    if (entry.error) throw entry.error;
     entry.written += buf.length;
     return { written: entry.written, total: entry.total };
   }

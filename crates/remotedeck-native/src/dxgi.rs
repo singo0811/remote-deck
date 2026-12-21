@@ -90,6 +90,8 @@ const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 const D3D11_SDK_VERSION: u32 = 7;
 const D3D11_USAGE_STAGING: u32 = 3;
 const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
+const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91;
 const D3D11_MAP_READ: u32 = 1;
 const DXGI_ERROR_WAIT_TIMEOUT: u32 = 0x887A_0027;
 const DXGI_ERROR_ACCESS_LOST: u32 = 0x887A_0026;
@@ -331,6 +333,17 @@ impl DxgiCapturer {
                 std::mem::transmute(com_method(src_tex, 10));
             let mut desc: D3d11Texture2dDesc = std::mem::zeroed();
             get_desc(src_tex, &mut desc);
+            if desc.format != DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            {
+                return Err(format!("unsupported DXGI format: {}", desc.format));
+            }
+            if desc.width as i32 != self.src_w || desc.height as i32 != self.src_h {
+                return Err(format!(
+                    "DXGI surface dimension mismatch: {}x{} != {}x{}",
+                    desc.width, desc.height, self.src_w, self.src_h
+                ));
+            }
             desc.usage = D3D11_USAGE_STAGING;
             desc.bind_flags = 0;
             desc.cpu_access_flags = D3D11_CPU_ACCESS_READ;
@@ -355,17 +368,12 @@ impl DxgiCapturer {
         }
     }
 
-    fn copy_scaled(
-        src: *const u8,
-        row_pitch: usize,
-        src_w: usize,
-        src_h: usize,
-        out_w: usize,
-        out_h: usize,
-        dst: &mut Vec<u8>,
-        x_map: &mut Vec<(usize, usize, u32)>,
-        x_map_key: &mut (usize, usize),
-    ) {
+    fn copy_scaled(&mut self, src: *const u8, row_pitch: usize, out_w: usize, out_h: usize) {
+        let src_w = self.src_w as usize;
+        let src_h = self.src_h as usize;
+        let dst = &mut self.cached_bgra;
+        let x_map = &mut self.x_map;
+        let x_map_key = &mut self.x_map_key;
         let need = out_w * out_h * 4;
         if dst.len() != need {
             dst.resize(need, 0);
@@ -561,17 +569,22 @@ impl DxgiCapturer {
                 self.disabled_until = Some(Instant::now() + Duration::from_secs(2));
                 return Err(format!("staging Map failed: 0x{:08x}", hr_m as u32));
             }
+            let min_pitch = (self.src_w as usize).saturating_mul(4);
+            if (mapped.row_pitch as usize) < min_pitch {
+                unmap_fn(self.context, self.staging, 0);
+                self.release();
+                self.disabled_until = Some(Instant::now() + Duration::from_secs(5));
+                return Err(format!(
+                    "invalid DXGI row_pitch {} < {}",
+                    mapped.row_pitch, min_pitch
+                ));
+            }
 
-            Self::copy_scaled(
+            self.copy_scaled(
                 mapped.p_data,
                 mapped.row_pitch as usize,
-                self.src_w as usize,
-                self.src_h as usize,
                 out_w as usize,
                 out_h as usize,
-                &mut self.cached_bgra,
-                &mut self.x_map,
-                &mut self.x_map_key,
             );
             unmap_fn(self.context, self.staging, 0);
             self.cached_w = out_w;

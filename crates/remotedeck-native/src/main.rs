@@ -230,16 +230,16 @@ fn main() {
             CMD_VIDEO_START => {
                 if let Ok(req) = serde_json::from_slice::<VideoStartReq>(&frame.payload) {
                     let codec = if req.codec.is_empty() { "h264" } else { req.codec.as_str() };
-                    if let Err(err) = video::start_video_encoder_if_needed(
-                        req.width,
-                        req.height,
-                        req.fps,
-                        req.quality,
+                    if let Err(err) = video::start_video_encoder_if_needed(video::VideoStartConfig {
+                        width: req.width,
+                        height: req.height,
+                        fps: req.fps,
+                        quality: req.quality,
                         codec,
-                        req.target_kbps,
-                        req.chroma444,
-                        false,
-                    ) {
+                        target_kbps: req.target_kbps,
+                        chroma444: req.chroma444,
+                        force_key: false,
+                    }) {
                         emit_json(&serde_json::json!({
                             "op": "video_error",
                             "error": err,
@@ -266,17 +266,20 @@ fn main() {
             }
 
             CMD_SYS_INFO => {
-                let req: ReqIdOnly = serde_json::from_slice(&frame.payload).unwrap_or_default();
-                let caps = video::video_capabilities();
-                emit_json(&serde_json::json!({
-                    "reqId": req.req_id,
-                    "op": "sysinfo",
-                    "engine": "rust",
-                    "elevated": privacy::is_process_elevated(),
-                    "videoEncoder": video::video_encoder_available(),
-                    "videoCapabilities": caps,
-                    "features": ["dxgi_capture", "single_window_capture", "amd_amf", "av1_probe", "wasapi_audio", "conpty", "priority_control", "pty_replay"],
-                }));
+                let payload = frame.payload;
+                thread::spawn(move || {
+                    let req: ReqIdOnly = serde_json::from_slice(&payload).unwrap_or_default();
+                    let caps = video::video_capabilities();
+                    emit_json(&serde_json::json!({
+                        "reqId": req.req_id,
+                        "op": "sysinfo",
+                        "engine": "rust",
+                        "elevated": privacy::is_process_elevated(),
+                        "videoEncoder": video::video_encoder_available(),
+                        "videoCapabilities": caps,
+                        "features": ["dxgi_capture", "single_window_capture", "amd_amf", "wasapi_audio", "conpty", "priority_control", "pty_replay", "separate_cursor"],
+                    }));
+                });
             }
 
             CMD_DISPLAY_MODE => {
@@ -341,9 +344,12 @@ fn main() {
             }
 
             CMD_PTY_CLOSE => {
-                if let Ok(req) = serde_json::from_slice::<PtyCloseReq>(&frame.payload) {
-                    pty::close_pty(&req.id);
-                }
+                let payload = frame.payload;
+                thread::spawn(move || {
+                    if let Ok(req) = serde_json::from_slice::<PtyCloseReq>(&payload) {
+                        pty::close_pty(&req.id);
+                    }
+                });
             }
 
             _ => {}

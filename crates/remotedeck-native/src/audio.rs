@@ -3,22 +3,24 @@
 
 use crate::ipc::emit_json;
 use remotedeck_protocol::EVT_AUDIO_FRAME;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 static AUDIO_RUNNING: AtomicBool = AtomicBool::new(false);
 static AUDIO_LOW_BW: AtomicBool = AtomicBool::new(false);
+static AUDIO_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn start_audio_capture(low_bandwidth: bool) {
     AUDIO_LOW_BW.store(low_bandwidth, Ordering::SeqCst);
     if AUDIO_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let gen = AUDIO_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg(windows)]
-    thread::spawn(|| {
+    thread::spawn(move || {
         let mut backoff_ms = 300u64;
-        while AUDIO_RUNNING.load(Ordering::SeqCst) {
-            match run_wasapi_loop() {
+        while AUDIO_RUNNING.load(Ordering::SeqCst) && AUDIO_GEN.load(Ordering::SeqCst) == gen {
+            match run_wasapi_loop(gen) {
                 Ok(true) => {
                     backoff_ms = 300;
                     thread::sleep(std::time::Duration::from_millis(backoff_ms));
@@ -34,12 +36,15 @@ pub fn start_audio_capture(low_bandwidth: bool) {
                 }
             }
         }
-        AUDIO_RUNNING.store(false, Ordering::SeqCst);
+        if AUDIO_GEN.load(Ordering::SeqCst) == gen {
+            AUDIO_RUNNING.store(false, Ordering::SeqCst);
+        }
     });
 }
 
 pub fn stop_audio_capture() {
     AUDIO_RUNNING.store(false, Ordering::SeqCst);
+    AUDIO_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
 const STEP_TABLE: [i32; 89] = [
@@ -217,7 +222,24 @@ unsafe fn com_release(obj: *mut std::ffi::c_void) {
 }
 
 #[cfg(windows)]
-fn run_wasapi_loop() -> Result<bool, String> {
+unsafe fn get_device_id(device: *mut std::ffi::c_void) -> Option<String> {
+    let get_id: extern "system" fn(*mut std::ffi::c_void, *mut *mut u16) -> i32 =
+        std::mem::transmute(com_method(device, 5));
+    let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+    if get_id(device, &mut wide_ptr) < 0 || wide_ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 512 && *wide_ptr.add(len) != 0 {
+        len += 1;
+    }
+    let id = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, len));
+    CoTaskMemFree(wide_ptr as *mut std::ffi::c_void);
+    Some(id)
+}
+
+#[cfg(windows)]
+fn run_wasapi_loop(gen: u64) -> Result<bool, String> {
     use std::ffi::c_void;
     use std::ptr;
     unsafe {
@@ -246,6 +268,7 @@ fn run_wasapi_loop() -> Result<bool, String> {
             com_release(enumerator);
             return Err(format!("GetDefaultAudioEndpoint failed: 0x{:08x}", hr_dev as u32));
         }
+        let init_dev_id = get_device_id(device);
 
         let activate: extern "system" fn(*mut c_void, *const Guid, u32, *mut c_void, *mut *mut c_void) -> i32 =
             std::mem::transmute(com_method(device, 3));
@@ -271,6 +294,15 @@ fn run_wasapi_loop() -> Result<bool, String> {
         let src_ch = wfx_ref.n_channels as usize;
         let bits = wfx_ref.w_bits_per_sample as usize;
         let block_align = wfx_ref.n_block_align as usize;
+        if src_ch == 0 || src_rate == 0 || block_align == 0 {
+            CoTaskMemFree(wfx_ptr as *mut c_void);
+            com_release(client);
+            com_release(enumerator);
+            return Err(format!(
+                "invalid WASAPI mix format: rate={} ch={} block_align={}",
+                src_rate, src_ch, block_align
+            ));
+        }
         let is_float = if wfx_ref.w_format_tag == 3 {
             true
         } else if wfx_ref.w_format_tag == 0xFFFE && wfx_ref.cb_size >= 22 {
@@ -321,9 +353,28 @@ fn run_wasapi_loop() -> Result<bool, String> {
 
         let mut pcm_buf: Vec<u8> = Vec::with_capacity((src_rate as usize / 20) * out_ch * 2);
         let mut rebound = false;
+        let mut last_low = AUDIO_LOW_BW.load(Ordering::SeqCst);
+        let mut endpoint_poll_ticks: u32 = 0;
 
-        while AUDIO_RUNNING.load(Ordering::SeqCst) {
+        while AUDIO_RUNNING.load(Ordering::SeqCst) && AUDIO_GEN.load(Ordering::SeqCst) == gen {
             thread::sleep(std::time::Duration::from_millis(15));
+            endpoint_poll_ticks += 1;
+            if endpoint_poll_ticks >= 100 {
+                endpoint_poll_ticks = 0;
+                if let Some(ref orig_id) = init_dev_id {
+                    let mut cur_dev: *mut c_void = ptr::null_mut();
+                    if get_default(enumerator, 0, 0, &mut cur_dev) >= 0 && !cur_dev.is_null() {
+                        let cur_id = get_device_id(cur_dev);
+                        com_release(cur_dev);
+                        if let Some(cid) = cur_id {
+                            if &cid != orig_id {
+                                rebound = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             loop {
                 let mut pkt_frames = 0u32;
                 let r = get_next(cap, &mut pkt_frames) as u32;
@@ -361,6 +412,12 @@ fn run_wasapi_loop() -> Result<bool, String> {
                             let sample_i16: i16 = if is_float && bytes_per_sample == 4 && s_off + 4 <= raw.len() {
                                 let v = f32::from_le_bytes([raw[s_off], raw[s_off + 1], raw[s_off + 2], raw[s_off + 3]]);
                                 (v.clamp(-1.0, 1.0) * 32767.0) as i16
+                            } else if !is_float && bytes_per_sample == 4 && s_off + 4 <= raw.len() {
+                                // 32-bit signed integer PCM: take upper 16 bits (MSB).
+                                i16::from_le_bytes([raw[s_off + 2], raw[s_off + 3]])
+                            } else if !is_float && bytes_per_sample == 3 && s_off + 3 <= raw.len() {
+                                // 24-bit signed integer PCM: take upper 16 bits (MSB).
+                                i16::from_le_bytes([raw[s_off + 1], raw[s_off + 2]])
                             } else if bytes_per_sample >= 2 && s_off + 2 <= raw.len() {
                                 i16::from_le_bytes([raw[s_off], raw[s_off + 1]])
                             } else {
@@ -374,6 +431,10 @@ fn run_wasapi_loop() -> Result<bool, String> {
                     }
                     if non_zero {
                         let low = AUDIO_LOW_BW.load(Ordering::SeqCst);
+                        if low != last_low {
+                            pcm_buf.clear();
+                            last_low = low;
+                        }
                         let (chunk, out_rate) = if low && src_rate >= 32000 {
                             (decimate_2x(&tmp, out_ch), src_rate / 2)
                         } else {

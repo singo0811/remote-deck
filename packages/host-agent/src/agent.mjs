@@ -430,7 +430,7 @@ function wrapWsTransport(ws, channelName, remoteAddress = '') {
   };
 }
 
-function wrapDataChannelTransport(dc) {
+function wrapDataChannelTransport(dc, remoteAddress = '') {
   let peerChunking = false;
   let nextMsgId = 1;
   const getMaxMessageSize = () => (
@@ -440,6 +440,7 @@ function wrapDataChannelTransport(dc) {
   );
   return {
     channelName: 'webrtc',
+    remoteAddress: String(remoteAddress || ''),
     isOpen: () => dc.readyState === 'open',
     getBufferedAmount: () => dc.bufferedAmount || 0,
     setChunking: (enabled) => {
@@ -458,14 +459,17 @@ function wrapDataChannelTransport(dc) {
     },
     sendBinary: (u8) => {
       if (dc.readyState !== 'open') return false;
+      if (!u8 || u8.byteLength > DC_MAX_MESSAGE_BYTES) return false;
       try {
         if (peerChunking && u8.byteLength > DC_CHUNK_PAYLOAD_BYTES) {
           const msgId = nextMsgId;
           nextMsgId = (nextMsgId + 1) >>> 0 || 1;
+          let sent = 0;
           for (const packet of packetizeDcMessage(msgId, u8)) {
             dc.send(Buffer.from(packet));
+            sent += 1;
           }
-          return true;
+          return sent > 0;
         }
         if (u8.byteLength > getMaxMessageSize()) {
           return false;
@@ -544,7 +548,7 @@ export async function loadOrCreateIdentity(configPath, overrides = {}) {
       await fs.writeFile(
         configPath,
         JSON.stringify({ ...saved, deviceId, pin, deviceName, permanentPin, passwordMode, agentKey }, null, 2),
-        'utf8',
+        { encoding: 'utf8', mode: 0o600 },
       );
     } catch (err) {
       if ((err?.code === 'EACCES' || err?.code === 'EPERM') && !overrides.strictPersist) {
@@ -670,7 +674,27 @@ export class HostAgent {
     /** @type {Map<string, any>} */
     this.rtcPeers = new Map(); // sessionId -> { pc, pendingCandidates }
     /** @type {Map<string, any>} */
-    this.ptyOwners = new Map(); // ptyId -> session
+    this.ptyOwners = new Map(); // ptyId -> { session, clientId }
+    this.zipInFlight = false;
+
+    this.native.on('exit', () => {
+      this.clipboardWatchActive = false;
+      this.privacyEnabled = false;
+      this.lastVideoState = null;
+      const deadPtys = [...this.ptyOwners.entries()];
+      this.ptyOwners.clear();
+      for (const [id, owner] of deadPtys) {
+        try {
+          owner.session.ownedPtys?.delete?.(id);
+          owner.session.sendJson?.({ type: MSG.PTY_EXIT, id: owner.clientId, code: -1 });
+        } catch {}
+      }
+      if (!this.stopped) {
+        if (this.clipboardWatchers.size > 0) this.#syncClipboardWatch();
+        if (this.audioSessions.size > 0) this.#syncAudioStream();
+        this.#notifyStatus();
+      }
+    });
 
     this.native.on('audio_frame', ({ meta, pcm }) => {
       if (this.audioSessions.size === 0 || !pcm || pcm.length === 0) return;
@@ -707,7 +731,7 @@ export class HostAgent {
           this.videoOwner.sendJson({ type: MSG.SCREEN_CONFIG, streamState: this.lastVideoState });
         }
       } else if (
-        (msg?.op === 'video_error' || (msg?.op === 'video_exit' && msg.code && msg.code !== 0)) &&
+        (msg?.op === 'video_error' || (msg?.op === 'video_exit' && msg.code !== 0)) &&
         this.videoOwner?.transport?.isOpen?.()
       ) {
         this.videoOwner.fallbackToJpeg?.(msg.error || `video encoder exited (${msg.code || 'error'})`);
@@ -1481,7 +1505,7 @@ export class HostAgent {
       const permOk =
         (this.passwordMode === 'permanent' || this.passwordMode === 'both') &&
         Boolean(this.permanentPin) &&
-        (sha256Equal(clean, this.permanentPin) || sha256Equal(upper, this.permanentPin.toUpperCase()));
+        sha256Equal(clean, this.permanentPin);
       return tempOk || permOk;
     };
     const checkHttpPinAttempt = (req, candidate) => {
@@ -1558,6 +1582,7 @@ export class HostAgent {
         };
         const forbid = () => forbidOrLocked({ locked: false });
         if (url.pathname === '/api/info' || url.pathname === '/api/health') {
+          const proxied = hasProxyHeaders(req);
           const baseInfo = {
             ok: true,
             service: 'remote-deck-host',
@@ -1568,15 +1593,17 @@ export class HostAgent {
             hostVersion: HOST_AGENT_VERSION,
             permissions: this.permissions,
             displays: this.displays,
-            lanEndpoints: this.getLanEndpoints(),
-            tunnelUrl: this.tunnelUrl,
-            relayUrl: this.relayUrl,
-            relayConnected: Boolean(this.relayConnected),
-            relayState: this.relayWs ? this.relayWs.readyState : -1,
-            relayError: this.lastRelayError || '',
+            ...(proxied ? {} : {
+              lanEndpoints: this.getLanEndpoints(),
+              tunnelUrl: this.tunnelUrl,
+              relayUrl: this.relayUrl,
+              relayConnected: Boolean(this.relayConnected),
+              relayState: this.relayWs ? this.relayWs.readyState : -1,
+              relayError: this.lastRelayError || '',
+              mac: this.mac || '',
+            }),
             passwordMode: this.passwordMode,
             hasPermanentPin: Boolean(this.permanentPin),
-            mac: this.mac || '',
           };
           const payload = directLoopback && sameOrigin && hasValidControlToken(req)
             ? { ...this.getHostStatus(), ...baseInfo, pin: this.pin }
@@ -1693,13 +1720,21 @@ export class HostAgent {
               res.end(JSON.stringify({ ok: false, error: 'Missing dir' }));
               return;
             }
-            const resolvedDir = path.resolve(nextDir);
             if (!Array.isArray(this.hotWebAllowedRoots) || this.hotWebAllowedRoots.length === 0) {
               res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({ ok: false, error: 'Hot-web updates are disabled' }));
               return;
             }
-            const insideAllowed = this.hotWebAllowedRoots.some((root) => {
+            const resolvedDir = await fs.realpath(path.resolve(nextDir)).catch(() => null);
+            if (!resolvedDir) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Hot-web directory not found' }));
+              return;
+            }
+            const canonicalRoots = await Promise.all(
+              this.hotWebAllowedRoots.map((root) => fs.realpath(root).catch(() => path.resolve(root))),
+            );
+            const insideAllowed = canonicalRoots.some((root) => {
               const relRoot = path.relative(root, resolvedDir);
               return relRoot === '' || (relRoot !== '..' && !relRoot.startsWith(`..${path.sep}`) && !relRoot.startsWith('../') && !path.isAbsolute(relRoot));
             });
@@ -2222,7 +2257,7 @@ export class HostAgent {
     const approvalGate = { promise: null };
 
     // 1. Prepare WebRTC PeerConnection for P2P upgrade first so sessionWs open can coordinate cleanly
-    const entry = this.#prepareRtcPeer(sessionId, iceServers, approvalGate);
+    const entry = this.#prepareRtcPeer(sessionId, iceServers, approvalGate, controllerIp);
 
     // 2. Open dedicated relay session data WebSocket for seamless fallback
     let u;
@@ -2282,7 +2317,7 @@ export class HostAgent {
     });
   }
 
-  #prepareRtcPeer(sessionId, iceServers, approvalGate = null) {
+  #prepareRtcPeer(sessionId, iceServers, approvalGate = null, controllerIp = '') {
     this.#closeRtcPeer(sessionId);
     try {
       const domesticStun = [
@@ -2313,6 +2348,7 @@ export class HostAgent {
         pendingCandidates: [],
         sessionId,
         approvalGate,
+        controllerIp: String(controllerIp || ''),
         controlDc: null,
         rtcSession: null,
         rtcAuthed: false,
@@ -2333,7 +2369,7 @@ export class HostAgent {
       pc.ondatachannel = (ev) => {
         const dc = ev.channel;
         dc.binaryType = 'arraybuffer';
-        const transport = wrapDataChannelTransport(dc);
+        const transport = wrapDataChannelTransport(dc, entry.controllerIp);
         let attached = false;
         const attachOnce = () => {
           if (attached) return;
@@ -2651,8 +2687,8 @@ export class HostAgent {
         authTimer = null;
         clearIdleTimer();
         session.stopScreen();
-        session.closeVideoTransport?.();
-        session.phoneStream?.close();
+        try { session.closeVideoTransport?.(); } catch {}
+        try { session.phoneStream?.close(); } catch {}
         session.phoneStream = null;
         for (const tid of ownedUploads) {
           this.files.closeUpload(tid);
@@ -2695,7 +2731,7 @@ export class HostAgent {
 
         let remainingAuthed = 0;
         for (const s of this.sessions) {
-          if (s.isAuthenticated?.()) remainingAuthed += 1;
+          if (s.isAuthenticated?.() && !s.isSuperseded?.()) remainingAuthed += 1;
         }
         if (remainingAuthed === 0) {
           if (this.privacyEnabled) {
@@ -2706,7 +2742,7 @@ export class HostAgent {
                 this.privacyRestoreTimer = null;
                 let active = 0;
                 for (const s of this.sessions) {
-                  if (s.isAuthenticated?.()) active += 1;
+                  if (s.isAuthenticated?.() && !s.isSuperseded?.()) active += 1;
                 }
                 if (active === 0 && this.privacyEnabled) {
                   this.setPrivacy(false).catch(() => {});
@@ -2724,7 +2760,7 @@ export class HostAgent {
                 this.displayRestoreTimer = null;
                 let active = 0;
                 for (const s of this.sessions) {
-                  if (s.isAuthenticated?.()) active += 1;
+                  if (s.isAuthenticated?.() && !s.isSuperseded?.()) active += 1;
                 }
                 if (active === 0 && this.displayModeModified) {
                   this.displayModeModified = false;
@@ -2902,6 +2938,18 @@ export class HostAgent {
               if (prev.count >= this.maxAuthFailures) {
                 prev.lockedUntil = now + this.authLockoutMs;
                 prev.count = 0;
+              }
+              if (this.authFailures.size > 512) {
+                for (const [k, rec] of this.authFailures) {
+                  if (now > rec.lockedUntil && now - rec.lastFailAt >= windowMs) {
+                    this.authFailures.delete(k);
+                  }
+                }
+                while (this.authFailures.size > 1024) {
+                  const oldest = this.authFailures.keys().next().value;
+                  if (oldest === undefined) break;
+                  this.authFailures.delete(oldest);
+                }
               }
               this.authFailures.set(remoteKey, prev);
               if (prev.lockedUntil > now) {
@@ -3295,6 +3343,9 @@ export class HostAgent {
               height: meta.height,
               nativeWidth: meta.nativeWidth,
               nativeHeight: meta.nativeHeight,
+              fullWidth: meta.fullWidth,
+              fullHeight: meta.fullHeight,
+              roi: meta.roi,
               seq: meta.seq,
               cursorX: meta.cursorX,
               cursorY: meta.cursorY,
@@ -3920,7 +3971,15 @@ export class HostAgent {
                 return true;
               };
               if (isZip) {
-                await this.files.streamZip(msg.paths || [msg.path], transferId, emitFileChunk);
+                if (this.zipInFlight) {
+                  throw new Error('已有压缩任务正在进行，请稍候');
+                }
+                this.zipInFlight = true;
+                try {
+                  await this.files.streamZip(msg.paths || [msg.path], transferId, emitFileChunk);
+                } finally {
+                  this.zipInFlight = false;
+                }
               } else {
                 await this.files.streamDownload(msg.path, transferId, emitFileChunk);
               }
@@ -3928,6 +3987,9 @@ export class HostAgent {
               const tid = String(msg.transferId || '').trim();
               if (!tid) throw new Error('transferId is required');
               const internalTid = `${sessionKey}:${tid}`;
+              if (!ownedUploads.has(internalTid) && ownedUploads.size >= 8) {
+                throw new Error('单会话并发上传任务过多');
+              }
               const res = await this.files.startUpload({
                 transferId: internalTid,
                 dirPath: msg.dirPath,

@@ -2,8 +2,9 @@
 //! concurrent UDP hole-punching endpoint discovery & NAT probe).
 
 use serde::Serialize;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -138,8 +139,9 @@ fn make_tx_id(seed: u64) -> [u8; 12] {
     tx
 }
 
-/// Race multiple STUN servers concurrently on separate probes sharing the same
-/// local socket (when cloned) so symmetric NAT detection reflects real behavior.
+/// Race multiple STUN servers concurrently from a single local UDP socket,
+/// demultiplexing responses by 12-byte RFC 5389 transaction ID so concurrent
+/// readers never steal each other's packets and symmetric NAT detection stays accurate.
 pub fn race_stun_servers(servers: &[String], timeout: Duration) -> NatProbeReport {
     let socket = match UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,
@@ -153,19 +155,16 @@ pub fn race_stun_servers(servers: &[String], timeout: Duration) -> NatProbeRepor
         }
     };
     let local_addr = socket.local_addr().map(|a| a.to_string()).unwrap_or_default();
-    let (tx, rx) = mpsc::channel();
-    let mut spawned = 0usize;
+    type PendingProbes = HashMap<[u8; 12], (String, Instant)>;
+    let pending: Arc<Mutex<PendingProbes>> = Arc::new(Mutex::new(HashMap::new()));
+    let expected = servers.len();
 
     for (idx, srv) in servers.iter().enumerate() {
-        let sock = match socket.try_clone() {
-            Ok(s) => s,
-            Err(_) => continue,
+        let Ok(send_sock) = socket.try_clone() else {
+            continue;
         };
-        let _ = sock.set_read_timeout(Some(timeout));
         let srv_owned = srv.clone();
-        let tx_clone = tx.clone();
-        spawned += 1;
-
+        let pending_clone = pending.clone();
         thread::spawn(move || {
             let Ok(mut addrs) = srv_owned.to_socket_addrs() else {
                 return;
@@ -176,39 +175,48 @@ pub fn race_stun_servers(servers: &[String], timeout: Duration) -> NatProbeRepor
             let tx_id = make_tx_id(idx as u64 + 1);
             let req = build_binding_request(tx_id);
             let started = Instant::now();
-            if sock.send_to(&req, target).is_err() {
-                return;
+            if let Ok(mut map) = pending_clone.lock() {
+                map.insert(tx_id, (srv_owned, started));
             }
-            let mut buf = [0u8; 1500];
-            let deadline = started + timeout;
-            while Instant::now() < deadline {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, _)) => {
-                        if let Some(mapped) = parse_binding_response(&buf[..n], &tx_id) {
-                            let _ = tx_clone.send(StunResult {
-                                server: srv_owned,
-                                mapped_addr: mapped.to_string(),
-                                rtt_ms: started.elapsed().as_millis() as u64,
-                            });
-                            return;
-                        }
-                    }
-                    Err(_) => return,
+            if send_sock.send_to(&req, target).is_err() {
+                if let Ok(mut map) = pending_clone.lock() {
+                    map.remove(&tx_id);
                 }
             }
         });
     }
-    drop(tx);
 
-    let deadline = Instant::now() + timeout + Duration::from_millis(100);
+    let deadline = Instant::now() + timeout;
     let mut results = Vec::new();
-    while results.len() < spawned {
+    let mut buf = [0u8; 1500];
+    while results.len() < expected {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        match rx.recv_timeout(deadline - now) {
-            Ok(r) => results.push(r),
+        let remaining = (deadline - now).min(Duration::from_millis(80));
+        let _ = socket.set_read_timeout(Some(remaining));
+        match socket.recv_from(&mut buf) {
+            Ok((n, _)) if n >= 20 => {
+                let mut rx_tx = [0u8; 12];
+                rx_tx.copy_from_slice(&buf[8..20]);
+                let entry = pending.lock().ok().and_then(|mut m| m.remove(&rx_tx));
+                if let Some((server, started)) = entry {
+                    if let Some(mapped) = parse_binding_response(&buf[..n], &rx_tx) {
+                        results.push(StunResult {
+                            server,
+                            mapped_addr: mapped.to_string(),
+                            rtt_ms: started.elapsed().as_millis() as u64,
+                        });
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(_) => break,
         }
     }
@@ -265,5 +273,45 @@ mod tests {
         resp[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
         resp[8..20].copy_from_slice(&tx1);
         assert!(parse_binding_response(&resp, &tx2).is_none());
+    }
+
+    #[test]
+    fn race_stun_servers_demuxes_multiple_mock_servers() {
+        fn spawn_mock_stun(ip: [u8; 4], port: u16) -> String {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = sock.local_addr().unwrap().to_string();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                if let Ok((n, peer)) = sock.recv_from(&mut buf) {
+                    if n >= 20 {
+                        let mut resp = vec![0u8; 32];
+                        resp[0..2].copy_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+                        resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+                        resp[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                        resp[8..20].copy_from_slice(&buf[8..20]);
+                        resp[20..22].copy_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+                        resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+                        resp[25] = 0x01;
+                        resp[26..28].copy_from_slice(
+                            &(port ^ (STUN_MAGIC_COOKIE >> 16) as u16).to_be_bytes(),
+                        );
+                        let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+                        for i in 0..4 {
+                            resp[28 + i] = ip[i] ^ cookie[i];
+                        }
+                        let _ = sock.send_to(&resp, peer);
+                    }
+                }
+            });
+            addr
+        }
+
+        let s1 = spawn_mock_stun([203, 0, 113, 10], 41001);
+        let s2 = spawn_mock_stun([203, 0, 113, 10], 41002);
+        let report = race_stun_servers(&[s1, s2], Duration::from_secs(2));
+        assert_eq!(report.results.len(), 2);
+        assert!(report.symmetric_suspected);
+        assert!(report.fastest.is_some());
     }
 }

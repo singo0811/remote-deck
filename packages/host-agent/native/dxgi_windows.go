@@ -295,6 +295,16 @@ func (d *dxgiCapturer) ensureStaging(srcTex uintptr) error {
 	}
 	var desc d3d11Texture2DDesc
 	syscall.SyscallN(comMethod(srcTex, 10), srcTex, uintptr(unsafe.Pointer(&desc))) // GetDesc
+	const (
+		dxgiFormatB8G8R8A8Unorm     = 87
+		dxgiFormatB8G8R8A8UnormSRGB = 91
+	)
+	if desc.Format != dxgiFormatB8G8R8A8Unorm && desc.Format != dxgiFormatB8G8R8A8UnormSRGB {
+		return fmt.Errorf("unsupported DXGI format: %d", desc.Format)
+	}
+	if int(desc.Width) != d.srcW || int(desc.Height) != d.srcH {
+		return fmt.Errorf("DXGI surface size mismatch: %dx%d != %dx%d", desc.Width, desc.Height, d.srcW, d.srcH)
+	}
 	desc.Usage = d3d11UsageStaging
 	desc.BindFlags = 0
 	desc.CPUAccessFlags = d3d11CpuAccessRead
@@ -391,6 +401,12 @@ func (d *dxgiCapturer) captureToBuffer(disp displayInfo, dst []byte, outW, outH 
 	hrMap, _, _ := syscall.SyscallN(comMethod(d.context, 14), d.context, d.stagingTex, 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped)))
 	if int32(hrMap) < 0 || mapped.PData == 0 {
 		return false, false, fmt.Errorf("Map staging failed: 0x%x", uint32(hrMap))
+	}
+	if int(mapped.RowPitch) < d.srcW*4 {
+		syscall.SyscallN(comMethod(d.context, 15), d.context, d.stagingTex, 0) // Unmap
+		d.release()
+		d.disabledTill = time.Now().Add(5 * time.Second)
+		return false, false, fmt.Errorf("invalid DXGI row pitch: %d < %d", mapped.RowPitch, d.srcW*4)
 	}
 
 	need := outW * outH * 4

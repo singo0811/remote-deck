@@ -24,6 +24,7 @@ const (
 	cmdVideoStart   byte = 0x0C
 	cmdVideoStop    byte = 0x0D
 	cmdDisplayMode  byte = 0x0E
+	cmdListWindows  byte = 0x0F
 	cmdPtyOpen      byte = 0x10
 	cmdPtyInput     byte = 0x11
 	cmdPtyResize    byte = 0x12
@@ -210,6 +211,13 @@ func main() {
 			} else {
 				writeJSONFrame(evtJSON, map[string]any{"reqId": req.ReqID, "op": "displays", "displays": displays})
 			}
+
+		case cmdListWindows:
+			var req struct {
+				ReqID string `json:"reqId"`
+			}
+			_ = json.Unmarshal(payload, &req)
+			writeJSONFrame(evtJSON, map[string]any{"reqId": req.ReqID, "op": "windows", "windows": []any{}})
 
 		case cmdCapture:
 			var req captureReq

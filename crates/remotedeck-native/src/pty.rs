@@ -5,9 +5,11 @@ use crate::ipc::{emit_json, emit_pty_opened, emit_pty_output};
 use remotedeck_protocol::{PtyOpenReq, EVT_PTY_EXIT};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 #[cfg(windows)]
 use std::os::windows::io::FromRawHandle;
@@ -23,22 +25,22 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-    TerminateProcess, UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, OpenProcess, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION,
+    PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 const RING_CAP: usize = 64 * 1024;
+const STDIN_QUEUE_CAP: usize = 128;
 
 struct PtyEntry {
-    stdin: Option<Box<dyn Write + Send>>,
-    child: Option<Child>,
+    stdin_tx: Option<SyncSender<Vec<u8>>>,
+    pid: u32,
     #[cfg(windows)]
-    hpc: isize,
-    #[cfg(windows)]
-    proc_handle: isize,
+    hpc: Arc<Mutex<isize>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
+    exited: Arc<AtomicBool>,
 }
 
 fn pty_map() -> &'static Mutex<HashMap<String, PtyEntry>> {
@@ -65,7 +67,28 @@ fn push_replay(ring: &Arc<Mutex<VecDeque<u8>>>, data: &[u8]) {
     }
 }
 
-fn spawn_reader(mut r: Box<dyn Read + Send>, id: String, ring: Arc<Mutex<VecDeque<u8>>>, emit_exit: bool) {
+fn emit_pty_exit_once(id: &str, code: i32, exited: &AtomicBool) {
+    if !exited.swap(true, Ordering::SeqCst) {
+        let payload = serde_json::to_vec(&serde_json::json!({ "id": id, "code": code }))
+            .unwrap_or_default();
+        crate::ipc::write_frame(EVT_PTY_EXIT, &payload);
+    }
+}
+
+fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>) -> SyncSender<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(STDIN_QUEUE_CAP);
+    thread::spawn(move || {
+        while let Ok(chunk) = rx.recv() {
+            if writer.write_all(&chunk).is_err() {
+                break;
+            }
+            let _ = writer.flush();
+        }
+    });
+    tx
+}
+
+fn spawn_reader(mut r: Box<dyn Read + Send>, id: String, ring: Arc<Mutex<VecDeque<u8>>>) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
@@ -77,11 +100,39 @@ fn spawn_reader(mut r: Box<dyn Read + Send>, id: String, ring: Arc<Mutex<VecDequ
                 }
             }
         }
-        if emit_exit {
-            let payload = serde_json::to_vec(&serde_json::json!({ "id": id, "code": 0 })).unwrap_or_default();
-            crate::ipc::write_frame(EVT_PTY_EXIT, &payload);
+    })
+}
+
+#[cfg(windows)]
+fn close_hpc_shared(hpc_slot: &Arc<Mutex<isize>>) {
+    let h = hpc_slot
+        .lock()
+        .ok()
+        .map(|mut g| std::mem::replace(&mut *g, 0))
+        .unwrap_or(0);
+    if h != 0 {
+        unsafe {
+            ClosePseudoConsole(h as HPCON);
         }
-    });
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
 }
 
 #[cfg(windows)]
@@ -115,7 +166,7 @@ fn start_conpty(id: &str, shell: &str, cwd: &str, cols: i32, rows: i32) -> Resul
 
         let mut attr_size: usize = 0;
         InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
-        let mut attr_buf = vec![0u64; ((attr_size.max(64)) + 7) / 8];
+        let mut attr_buf = vec![0u64; attr_size.max(64).div_ceil(8)];
         let attr_list = attr_buf.as_mut_ptr() as *mut _;
         if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
             ClosePseudoConsole(hpc);
@@ -175,14 +226,35 @@ fn start_conpty(id: &str, shell: &str, cwd: &str, cols: i32, rows: i32) -> Resul
         let writer = std::fs::File::from_raw_handle(in_write as _);
         let reader = std::fs::File::from_raw_handle(out_read as _);
         let replay = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAP)));
-        spawn_reader(Box::new(reader), id.to_string(), replay.clone(), true);
+        let hpc_shared = Arc::new(Mutex::new(hpc as isize));
+        let exited = Arc::new(AtomicBool::new(false));
+        let reader_handle = spawn_reader(Box::new(reader), id.to_string(), replay.clone());
+
+        let wait_id = id.to_string();
+        let wait_hpc = hpc_shared.clone();
+        let wait_exited = exited.clone();
+        let proc_raw = pi.hProcess as isize;
+        thread::spawn(move || {
+            let mut exit_code: u32 = 0;
+            WaitForSingleObject(proc_raw as HANDLE, INFINITE);
+            let got = GetExitCodeProcess(proc_raw as HANDLE, &mut exit_code);
+            CloseHandle(proc_raw as HANDLE);
+            // Close the pseudo console so out_read reaches EOF and reader flushes tail bytes.
+            close_hpc_shared(&wait_hpc);
+            let _ = reader_handle.join();
+            if let Ok(mut map) = pty_map().lock() {
+                map.remove(&wait_id);
+            }
+            let code = if got != 0 { exit_code as i32 } else { -1 };
+            emit_pty_exit_once(&wait_id, code, &wait_exited);
+        });
 
         Ok(PtyEntry {
-            stdin: Some(Box::new(writer)),
-            child: None,
-            hpc: hpc as isize,
-            proc_handle: pi.hProcess as isize,
+            stdin_tx: Some(spawn_stdin_writer(Box::new(writer))),
+            pid: pi.dwProcessId,
+            hpc: hpc_shared,
             replay,
+            exited,
         })
     }
 }
@@ -239,43 +311,60 @@ pub fn open_pty(req: PtyOpenReq) {
         }
     };
 
-    let stdin = child.stdin.take().map(|s| Box::new(s) as Box<dyn Write + Send>);
+    let pid = child.id();
+    let stdin_tx = child
+        .stdin
+        .take()
+        .map(|s| spawn_stdin_writer(Box::new(s)));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let replay = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAP)));
+    let exited = Arc::new(AtomicBool::new(false));
 
     if let Ok(mut map) = pty_map().lock() {
         map.insert(
             req.id.clone(),
             PtyEntry {
-                stdin,
-                child: Some(child),
+                stdin_tx,
+                pid,
                 #[cfg(windows)]
-                hpc: 0,
-                #[cfg(windows)]
-                proc_handle: 0,
+                hpc: Arc::new(Mutex::new(0)),
                 replay: replay.clone(),
+                exited: exited.clone(),
             },
         );
     }
 
     emit_pty_opened(&req.id, "pipe");
-    if let Some(out) = stdout {
-        spawn_reader(Box::new(out), req.id.clone(), replay.clone(), false);
-    }
-    if let Some(err) = stderr {
-        spawn_reader(Box::new(err), req.id.clone(), replay, false);
-    }
+    let out_handle = stdout.map(|out| spawn_reader(Box::new(out), req.id.clone(), replay.clone()));
+    let err_handle = stderr.map(|err| spawn_reader(Box::new(err), req.id.clone(), replay));
+
+    let wait_id = req.id.clone();
+    thread::spawn(move || {
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        if let Some(h) = out_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
+        if let Ok(mut map) = pty_map().lock() {
+            map.remove(&wait_id);
+        }
+        emit_pty_exit_once(&wait_id, code, &exited);
+    });
 }
 
 pub fn write_pty(id: &str, data: &[u8]) {
-    if let Ok(mut map) = pty_map().lock() {
-        if let Some(entry) = map.get_mut(id) {
-            if let Some(stdin) = entry.stdin.as_mut() {
-                let _ = stdin.write_all(data);
-                let _ = stdin.flush();
-            }
-        }
+    if data.is_empty() {
+        return;
+    }
+    let tx = pty_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).and_then(|e| e.stdin_tx.clone()));
+    if let Some(tx) = tx {
+        let _ = tx.try_send(data.to_vec());
     }
 }
 
@@ -283,13 +372,15 @@ pub fn resize_pty(id: &str, cols: i32, rows: i32) {
     #[cfg(windows)]
     if let Ok(map) = pty_map().lock() {
         if let Some(entry) = map.get(id) {
-            if entry.hpc != 0 {
-                let coord = COORD {
-                    X: cols.clamp(20, 400) as i16,
-                    Y: rows.clamp(5, 200) as i16,
-                };
-                unsafe {
-                    let _ = ResizePseudoConsole(entry.hpc as HPCON, coord);
+            if let Ok(h) = entry.hpc.lock() {
+                if *h != 0 {
+                    let coord = COORD {
+                        X: cols.clamp(20, 400) as i16,
+                        Y: rows.clamp(5, 200) as i16,
+                    };
+                    unsafe {
+                        let _ = ResizePseudoConsole(*h as HPCON, coord);
+                    }
                 }
             }
         }
@@ -300,25 +391,12 @@ pub fn resize_pty(id: &str, cols: i32, rows: i32) {
 
 pub fn close_pty(id: &str) {
     let removed = pty_map().lock().ok().and_then(|mut m| m.remove(id));
-    if let Some(mut entry) = removed {
-        drop(entry.stdin);
+    if let Some(entry) = removed {
+        drop(entry.stdin_tx);
         #[cfg(windows)]
-        unsafe {
-            if entry.hpc != 0 {
-                ClosePseudoConsole(entry.hpc as HPCON);
-            }
-            if entry.proc_handle != 0 {
-                TerminateProcess(entry.proc_handle as HANDLE, 0);
-                CloseHandle(entry.proc_handle as HANDLE);
-            }
-        }
-        if let Some(mut c) = entry.child.take() {
-            let _ = c.kill();
-            let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-            let payload = serde_json::to_vec(&serde_json::json!({ "id": id, "code": code }))
-                .unwrap_or_default();
-            crate::ipc::write_frame(EVT_PTY_EXIT, &payload);
-        }
+        close_hpc_shared(&entry.hpc);
+        terminate_pid(entry.pid);
+        emit_pty_exit_once(id, -1, &entry.exited);
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::ipc::emit_clipboard;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -25,8 +25,12 @@ const CF_UNICODETEXT: u32 = 13;
 #[cfg(windows)]
 const CF_DIB: u32 = 8;
 const MAX_CLIPBOARD_PNG_BYTES: usize = 6 * 1024 * 1024;
+const MAX_CLIPBOARD_DECODE_RAW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_DECODE_OUT_BYTES: usize = 64 * 1024 * 1024;
 
 static CLIP_WATCHING: AtomicBool = AtomicBool::new(false);
+static CLIP_WATCH_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_SET_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(windows)]
 pub fn get_clipboard_text() -> Result<String, String> {
@@ -82,6 +86,7 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
             return Err("SetClipboardData failed".into());
         }
         CloseClipboard();
+        LAST_SET_CLIP_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
         Ok(())
     }
 }
@@ -123,7 +128,7 @@ pub fn get_clipboard_png_base64() -> Result<String, String> {
         if hdr.biSize == 40 && hdr.biCompression == 3 {
             offset += 12;
         }
-        let stride = ((w * bpp + 31) / 32) * 4;
+        let stride = (w * bpp).div_ceil(32) * 4;
         if offset + stride * h_px > size {
             GlobalUnlock(h);
             CloseClipboard();
@@ -164,9 +169,24 @@ pub fn get_clipboard_png_base64() -> Result<String, String> {
 pub fn set_clipboard_image_base64(b64: &str) -> Result<(), String> {
     let clean = b64.split(',').next_back().unwrap_or(b64);
     let raw = B64.decode(clean.trim()).map_err(|e| e.to_string())?;
+    if raw.len() > MAX_CLIPBOARD_DECODE_RAW_BYTES {
+        return Err("clipboard image exceeds 16MB raw limit".into());
+    }
     let dec = png::Decoder::new(std::io::Cursor::new(raw));
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    {
+        let hdr_info = reader.info();
+        let w0 = hdr_info.width as usize;
+        let h0 = hdr_info.height as usize;
+        if w0 == 0 || h0 == 0 || w0 > 4096 || h0 > 4096 {
+            return Err("invalid clipboard image dimensions".into());
+        }
+    }
+    let out_size = reader.output_buffer_size();
+    if out_size == 0 || out_size > MAX_CLIPBOARD_DECODE_OUT_BYTES {
+        return Err("clipboard image decoded buffer exceeds 64MB limit".into());
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let w = info.width as usize;
     let h = info.height as usize;
@@ -231,6 +251,7 @@ pub fn set_clipboard_image_base64(b64: &str) -> Result<(), String> {
             return Err("SetClipboardData failed".into());
         }
         CloseClipboard();
+        LAST_SET_CLIP_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
     }
     Ok(())
 }
@@ -248,23 +269,31 @@ pub fn get_clipboard_content() -> (String, String, String) {
 pub fn set_clipboard_watch(enabled: bool) {
     if !enabled {
         CLIP_WATCHING.store(false, Ordering::SeqCst);
+        CLIP_WATCH_GEN.fetch_add(1, Ordering::SeqCst);
         return;
     }
     if CLIP_WATCHING.swap(true, Ordering::SeqCst) {
         return;
     }
-    thread::spawn(|| {
+    let gen = CLIP_WATCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    thread::spawn(move || {
         #[cfg(windows)]
         let mut last_seq = unsafe { GetClipboardSequenceNumber() };
         #[cfg(not(windows))]
         let last_seq = 0u32;
-        while CLIP_WATCHING.load(Ordering::SeqCst) {
+        while CLIP_WATCHING.load(Ordering::SeqCst) && CLIP_WATCH_GEN.load(Ordering::SeqCst) == gen {
             thread::sleep(Duration::from_millis(450));
+            if !CLIP_WATCHING.load(Ordering::SeqCst) || CLIP_WATCH_GEN.load(Ordering::SeqCst) != gen {
+                break;
+            }
             #[cfg(windows)]
             {
                 let seq = unsafe { GetClipboardSequenceNumber() };
                 if seq != last_seq {
                     last_seq = seq;
+                    if seq != 0 && seq == LAST_SET_CLIP_SEQ.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let (text, image_b64, err) = get_clipboard_content();
                     if err.is_empty() && (!text.is_empty() || !image_b64.is_empty()) {
                         emit_clipboard(&serde_json::json!({

@@ -704,11 +704,12 @@ fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 ctrl_fd = 3
 while True:
     rfds = [fd, 0]
-    try:
-        os.fstat(ctrl_fd)
-        rfds.append(ctrl_fd)
-    except OSError:
-        pass
+    if ctrl_fd >= 0:
+        try:
+            os.fstat(ctrl_fd)
+            rfds.append(ctrl_fd)
+        except OSError:
+            ctrl_fd = -1
     r, _, _ = select.select(rfds, [], [])
     if fd in r:
         try:
@@ -723,8 +724,15 @@ while True:
         if not d:
             break
         os.write(fd, d)
-    if ctrl_fd in r:
+    if ctrl_fd >= 0 and ctrl_fd in r:
         line = os.read(ctrl_fd, 512)
+        if not line:
+            try:
+                os.close(ctrl_fd)
+            except OSError:
+                pass
+            ctrl_fd = -1
+            continue
         for part in line.splitlines():
             try:
                 m = json.loads(part.decode("utf-8"))

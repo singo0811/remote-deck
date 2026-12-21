@@ -1,6 +1,6 @@
 use remotedeck_protocol::{
-    encode_pty_output_payload, encode_screen_frame_payload, EVT_CLIPBOARD,
-    EVT_JSON, EVT_PTY_OPENED, EVT_PTY_OUTPUT, EVT_SCREEN_FRAME, EVT_VIDEO_PACKET,
+    encode_pty_output_payload, encode_screen_frame_payload, EVT_CLIPBOARD, EVT_JSON,
+    EVT_PTY_OPENED, EVT_PTY_OUTPUT, EVT_SCREEN_FRAME, EVT_VIDEO_PACKET, MAX_IPC_FRAME_BYTES,
 };
 use serde::Serialize;
 use std::io::{self, Write};
@@ -12,6 +12,9 @@ fn stdout_lock() -> &'static Mutex<()> {
 }
 
 pub fn write_frame(frame_type: u8, payload: &[u8]) {
+    if payload.len() > MAX_IPC_FRAME_BYTES as usize {
+        return;
+    }
     let Ok(_guard) = stdout_lock().lock() else {
         return;
     };

@@ -516,7 +516,7 @@ test('classifyPhoneStreamError sanitizes raw IP:port TCP errors and connectPhone
   const closedPort = await getClosedPort();
   let gotErr = null;
   try {
-    await connectPhoneH264Stream({ host: '127.0.0.1', port: closedPort });
+    await connectPhoneH264Stream({ host: '127.0.0.1', port: closedPort, allowLoopbackAnyPort: true });
   } catch (err) {
     gotErr = err;
   }
@@ -536,6 +536,7 @@ test('classifyPhoneStreamError sanitizes raw IP:port TCP errors and connectPhone
     handle = await connectPhoneH264Stream({
       host: '127.0.0.1',
       port: livePort,
+      allowLoopbackAnyPort: true,
       onClose: () => {
         closed = true;
       },

@@ -79,7 +79,7 @@ const VK_PACKET: u16 = 0xE7;
 #[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
-    fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+    fn MapVirtualKeyExW(u_code: u32, u_map_type: u32, dwhkl: *mut c_void) -> u32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
     fn GetKeyState(n_virt_key: i32) -> i16;
     fn GetForegroundWindow() -> HWND;
@@ -577,12 +577,26 @@ fn fallback_scan_code(vk: u16) -> u16 {
 }
 
 #[cfg(windows)]
+fn foreground_hkl() -> *mut c_void {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return GetKeyboardLayout(0);
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+        GetKeyboardLayout(tid)
+    }
+}
+
+#[cfg(windows)]
 fn resolve_key_spec(vk: u16, code: &str) -> (u16, u16, bool) {
     let resolved = canonicalize_vk(vk, code);
     if resolved == 0x2C {
         return (resolved, 0x37, true);
     }
-    let mut raw = unsafe { MapVirtualKeyW(resolved as u32, MAPVK_VK_TO_VSC_EX) as u16 };
+    let hkl = foreground_hkl();
+    let mut raw = unsafe { MapVirtualKeyExW(resolved as u32, MAPVK_VK_TO_VSC_EX, hkl) as u16 };
     if raw == 0 {
         raw = fallback_scan_code(resolved);
     }

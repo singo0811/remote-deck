@@ -49,6 +49,10 @@ var (
 	procGetAclInformation            = advapi32.NewProc("GetAclInformation")
 	procGetAce                       = advapi32.NewProc("GetAce")
 	procConvertSidToStringSidW       = advapi32.NewProc("ConvertSidToStringSidW")
+	procCreateJobObjectW             = kernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject      = kernel32.NewProc("SetInformationJobObject")
+	procAssignProcessToJobObject     = kernel32.NewProc("AssignProcessToJobObject")
+	procTerminateJobObject           = kernel32.NewProc("TerminateJobObject")
 )
 
 const (
@@ -302,9 +306,10 @@ func hasSafeAdminSecurity(target string) bool {
 	return true
 }
 
-// isAdminProtectedPath verifies that the executable and its parent directory are
-// owned by SYSTEM/Administrators/TrustedInstaller without non-admin write ACEs,
-// blocking user-writable binary substitution before LocalSystem execution.
+// isAdminProtectedPath verifies that the executable and every ancestor directory
+// up to the volume root are owned by SYSTEM/Administrators/TrustedInstaller
+// without non-admin write ACEs, blocking directory-swap substitution before
+// LocalSystem execution.
 func isAdminProtectedPath(appPath string) bool {
 	clean := filepath.Clean(strings.TrimSpace(appPath))
 	if !filepath.IsAbs(clean) {
@@ -314,11 +319,79 @@ func isAdminProtectedPath(appPath string) bool {
 	if err != nil || st.IsDir() || (st.Mode()&os.ModeSymlink) != 0 {
 		return false
 	}
-	dir := filepath.Dir(clean)
-	if !hasSafeAdminSecurity(dir) {
+	if !hasSafeAdminSecurity(clean) {
 		return false
 	}
-	return hasSafeAdminSecurity(clean)
+	volRoot := filepath.VolumeName(clean) + string(filepath.Separator)
+	dir := filepath.Dir(clean)
+	for {
+		if !hasSafeAdminSecurity(dir) {
+			return false
+		}
+		if strings.EqualFold(dir, volRoot) {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return true
+}
+
+func createKillOnCloseJob() uintptr {
+	hJob, _, _ := procCreateJobObjectW.Call(0, 0)
+	if hJob == 0 {
+		return 0
+	}
+	// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (9) with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000).
+	type ioCounters struct {
+		ReadOperationCount  uint64
+		WriteOperationCount uint64
+		OtherOperationCount uint64
+		ReadTransferCount   uint64
+		WriteTransferCount  uint64
+		OtherTransferCount  uint64
+	}
+	type basicLimitInfo struct {
+		PerProcessUserTimeLimit int64
+		PerJobUserTimeLimit     int64
+		LimitFlags              uint32
+		_                       uint32
+		MinimumWorkingSetSize   uintptr
+		MaximumWorkingSetSize   uintptr
+		ActiveProcessLimit      uint32
+		_                       uint32
+		Affinity                uintptr
+		PriorityClass           uint32
+		SchedulingClass         uint32
+	}
+	type extendedLimitInfo struct {
+		BasicLimitInformation basicLimitInfo
+		IoInfo                ioCounters
+		ProcessMemoryLimit    uintptr
+		JobMemoryLimit        uintptr
+		PeakProcessMemoryUsed uintptr
+		PeakJobMemoryUsed     uintptr
+	}
+	const (
+		jobObjectExtendedLimitInfo = 9
+		jobLimitKillOnJobClose     = 0x00002000
+	)
+	var info extendedLimitInfo
+	info.BasicLimitInformation.LimitFlags = jobLimitKillOnJobClose
+	r, _, _ := procSetInformationJobObject.Call(
+		hJob,
+		jobObjectExtendedLimitInfo,
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+	)
+	if r == 0 {
+		procCloseHandle.Call(hJob)
+		return 0
+	}
+	return hJob
 }
 
 func activeConsoleSession() uint32 {
@@ -512,12 +585,31 @@ func watch(cfg launcherConfig, asSystem bool) {
 	enableTcbPrivilege()
 
 	var proc uintptr
+	var job uintptr
 	var runningSid uint32
 	runningAppPath := ""
 	runningArgsKey := ""
 	var launchedAt time.Time
 	failures := 0
 	backoffSec := 2
+
+	closeChild := func(terminate bool) {
+		if job != 0 {
+			if terminate {
+				procTerminateJobObject.Call(job, 0)
+			}
+			procCloseHandle.Call(job)
+			job = 0
+		}
+		if proc != 0 {
+			if terminate {
+				procTerminateProcess.Call(proc, 0)
+				procWaitForSingleObject.Call(proc, 3000)
+			}
+			procCloseHandle.Call(proc)
+			proc = 0
+		}
+	}
 
 	for {
 		sid := activeConsoleSession()
@@ -537,6 +629,13 @@ func watch(cfg launcherConfig, asSystem bool) {
 				continue
 			}
 			proc = h
+			if hJob := createKillOnCloseJob(); hJob != 0 {
+				if assigned, _, _ := procAssignProcessToJobObject.Call(hJob, proc); assigned != 0 {
+					job = hJob
+				} else {
+					procCloseHandle.Call(hJob)
+				}
+			}
 			runningSid = sid
 			runningAppPath = cfg.AppPath
 			runningArgsKey = strings.Join(cfg.Args, "\x00")
@@ -550,8 +649,7 @@ func watch(cfg launcherConfig, asSystem bool) {
 		if r == 0 { // WAIT_OBJECT_0 -> exited
 			var code uint32
 			procGetExitCodeProcess.Call(proc, uintptr(unsafe.Pointer(&code)))
-			procCloseHandle.Call(proc)
-			proc = 0
+			closeChild(false)
 			if !launchedAt.IsZero() && time.Since(launchedAt) < 10*time.Second {
 				if backoffSec < 30 {
 					backoffSec *= 2
@@ -585,10 +683,7 @@ func watch(cfg launcherConfig, asSystem bool) {
 				if configChanged {
 					cfg = fresh
 				}
-				procTerminateProcess.Call(proc, 0)
-				procWaitForSingleObject.Call(proc, 3000)
-				procCloseHandle.Call(proc)
-				proc = 0
+				closeChild(true)
 				backoffSec = 2
 			}
 		}

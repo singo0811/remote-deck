@@ -47,8 +47,7 @@ pub const RTC_VIDEO_CHANNEL: &str = "remotedeck-video-v1";
 pub const RTC_VIDEO_MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const RTC_VIDEO_HEADER_BYTES: usize = 8;
 pub const RTC_VIDEO_CHUNK_BYTES: usize = 12 * 1024 - RTC_VIDEO_HEADER_BYTES;
-pub const RTC_VIDEO_MAX_CHUNKS: usize =
-    (RTC_VIDEO_MAX_FRAME + RTC_VIDEO_CHUNK_BYTES - 1) / RTC_VIDEO_CHUNK_BYTES;
+pub const RTC_VIDEO_MAX_CHUNKS: usize = RTC_VIDEO_MAX_FRAME.div_ceil(RTC_VIDEO_CHUNK_BYTES);
 
 pub const DC_CHUNK_KIND: u8 = 9;
 pub const DC_CHUNK_HEADER_BYTES: usize = 10;
@@ -123,12 +122,18 @@ pub struct CaptureReq {
     pub roi_h: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_neg_one() -> f64 {
+    -1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MouseReq {
     pub req_id: String,
     pub action: String,
+    #[serde(default = "default_neg_one")]
     pub x: f64,
+    #[serde(default = "default_neg_one")]
     pub y: f64,
     pub dx: f64,
     pub dy: f64,
@@ -137,6 +142,24 @@ pub struct MouseReq {
     pub delta_y: i32,
     pub display_id: i32,
     pub window_id: u64,
+}
+
+impl Default for MouseReq {
+    fn default() -> Self {
+        Self {
+            req_id: String::new(),
+            action: String::new(),
+            x: -1.0,
+            y: -1.0,
+            dx: 0.0,
+            dy: 0.0,
+            button: String::new(),
+            delta_x: 0,
+            delta_y: 0,
+            display_id: 0,
+            window_id: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -302,7 +325,7 @@ pub fn packetize_rtc_video(seq: u32, frame: &[u8]) -> Vec<Vec<u8>> {
     if frame.is_empty() || frame.len() > RTC_VIDEO_MAX_FRAME {
         return Vec::new();
     }
-    let count = (frame.len() + RTC_VIDEO_CHUNK_BYTES - 1) / RTC_VIDEO_CHUNK_BYTES;
+    let count = frame.len().div_ceil(RTC_VIDEO_CHUNK_BYTES);
     let mut packets = Vec::with_capacity(count);
     for index in 0..count {
         let start = index * RTC_VIDEO_CHUNK_BYTES;
@@ -318,8 +341,10 @@ pub fn packetize_rtc_video(seq: u32, frame: &[u8]) -> Vec<Vec<u8>> {
     packets
 }
 
+type FrameSlot = (u32, Instant, Vec<Option<Vec<u8>>>, usize, usize);
+
 pub struct RtcVideoAssembler {
-    frames: VecDeque<(u32, Instant, Vec<Option<Vec<u8>>>, usize, usize)>,
+    frames: VecDeque<FrameSlot>,
     last_delivered: u32,
 }
 
@@ -478,7 +503,7 @@ pub struct QualityPreset {
 }
 
 pub const QUALITY_PRESETS: &[QualityPreset] = &[
-    QualityPreset { key: "auto", fps: 30, quality: 90, target_kbps: 0, default_max_width: 0, idle_refine: true },
+    QualityPreset { key: "auto", fps: 30, quality: 84, target_kbps: 0, default_max_width: 0, idle_refine: true },
     QualityPreset { key: "eco", fps: 24, quality: 56, target_kbps: 2000, default_max_width: 1280, idle_refine: false },
     QualityPreset { key: "hd", fps: 30, quality: 74, target_kbps: 5000, default_max_width: 1920, idle_refine: true },
     QualityPreset { key: "uhd", fps: 30, quality: 85, target_kbps: 12000, default_max_width: 2560, idle_refine: true },

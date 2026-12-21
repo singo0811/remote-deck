@@ -190,6 +190,9 @@ export class NativeBridge extends EventEmitter {
     if (proc) {
       try { proc.kill(); } catch {}
     }
+    if (!this.closing) {
+      this.emit('exit', -1);
+    }
   }
 
   /** @internal Feeds raw native stdout frames (used by tests). */
@@ -409,7 +412,7 @@ export class NativeBridge extends EventEmitter {
   }
 
   async getSysInfo() {
-    return await this.#requestJson(CMD.SYS_INFO, {});
+    return await this.#requestJson(CMD.SYS_INFO, {}, 12000);
   }
 
   injectMouse(req, acknowledge = false) {

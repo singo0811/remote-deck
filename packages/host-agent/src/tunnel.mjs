@@ -74,7 +74,8 @@ async function downloadCloudflared(destPath) {
     throw new Error('请先通过 brew install cloudflared 安装隧道组件');
   }
   await fs.mkdir(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}`;
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}${ext}`;
   let lastErr = null;
   for (const url of candidates) {
     try {
@@ -87,11 +88,12 @@ async function downloadCloudflared(destPath) {
       if (process.platform !== 'win32') {
         await fs.chmod(tmpPath, 0o755);
       }
-      await fs.rename(tmpPath, destPath);
-      if (!isRunnableBinary(destPath)) {
+      if (!isRunnableBinary(tmpPath)) {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
         lastErr = new Error('下载的隧道组件无法执行');
         continue;
       }
+      await fs.rename(tmpPath, destPath);
       return destPath;
     } catch (err) {
       lastErr = err;
