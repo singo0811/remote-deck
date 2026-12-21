@@ -47,13 +47,13 @@ test('B2-1: Harmony screen_share enforces RDPH1 on USB loopback and connectPhone
     await new Promise((resolve) => srv.close(resolve));
   });
 
-  const handle = await connectPhoneH264Stream({ host: '127.0.0.1', port, phonePin: '654321' });
+  const handle = await connectPhoneH264Stream({ host: '127.0.0.1', port, phonePin: '654321', allowLoopbackAnyPort: true });
   await new Promise((r) => setTimeout(r, 40));
   handle.close();
   assert.equal(receivedFirstLine, 'RDPH1 654321\n');
 
   receivedFirstLine = '';
-  const handleNoPin = await connectPhoneH264Stream({ host: '127.0.0.1', port, phonePin: '' });
+  const handleNoPin = await connectPhoneH264Stream({ host: '127.0.0.1', port, phonePin: '', allowLoopbackAnyPort: true });
   await new Promise((r) => setTimeout(r, 40));
   handleNoPin.close();
   assert.equal(receivedFirstLine, 'RDPH1\n');

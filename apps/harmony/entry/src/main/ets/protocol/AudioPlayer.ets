@@ -99,9 +99,31 @@ export class HarmonyAudioPlayer {
   private lastStatsAt: number = 0;
   private statsTimer: number = -1;
 
+  private normalizeRate(sampleRate: number): number {
+    if (sampleRate === 22050 || sampleRate === 24000 || sampleRate === 32000 || sampleRate === 44100 || sampleRate === 48000) {
+      return sampleRate;
+    }
+    return 48000;
+  }
+
+  private toAudioSamplingRate(rate: number): audio.AudioSamplingRate {
+    switch (rate) {
+      case 22050:
+        return audio.AudioSamplingRate.SAMPLE_RATE_22050;
+      case 24000:
+        return audio.AudioSamplingRate.SAMPLE_RATE_24000;
+      case 32000:
+        return audio.AudioSamplingRate.SAMPLE_RATE_32000;
+      case 44100:
+        return audio.AudioSamplingRate.SAMPLE_RATE_44100;
+      default:
+        return audio.AudioSamplingRate.SAMPLE_RATE_48000;
+    }
+  }
+
   async start(sampleRate: number = 48000, channels: number = 2): Promise<boolean> {
     this.enabled = true;
-    const rate = sampleRate === 44100 ? 44100 : 48000;
+    const rate = this.normalizeRate(sampleRate);
     const ch = channels === 1 ? 1 : 2;
     if (this.renderer && this.activeRate === rate && this.activeChannels === ch) {
       try {
@@ -116,13 +138,12 @@ export class HarmonyAudioPlayer {
 
   private async initRenderer(rate: number, ch: number): Promise<boolean> {
     if (this.creating) return false;
+    if (!canIUse('SystemCapability.Multimedia.Audio.Renderer')) return false;
     this.creating = true;
     try {
-      await this.releaseRenderer();
+      await this.releaseRendererOnly();
       const streamInfo: audio.AudioStreamInfo = {
-        samplingRate: rate === 44100
-          ? audio.AudioSamplingRate.SAMPLE_RATE_44100
-          : audio.AudioSamplingRate.SAMPLE_RATE_48000,
+        samplingRate: this.toAudioSamplingRate(rate),
         channels: ch === 1 ? audio.AudioChannel.CHANNEL_1 : audio.AudioChannel.CHANNEL_2,
         sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
         encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
@@ -199,7 +220,7 @@ export class HarmonyAudioPlayer {
 
   pushPcm(sampleRate: number, channels: number, pcm: Uint8Array): void {
     if (!this.enabled || pcm.byteLength === 0) return;
-    const normRate = sampleRate === 44100 ? 44100 : 48000;
+    const normRate = this.normalizeRate(sampleRate);
     const normCh = channels === 1 ? 1 : 2;
     if (!this.renderer || this.activeRate !== normRate || this.activeChannels !== normCh) {
       if (!this.creating) {
@@ -263,8 +284,7 @@ export class HarmonyAudioPlayer {
     }
   }
 
-  async releaseRenderer(): Promise<void> {
-    this.enabled = false;
+  private async releaseRendererOnly(): Promise<void> {
     this.playing = false;
     this.queue = [];
     this.queuedBytes = 0;
@@ -283,5 +303,10 @@ export class HarmonyAudioPlayer {
         // Ignore
       }
     }
+  }
+
+  async releaseRenderer(): Promise<void> {
+    this.enabled = false;
+    await this.releaseRendererOnly();
   }
 }

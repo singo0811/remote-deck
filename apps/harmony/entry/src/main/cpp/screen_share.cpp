@@ -746,7 +746,9 @@ void ScreenShareServer::AcceptLoop(uint64_t expectedGen) {
         }
         {
             std::unique_lock<std::mutex> slk(st.sendMu);
-            st.sendCv.wait_for(slk, std::chrono::milliseconds(500), [&st]() {
+            // Wait for SenderLoop to drain/exit after shutdown(SHUT_RDWR) wakes all blocked
+            // sends so we never close client FDs while SenderLoop is still writing to them.
+            st.sendCv.wait(slk, [&st]() {
                 return !st.senderActive.load();
             });
         }

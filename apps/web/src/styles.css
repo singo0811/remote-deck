@@ -25,8 +25,12 @@
   --session-bg: #0e1116;
   --thumb-bg: #eef2f7;
   --overlay-bg: rgba(15, 23, 42, 0.36);
-  --hud-bg: rgba(18, 24, 34, 0.86);
+  --hud-bg: rgba(18, 24, 34, 0.90);
   --hud-border: rgba(255, 255, 255, 0.14);
+  --hud-text: #f1f5f9;
+  --hud-text-muted: #9eb0c2;
+  --hud-hover: rgba(255, 255, 255, 0.12);
+  --hud-tile-bg: rgba(255, 255, 255, 0.08);
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-md: 0 10px 30px rgba(15, 23, 42, 0.12);
   color-scheme: light;
@@ -58,8 +62,12 @@
   --session-bg: #06090e;
   --thumb-bg: #111b24;
   --overlay-bg: rgba(3, 6, 12, 0.68);
-  --hud-bg: rgba(14, 21, 27, 0.86);
+  --hud-bg: rgba(14, 21, 27, 0.88);
   --hud-border: rgba(255, 255, 255, 0.14);
+  --hud-text: #f1f5f9;
+  --hud-text-muted: #9eb0c2;
+  --hud-hover: rgba(255, 255, 255, 0.11);
+  --hud-tile-bg: rgba(255, 255, 255, 0.07);
   --shadow-sm: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 6px 20px rgba(0, 0, 0, 0.28);
   --shadow-md: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 16px 40px rgba(0, 0, 0, 0.5);
   color-scheme: dark;
@@ -1697,13 +1705,37 @@ button {
   -webkit-backdrop-filter: blur(24px) saturate(165%);
   border: 1px solid var(--hud-border);
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
-  color: var(--text);
+  color: var(--hud-text);
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
   gap: 5px;
   pointer-events: auto;
   transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+}
+
+.session-float-hud .hud-icon-btn,
+.session-float-hud .hud-seg-btn {
+  color: var(--hud-text-muted);
+}
+
+.session-float-hud .hud-icon-btn:hover,
+.session-float-hud .hud-seg-btn:hover {
+  background: var(--hud-hover);
+  color: var(--hud-text);
+}
+
+.session-float-hud .hud-seg-group {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--hud-border);
+}
+
+.session-float-hud .hud-pill-btn {
+  color: var(--hud-text);
+}
+
+.session-float-hud .hud-pill-btn:hover {
+  background: var(--hud-hover);
 }
 
 .hud-icon-btn {
@@ -1840,6 +1872,7 @@ button {
   -webkit-backdrop-filter: blur(22px) saturate(160%);
   border: 1px solid var(--hud-border);
   box-shadow: var(--shadow-md);
+  color: var(--hud-text);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1853,14 +1886,14 @@ button {
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: var(--text);
+  color: var(--hud-text);
   font-size: 12px;
   text-align: left;
   transition: background 0.12s ease;
 }
 
 .hud-menu-item:hover {
-  background: var(--bg-hover);
+  background: var(--hud-hover);
 }
 
 .hud-tools-popover {
@@ -1875,6 +1908,7 @@ button {
   -webkit-backdrop-filter: blur(24px) saturate(160%);
   border: 1px solid var(--hud-border);
   box-shadow: var(--shadow-md);
+  color: var(--hud-text);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1887,12 +1921,12 @@ button {
   justify-content: space-between;
   gap: 10px;
   padding-bottom: 10px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--hud-border);
 }
 
 .hud-tools-label {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--hud-text-muted);
   font-weight: 500;
 }
 
@@ -1906,9 +1940,9 @@ button {
   height: 34px;
   padding: 0 10px;
   border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg-subtle);
-  color: var(--text);
+  border: 1px solid var(--hud-border);
+  background: var(--hud-tile-bg);
+  color: var(--hud-text);
   font-size: 12px;
   font-weight: 500;
   display: inline-flex;
@@ -1918,8 +1952,8 @@ button {
 }
 
 .hud-tool-tile:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
+  background: var(--hud-hover);
+  border-color: rgba(255, 255, 255, 0.24);
 }
 
 .hud-tool-tile.active {
@@ -2079,7 +2113,7 @@ button {
   background: var(--hud-bg);
   border: 1px solid var(--hud-border);
   font-size: 12px;
-  color: var(--text);
+  color: var(--hud-text);
   box-shadow: var(--shadow-sm);
 }
 
@@ -2674,12 +2708,30 @@ button {
   border-radius: 999px;
   background: var(--hud-bg);
   border: 1px solid var(--hud-border);
-  color: var(--text);
+  color: var(--hud-text);
   font-size: 12px;
   display: flex;
   align-items: center;
   gap: 8px;
   box-shadow: var(--shadow-sm);
+}
+
+.ime-mode-chip .btn-ghost,
+.hud-tools-popover .btn-ghost,
+.hud-tools-popover .hud-seg-btn {
+  color: var(--hud-text-muted);
+}
+
+.ime-mode-chip .btn-ghost:hover,
+.hud-tools-popover .btn-ghost:hover,
+.hud-tools-popover .hud-seg-btn:hover {
+  background: var(--hud-hover);
+  color: var(--hud-text);
+}
+
+.hud-tools-popover .hud-seg-group {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--hud-border);
 }
 
 .gesture-guide-card {

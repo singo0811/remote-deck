@@ -101,6 +101,7 @@ export class H264Player {
     this.codedHeight = 0;
     this.metaByTs.clear();
     this.waitingForKey = true;
+    this.lastDecodedAt = 0;
   }
 
   configure(width, height, codec, streamCodec = 'h264') {

@@ -46,6 +46,7 @@ export function SessionWorkspace({
 
   const [activeTab, setActiveTab] = useState(config.initialTab || 'screen');
   const [filesOpened, setFilesOpened] = useState(() => (config.initialTab || 'screen') === 'files');
+  const [terminalOpened, setTerminalOpened] = useState(() => (config.initialTab || 'screen') === 'terminal' || (config.initialTab || 'screen') === 'split');
   const [displays, setDisplays] = useState([]);
   const [activeDisplayId, setActiveDisplayId] = useState(0);
   const [remoteWindows, setRemoteWindows] = useState([]);
@@ -135,6 +136,7 @@ export function SessionWorkspace({
   const thumbTimerRef = useRef(0);
   const lastKeyReqAtRef = useRef(0);
   const lastVideoRxAtRef = useRef(0);
+  const videoStallSinceRef = useRef(0);
   const hiResRef = useRef(false);
   const pointerLockedRef = useRef(false);
   const canControlRef = useRef(true);
@@ -282,19 +284,31 @@ export function SessionWorkspace({
   // Runtime video stall watchdog: recovers if H.264/HEVC decoder gets stuck waiting
   // for an IDR or wedged mid-session (not just at initial startup).
   useEffect(() => {
+    videoStallSinceRef.current = 0;
     if (connState !== 'connected') return undefined;
     const timer = window.setInterval(() => {
-      if (codecModeRef.current !== 'h264' && codecModeRef.current !== 'hevc') return;
+      if (codecModeRef.current !== 'h264' && codecModeRef.current !== 'hevc') {
+        videoStallSinceRef.current = 0;
+        return;
+      }
       const player = videoRef.current;
       if (!player) return;
       const now = Date.now();
       const lastRx = lastVideoRxAtRef.current;
-      if (!lastRx) return;
+      if (!lastRx) {
+        videoStallSinceRef.current = 0;
+        return;
+      }
       const lastDec = player.lastDecodedAt || 0;
       const receivingButNotDecoding = lastRx > lastDec && (now - lastRx < 4000);
       if (receivingButNotDecoding) {
-        const stallMs = now - (lastDec || lastRx);
+        if (!videoStallSinceRef.current) {
+          videoStallSinceRef.current = now;
+          return;
+        }
+        const stallMs = now - videoStallSinceRef.current;
         if (stallMs >= 6500) {
+          videoStallSinceRef.current = 0;
           player.reset();
           fallbackVideoCodec('timeout');
           return;
@@ -302,8 +316,11 @@ export function SessionWorkspace({
         if (stallMs >= 2500) {
           requestKeyFrame();
         }
-      } else if (player.waitingForKey && now - lastRx < 4000) {
-        requestKeyFrame();
+      } else {
+        videoStallSinceRef.current = 0;
+        if (player.waitingForKey && now - lastRx < 4000) {
+          requestKeyFrame();
+        }
       }
     }, 2000);
     return () => window.clearInterval(timer);
@@ -1113,6 +1130,9 @@ export function SessionWorkspace({
     if (effectiveTab === 'files') {
       setFilesOpened(true);
     }
+    if (effectiveTab === 'terminal' || effectiveTab === 'split') {
+      setTerminalOpened(true);
+    }
   }, [effectiveTab]);
 
   return (
@@ -1373,21 +1393,16 @@ export function SessionWorkspace({
           </div>
         )}
 
-        {effectiveTab === 'split' && (
-          <div style={{ width: '44%', minWidth: '320px', borderLeft: '1px solid var(--border)', display: 'flex' }}>
-            <TerminalPanel
-              tier={tier}
-              transport={transportInst}
-              authSeq={authSeq}
-              ptyEventsRef={ptyEventsRef}
-              ptyTick={ptyTick}
-              remotePlatform={sessionInfo?.platform}
-            />
-          </div>
-        )}
-
-        {effectiveTab === 'terminal' && (
-          <div style={{ flex: 1, minWidth: 0, display: 'flex' }}>
+        {terminalOpened && (
+          <div
+            style={
+              effectiveTab === 'split'
+                ? { width: '44%', minWidth: '320px', borderLeft: '1px solid var(--border)', display: 'flex' }
+                : effectiveTab === 'terminal'
+                  ? { flex: 1, minWidth: 0, display: 'flex' }
+                  : { display: 'none' }
+            }
+          >
             <TerminalPanel
               tier={tier}
               transport={transportInst}

@@ -63,6 +63,7 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
   const transportRef = useRef(transport);
   const shellRef = useRef(shell);
   const lastTransportRef = useRef(null);
+  const lastAuthSeqRef = useRef(0);
 
   transportRef.current = transport;
   shellRef.current = shell;
@@ -158,12 +159,14 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tier]);
 
-  // Re-open the shell once the terminal exists and transport is authenticated.
+  // Re-open the shell once the terminal exists and transport is authenticated
+  // (including after auto-reconnect or Relay <-> WebRTC channel switch where authSeq increments).
   useEffect(() => {
     const term = termRef.current;
     if (!term || !transport || authSeq <= 0) return;
-    if (openedRef.current && lastTransportRef.current === transport) return;
+    if (openedRef.current && lastTransportRef.current === transport && lastAuthSeqRef.current === authSeq) return;
     lastTransportRef.current = transport;
+    lastAuthSeqRef.current = authSeq;
     const nextId = createTermId();
     termIdRef.current = nextId;
     openedRef.current = true;
@@ -215,6 +218,7 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
     const nextId = createTermId();
     termIdRef.current = nextId;
     openedRef.current = true;
+    historyRef.current = '';
     transportRef.current?.sendJson({ type: MSG.PTY_CLOSE, id: prevId });
     term?.reset();
     transportRef.current?.sendJson({
@@ -249,7 +253,14 @@ export function TerminalPanel({ tier, transport, authSeq = 0, ptyEventsRef, ptyT
             <option value="pwsh">pwsh / sh</option>
             <option value="bash">bash</option>
           </select>
-          <button type="button" className="btn-ghost" onClick={() => termRef.current?.reset()}>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => {
+              historyRef.current = '';
+              termRef.current?.reset();
+            }}
+          >
             清屏
           </button>
           <button type="button" className="btn-secondary" onClick={() => restart(shell)}>

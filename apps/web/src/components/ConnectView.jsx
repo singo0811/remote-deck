@@ -11,6 +11,7 @@ import {
   listDevices as listAccountDevices,
   registerDevice as registerAccountDevice,
   setAccountApiBase,
+  setToken as setAccountToken,
   unbindDevice as unbindAccountDevice,
 } from '../lib/account.js';
 import {
@@ -234,6 +235,7 @@ export function ConnectView({
       if (data?.ok) {
         setAccountDevices(Array.isArray(data.devices) ? data.devices : []);
       } else if (data?.status === 401) {
+        setAccountToken('');
         setAccountLoggedIn(false);
         setAccountDevices([]);
       }
@@ -306,7 +308,15 @@ export function ConnectView({
       const curToken = getAccountToken();
       if (!alive || !curToken || !hostState.hostStatus?.deviceId) return;
       try {
-        await registerAccountDevice(hostState.hostStatus, curToken);
+        const regRes = await registerAccountDevice(hostState.hostStatus, curToken);
+        if (regRes?.status === 401) {
+          setAccountToken('');
+          if (alive) {
+            setAccountLoggedIn(false);
+            setAccountDevices([]);
+          }
+          return;
+        }
         if (alive) await fetchAccountDevices();
       } catch {}
     };

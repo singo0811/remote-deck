@@ -252,7 +252,7 @@ export struct ScreenPane {
       this.xCompVideoH = meta.height;
       this.xCompIsHevc = isHevc;
     }
-    const ptsUs = meta.ts > 0 ? Math.round(meta.ts) : Date.now() * 1000;
+    const ptsUs = meta.ts > 0 ? Math.round(meta.ts * 1000) : Date.now() * 1000;
     const rc = tsnetBridge.videoPush(data, ptsUs, meta.key, meta.width, meta.height, isHevc);
     if (rc === 0) {
       this.xCompVideoW = 0;

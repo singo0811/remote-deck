@@ -58,6 +58,7 @@ test('phone-bridge rejects shell metacharacters in device serial and parses spli
         host: '127.0.0.1',
         port: addr.port,
         phonePin: 'WRONGPIN',
+        allowLoopbackAnyPort: true,
         onError: (err) => {
           capturedErr = err;
           resolve(err);

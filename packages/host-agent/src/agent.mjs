@@ -717,24 +717,24 @@ export class HostAgent {
     this.native.on('json_event', handleJsonEvent);
 
     this.native.on('pty_opened', ({ id, mode }) => {
-      const sess = this.ptyOwners.get(id);
-      if (sess) sess.sendJson({ type: MSG.PTY_OPENED, id, mode });
+      const owner = this.ptyOwners.get(id);
+      if (owner) owner.session.sendJson({ type: MSG.PTY_OPENED, id: owner.clientId, mode });
     });
 
     this.native.on('pty_output', ({ id, data }) => {
-      const sess = this.ptyOwners.get(id);
-      if (sess && sess.transport.isOpen()) {
-        const env = encodeBinaryEnvelope(FRAME_KIND.PTY_OUT, { id }, data);
-        sess.transport.sendBinary(env);
+      const owner = this.ptyOwners.get(id);
+      if (owner && owner.session.transport.isOpen()) {
+        const env = encodeBinaryEnvelope(FRAME_KIND.PTY_OUT, { id: owner.clientId }, data);
+        owner.session.transport.sendBinary(env);
       }
     });
 
     this.native.on('pty_exit', ({ id, code }) => {
-      const sess = this.ptyOwners.get(id);
+      const owner = this.ptyOwners.get(id);
       this.ptyOwners.delete(id);
-      if (sess) {
-        sess.ownedPtys.delete(id);
-        sess.sendJson({ type: MSG.PTY_EXIT, id, code });
+      if (owner) {
+        owner.session.ownedPtys.delete(id);
+        owner.session.sendJson({ type: MSG.PTY_EXIT, id: owner.clientId, code });
       }
     });
 
@@ -2750,22 +2750,23 @@ export class HostAgent {
             if (env.kind === FRAME_KIND.FILE_UP) {
               const { transferId, done, cancel } = env.meta || {};
               const tid = String(transferId || '').trim();
-              if (!tid || !ownedUploads.has(tid)) return;
+              const internalTid = tid ? `${sessionKey}:${tid}` : '';
+              if (!internalTid || !ownedUploads.has(internalTid)) return;
               if (cancel) {
-                ownedUploads.delete(tid);
-                await this.files.abortUpload(tid);
+                ownedUploads.delete(internalTid);
+                await this.files.abortUpload(internalTid);
                 session.sendJson({ type: MSG.FS_RESULT, op: 'upload_cancelled', transferId: tid, ok: true });
                 return;
               }
               if (env.payload.byteLength > 0) {
-                await this.files.appendUploadChunk(tid, env.payload);
+                await this.files.appendUploadChunk(internalTid, env.payload);
               }
               if (done) {
-                ownedUploads.delete(tid);
+                ownedUploads.delete(internalTid);
                 // Always answer with a correlated upload_done so the client can
                 // tell success from a remote write failure (disk full, perms).
                 try {
-                  const res = await this.files.finishUpload(tid);
+                  const res = await this.files.finishUpload(internalTid);
                   session.sendJson({ type: MSG.FS_RESULT, op: 'upload_done', transferId: tid, ok: true, ...res });
                 } catch (err) {
                   session.sendJson({
@@ -3153,6 +3154,7 @@ export class HostAgent {
           const { meta, jpeg } = await this.captureBridge.captureFrame({
             sessionId: sessionKey,
             displayId: streamConfig.displayId,
+            windowId: streamConfig.windowId || 0,
             scale: eff.scale,
             maxWidth: eff.maxWidth || 0,
             singleFrame: true,
@@ -3815,45 +3817,53 @@ export class HostAgent {
           return;
         }
 
-        // Terminal
+        // Terminal (namespaced by sessionKey to prevent cross-session PTY hijacking)
         case MSG.PTY_OPEN: {
           if (!this.permissions.terminal || !msg.id) return;
-          ownedPtys.add(msg.id);
-          this.ptyOwners.set(msg.id, session);
+          const clientId = String(msg.id);
+          const internalId = `${sessionKey}:${clientId}`;
+          ownedPtys.add(internalId);
+          this.ptyOwners.set(internalId, { session, clientId });
           try {
             this.native.openPty({
-              id: msg.id,
+              id: internalId,
               cols: msg.cols || 100,
               rows: msg.rows || 30,
               shell: msg.shell || 'powershell',
               cwd: msg.cwd || '',
             });
           } catch {
-            ownedPtys.delete(msg.id);
-            this.ptyOwners.delete(msg.id);
+            ownedPtys.delete(internalId);
+            this.ptyOwners.delete(internalId);
           }
           return;
         }
         case MSG.PTY_INPUT: {
-          if (!this.permissions.terminal || !msg.id || !ownedPtys.has(msg.id)) return;
+          if (!this.permissions.terminal || !msg.id) return;
+          const internalId = `${sessionKey}:${String(msg.id)}`;
+          if (!ownedPtys.has(internalId)) return;
           try {
-            this.native.writePty(msg.id, msg.data || '');
+            this.native.writePty(internalId, msg.data || '');
           } catch {}
           return;
         }
         case MSG.PTY_RESIZE: {
-          if (!this.permissions.terminal || !msg.id || !ownedPtys.has(msg.id)) return;
+          if (!this.permissions.terminal || !msg.id) return;
+          const internalId = `${sessionKey}:${String(msg.id)}`;
+          if (!ownedPtys.has(internalId)) return;
           try {
-            this.native.resizePty(msg.id, msg.cols || 100, msg.rows || 30);
+            this.native.resizePty(internalId, msg.cols || 100, msg.rows || 30);
           } catch {}
           return;
         }
         case MSG.PTY_CLOSE: {
-          if (!msg.id || !ownedPtys.has(msg.id)) return;
-          ownedPtys.delete(msg.id);
-          this.ptyOwners.delete(msg.id);
+          if (!msg.id) return;
+          const internalId = `${sessionKey}:${String(msg.id)}`;
+          if (!ownedPtys.has(internalId)) return;
+          ownedPtys.delete(internalId);
+          this.ptyOwners.delete(internalId);
           try {
-            this.native.closePty(msg.id);
+            this.native.closePty(internalId);
           } catch {}
           return;
         }
@@ -3917,14 +3927,15 @@ export class HostAgent {
             } else if (msg.type === MSG.FS_UPLOAD_START) {
               const tid = String(msg.transferId || '').trim();
               if (!tid) throw new Error('transferId is required');
+              const internalTid = `${sessionKey}:${tid}`;
               const res = await this.files.startUpload({
-                transferId: tid,
+                transferId: internalTid,
                 dirPath: msg.dirPath,
                 fileName: msg.fileName,
                 total: msg.total || 0,
                 offset: msg.offset || 0,
               });
-              ownedUploads.add(tid);
+              ownedUploads.add(internalTid);
               // The client correlates on transferId (it sends no reqId here) and
               // needs the resume offset back, otherwise it stalls waiting for an
               // ack that never matches and re-sends bytes from 0.
@@ -3939,9 +3950,10 @@ export class HostAgent {
               });
             } else if (msg.type === MSG.FS_UPLOAD_END) {
               const tid = String(msg.transferId || '').trim();
-              if (!tid || !ownedUploads.has(tid)) throw new Error('Unknown or unauthorized upload transferId');
-              ownedUploads.delete(tid);
-              const res = await this.files.finishUpload(tid);
+              const internalTid = tid ? `${sessionKey}:${tid}` : '';
+              if (!internalTid || !ownedUploads.has(internalTid)) throw new Error('Unknown or unauthorized upload transferId');
+              ownedUploads.delete(internalTid);
+              const res = await this.files.finishUpload(internalTid);
               session.sendJson({ type: MSG.FS_RESULT, reqId: msg.reqId, op: 'upload_done', transferId: tid, ...res });
             }
           } catch (err) {
@@ -4010,15 +4022,18 @@ export class HostAgent {
           session.phoneStream?.close();
           session.phoneStream = null;
           try {
+            const rawSerial = String(msg.serial || '').trim();
             let host = String(msg.host || '').trim();
             let port = Number(msg.port) || 9603;
             let viaTsnet = false;
-            if (host) {
+            const serialIpMatch = !host ? rawSerial.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/) : null;
+            if (host || serialIpMatch) {
               if (!this.permissions.control) {
                 throw new Error('需要远程控制权限才能指定手机投屏目标地址');
               }
-              const hp = host.match(/^\[?([^\]]+)\]?:(\d+)$/);
-              const rawIp = hp ? hp[1] : host;
+              const targetSpec = host || `${serialIpMatch[1]}:${port}`;
+              const hp = targetSpec.match(/^\[?([^\]]+)\]?:(\d+)$/);
+              const rawIp = hp ? hp[1] : targetSpec;
               const rawPort = hp ? Number(hp[2]) || port : port;
               const validated = validatePhoneTarget(rawIp, rawPort, { allowLoopbackAnyPort: false });
               host = validated.host;
@@ -4033,7 +4048,7 @@ export class HostAgent {
               }
             }
             const handle = await connectPhoneH264Stream({
-              serial: msg.serial || '',
+              serial: host ? '' : rawSerial,
               host,
               port,
               phonePin: String(msg.phonePin || ''),
@@ -4133,9 +4148,12 @@ export class HostAgent {
     };
 
     let viaTsnet = false;
-    if (host) {
-      const hp = host.match(/^\[?([^\]]+)\]?:(\d+)$/);
-      const rawIp = hp ? hp[1] : host;
+    const rawSerial = String(serial || '').trim();
+    const serialIpMatch = !host ? rawSerial.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/) : null;
+    if (host || serialIpMatch) {
+      const targetSpec = host || `${serialIpMatch[1]}:${port}`;
+      const hp = targetSpec.match(/^\[?([^\]]+)\]?:(\d+)$/);
+      const rawIp = hp ? hp[1] : targetSpec;
       const rawPort = hp ? Number(hp[2]) || port : port;
       let validated;
       try {
@@ -4172,7 +4190,7 @@ export class HostAgent {
 
     try {
       streamHandle = await connectPhoneH264Stream({
-        serial,
+        serial: host ? '' : rawSerial,
         host,
         port,
         phonePin,

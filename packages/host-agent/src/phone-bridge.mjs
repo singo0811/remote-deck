@@ -39,7 +39,7 @@ function assertSafeDeviceSerial(val, label = 'device serial') {
   return s;
 }
 
-export function validatePhoneTarget(host, port = 9603, { allowLoopbackAnyPort = true } = {}) {
+export function validatePhoneTarget(host, port = 9603, { allowLoopbackAnyPort = false } = {}) {
   const raw = String(host || '').trim();
   if (!raw || /[\s/\\]/.test(raw)) {
     throw new Error('无效的手机投屏地址');
@@ -361,18 +361,27 @@ export function decodePhoneStreamPackets(state, chunk) {
   return packets;
 }
 
-async function resolvePhoneShareTarget(serial, explicitHost, defaultPort = 9603) {
+export function sanitizePhonePin(pin) {
+  const s = String(pin || '').trim();
+  if (!s) return '';
+  if (s.length > 64 || /[\r\n\0\s]/.test(s)) {
+    throw new Error('无效的手机投屏访问密码');
+  }
+  return s;
+}
+
+async function resolvePhoneShareTarget(serial, explicitHost, defaultPort = 9603, { allowLoopbackAnyPort = false } = {}) {
   const hostSpec = String(explicitHost || '').trim();
   if (hostSpec) {
     const m = hostSpec.match(/^\[?([^\]]+)\]?:(\d+)$/);
-    if (m) return validatePhoneTarget(m[1], Number(m[2]) || defaultPort);
-    return validatePhoneTarget(hostSpec, defaultPort);
+    if (m) return validatePhoneTarget(m[1], Number(m[2]) || defaultPort, { allowLoopbackAnyPort });
+    return validatePhoneTarget(hostSpec, defaultPort, { allowLoopbackAnyPort });
   }
   const cleanSerial = String(serial || '').trim();
   if (cleanSerial) assertSafeDeviceSerial(cleanSerial, 'device serial');
   const ipMatch = cleanSerial.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/);
   if (ipMatch) {
-    return validatePhoneTarget(ipMatch[1], defaultPort);
+    return validatePhoneTarget(ipMatch[1], defaultPort, { allowLoopbackAnyPort: false });
   }
   if (cleanSerial) {
     try {
@@ -389,7 +398,7 @@ async function resolvePhoneShareTarget(serial, explicitHost, defaultPort = 9603)
     try {
       const ipOut = await runHdc(['-t', cleanSerial, 'shell', 'ip -4 addr show wlan0'], 2500);
       const m = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
-      if (m) return validatePhoneTarget(m[1], defaultPort);
+      if (m) return validatePhoneTarget(m[1], defaultPort, { allowLoopbackAnyPort: false });
     } catch {
       // Ignore
     }
@@ -425,8 +434,9 @@ export function classifyPhoneStreamError(err) {
   return { waiting: false, code: 'stream_error', message: cleaned };
 }
 
-export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, phonePin = '', viaTsnet = false, onPacket, onError, onClose }) {
-  const target = await resolvePhoneShareTarget(serial, host, port);
+export async function connectPhoneH264Stream({ serial = '', host = '', port = 9603, phonePin = '', viaTsnet = false, allowLoopbackAnyPort = false, onPacket, onError, onClose }) {
+  const cleanPin = sanitizePhonePin(phonePin);
+  const target = await resolvePhoneShareTarget(serial, host, port, { allowLoopbackAnyPort: Boolean(viaTsnet || allowLoopbackAnyPort) });
   if (!target) {
     const err = new Error('请在手机端开启投屏共享，或在高级选项中填写手机地址');
     err.phoneStatus = {
@@ -471,7 +481,6 @@ export async function connectPhoneH264Stream({ serial = '', host = '', port = 96
     sock.on('connect', () => {
       connected = true;
       sock.setTimeout(0);
-      const cleanPin = String(phonePin || '').trim();
       try {
         sock.write(cleanPin ? `RDPH1 ${cleanPin}\n` : 'RDPH1\n');
       } catch {}

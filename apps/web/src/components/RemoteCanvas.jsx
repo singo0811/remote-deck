@@ -257,6 +257,12 @@ export function RemoteCanvas({
     return () => {
       unmountedRef.current = true;
       if (player.onCanvasResize) player.onCanvasResize = null;
+      player.attach(null);
+      if (roiActiveRef.current) {
+        roiActiveRef.current = false;
+        lastRoiKeyRef.current = '';
+        transportRef.current?.sendJson({ type: MSG.SCREEN_CONFIG, roi: null, hiRes: false });
+      }
     };
   }, [videoRef]);
 
@@ -770,12 +776,11 @@ export function RemoteCanvas({
   };
 
   const handleKeyUp = (e) => {
-    if (!canControl || isImeEvent(e) || isUnicodePacketEvent(e)) return;
+    if (!canControl) return;
     const vk = eventToVk(e);
-    if (!vk) return;
     const code = resolveEventCode(e, vk);
-    const keyId = code || String(vk);
-    if (pressedKeysRef.current.has(keyId)) {
+    const keyId = code || (vk ? String(vk) : '');
+    if (keyId && pressedKeysRef.current.has(keyId)) {
       const entry = pressedKeysRef.current.get(keyId);
       pressedKeysRef.current.delete(keyId);
       e.preventDefault();
@@ -787,6 +792,8 @@ export function RemoteCanvas({
       });
       return;
     }
+    if (isImeEvent(e) || isUnicodePacketEvent(e)) return;
+    if (!vk) return;
     e.preventDefault();
     transport?.sendJson({ type: MSG.INPUT_KEY, action: 'up', vk, code });
   };
@@ -1381,10 +1388,10 @@ export function RemoteCanvas({
   };
 
   const handleImeKeyUp = (e) => {
-    if (!canControl || isImeEvent(e) || isUnicodePacketEvent(e)) return;
+    if (!canControl) return;
     const vk = eventToVk(e);
     const code = resolveEventCode(e, vk);
-    const keyId = code || String(vk);
+    const keyId = code || (vk ? String(vk) : '');
     if (keyId && pressedKeysRef.current.has(keyId)) {
       const entry = pressedKeysRef.current.get(keyId);
       pressedKeysRef.current.delete(keyId);
@@ -1416,6 +1423,7 @@ export function RemoteCanvas({
         }
       }
     }
+    if (isImeEvent(e) || isUnicodePacketEvent(e)) return;
   };
 
   const handleImeKeyDownRef = useRef(handleImeKeyDown);
@@ -1523,6 +1531,7 @@ export function RemoteCanvas({
         spellCheck={false}
         onCompositionStart={() => {
           composingRef.current = true;
+          releaseAllPressedKeys();
         }}
         onCompositionEnd={(e) => {
           composingRef.current = false;

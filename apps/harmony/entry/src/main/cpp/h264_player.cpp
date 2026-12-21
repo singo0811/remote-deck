@@ -132,6 +132,11 @@ void FeederLoop(uint64_t expectedGen) {
         uint8_t* dst = OH_AVBuffer_GetAddr(slot.buffer);
         int32_t cap = OH_AVBuffer_GetCapacity(slot.buffer);
         if (dst == nullptr || cap <= 0 || static_cast<int32_t>(pkt.data.size()) > cap) {
+            // An IDR larger than the hardware decoder's maximum input buffer capacity cannot
+            // ever decode on this instance; flag an error so PushFrame falls back cleanly.
+            if (pkt.isKey && cap > 0 && static_cast<int32_t>(pkt.data.size()) > cap) {
+                s.hasError.store(true);
+            }
             returnSlot(true);
             continue;
         }
@@ -221,6 +226,10 @@ bool ConfigureAndStartLocked(DecoderImpl& s, int32_t width, int32_t height, bool
             return false;
         }
         OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_NV12);
+        const int64_t pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
+        const int32_t maxInputSize = static_cast<int32_t>(
+            std::min<int64_t>(std::max<int64_t>(pixels, 4LL * 1024 * 1024), 16LL * 1024 * 1024));
+        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_MAX_INPUT_SIZE, maxInputSize);
         if (lowLatency) {
             OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
         }
