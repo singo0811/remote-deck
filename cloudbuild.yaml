@@ -36,4 +36,16 @@ steps:
     entrypoint: bash
     args:
       - -ceu
-      - npm test
+      - |
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends imagemagick xvfb
+        Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+        XVFB_PID=$$!
+        trap 'kill $$XVFB_PID || true' EXIT
+        for i in $(seq 1 20); do
+          if [ -S /tmp/.X11-unix/X99 ]; then break; fi
+          sleep 1
+        done
+        export DISPLAY=:99
+        export REMOTEDECK_NATIVE_ENGINE=go
+        npm test

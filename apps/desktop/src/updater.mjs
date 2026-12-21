@@ -1021,7 +1021,11 @@ export function createDesktopUpdater(options = {}) {
       return { ok: true, hotReloaded: true };
     }
     if (process.platform !== 'win32') {
-      return { ok: false, error: '当前平台暂不支持自动安装' };
+      return {
+        ok: false,
+        ...(isPackaged ? {} : { devMode: true }),
+        error: '当前平台暂不支持自动安装',
+      };
     }
     if (state.status !== 'ready' || !state.downloadedZipPath || !existsSync(state.downloadedZipPath)) {
       return { ok: false, error: '更新包尚未准备就绪' };
